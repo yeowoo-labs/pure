@@ -1,4 +1,5 @@
 #include "module-list-shape.h"
+#include "module-ops.h"
 #include "module-run.h"
 #include "module-text.h"
 #include <math.h>
@@ -2141,16 +2142,8 @@ bool pure_cell_fits(uint8_t kind, PureCell cell) {
 bool pure_cell_as(uint8_t from, uint8_t to, PureCell *cell) {
     if (from == to || (from == PURE_CELL_TEXT && to == PURE_CELL_BYTES)) return true; /* a text is bytes */
     if (pure_cell_text(from) || pure_cell_text(to)) return false;
-    if (to == PURE_CELL_INTEGER) { /* a whole number in range: -2^63 is, 2^63 is not */
-        double v = cell->num;
-        if (!(v >= -9223372036854775808.0 && v < 9223372036854775808.0) || v != floor(v)) return false;
-        cell->i64 = (int64_t)v;
-        return true;
-    }
-    if (from == PURE_CELL_INTEGER) {
-        if (cell->i64 > INT64_C(9007199254740992) || cell->i64 < -INT64_C(9007199254740992)) return false;
-        cell->num = (double)cell->i64;
-    }
+    if (to == PURE_CELL_INTEGER) return pure_op_i64_from(cell->num, &cell->i64) == PURE_FAULT_NONE; /* I64_FROM's meaning */
+    if (from == PURE_CELL_INTEGER && pure_op_num_from(cell->i64, &cell->num) != PURE_FAULT_NONE) return false; /* NUM_FROM's */
     if (to == PURE_CELL_BOOL) {
         if (cell->num != 0 && cell->num != 1) return false;
         cell->num = cell->num == 1; /* -0 is false as 0 is */

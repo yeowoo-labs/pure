@@ -1,0 +1,155 @@
+#ifndef PURE_MODULE_OPS_H
+#define PURE_MODULE_OPS_H
+/* What a scalar instruction means: the value it makes of its operands, or the fault it ends in. One function an
+ * instruction (a family's takes which of its instructions: where that is a constant, the instruction's alone is left),
+ * taking values, not the stack's slots, so that whatever comes to run an instruction calls the one meaning: the
+ * executor's step does (module.c), and a list's cell made another kind (pure_cell_as). PURE_FAULT_NONE: *out is the
+ * value. What else runs a module's code today has copies of its own, which go when it does: the lanes and the batches
+ * (number_op in module-run.h, held to these answers by core/test-module.c; their loops over lanes) and the tier's
+ * machine code. Not a public interface. */
+#include "module.h"
+#include <math.h>
+#include <stdint.h>
+
+/* IEEE 754-2019 minimum and maximum on finite values: -0 orders below +0. */
+static inline double minimum(double a, double b) { return a < b || (a == b && signbit(a)) ? a : b; }
+static inline double maximum(double a, double b) { return a > b || (a == b && !signbit(a)) ? a : b; }
+
+/* Whether two values that order as order (below zero: the first below) are related as a relation says (PureRelation). */
+static inline bool related(uint32_t relation, int order) {
+    return relation == PURE_LESS ? order < 0 : relation == PURE_LESS_EQUAL ? order <= 0 : relation == PURE_GREATER ? order > 0 :
+           relation == PURE_GREATER_EQUAL ? order >= 0 : relation == PURE_EQUAL ? order == 0 : order != 0;
+}
+
+/* x / 2^n rounded down, whatever the sign (027's RIGHT). */
+static inline int64_t floor_shift(int64_t x, unsigned n) { return x >= 0 ? x >> n : ~(~x >> n); }
+
+/* MOD's and FLOORDIV's values of two numbers, the second not 0 (module.c: out of line, an fmod where the two are not
+ * whole). a % b has the divisor's sign, as floor division leaves it (a zero too); a // b is its quotient exactly, as
+ * Python's (027's stage 5). */
+double pure_number_modulo(double a, double b);
+double pure_number_floor_quotient(double a, double b);
+
+/* ---- Numbers ---------------------------------------------------------- */
+
+/* a op b of two numbers (ADD, SUB, MUL, DIV, MOD, FLOORDIV, MIN, MAX; the relations and AND, OR give 0 or 1, their
+ * operands 0 or not): DIVIDE by 0, NON_FINITE where the value is past a number's range. */
+static inline __attribute__((always_inline)) PureFault pure_op_number(uint8_t op, double a, double b, double *out) {
+    double value;
+    switch (op) {
+    case PURE_OP_ADD: value = a + b; break;
+    case PURE_OP_SUB: value = a - b; break;
+    case PURE_OP_MUL: value = a * b; break;
+    case PURE_OP_DIV:
+        if (b == 0) return PURE_FAULT_DIVIDE;
+        value = a / b;
+        break;
+    case PURE_OP_LT: value = a < b; break;
+    case PURE_OP_LE: value = a <= b; break;
+    case PURE_OP_GT: value = a > b; break;
+    case PURE_OP_GE: value = a >= b; break;
+    case PURE_OP_EQ: value = a == b; break;
+    case PURE_OP_NE: value = a != b; break;
+    case PURE_OP_AND: value = a != 0 && b != 0; break;
+    case PURE_OP_OR: value = a != 0 || b != 0; break;
+    case PURE_OP_MIN: value = minimum(a, b); break;
+    case PURE_OP_MOD:
+        if (b == 0) return PURE_FAULT_DIVIDE;
+        value = pure_number_modulo(a, b);
+        break;
+    case PURE_OP_FLOORDIV:
+        if (b == 0) return PURE_FAULT_DIVIDE;
+        value = pure_number_floor_quotient(a, b);
+        break;
+    default: value = maximum(a, b); break;
+    }
+    if (!isfinite(value)) return PURE_FAULT_NON_FINITE;
+    *out = value;
+    return PURE_FAULT_NONE;
+}
+
+/* NEG, NOT (of a bool: 0 or 1) and FLOOR: no fault. */
+static inline double pure_op_neg(double a) { return -a; }
+static inline double pure_op_not(double a) { return a == 0; }
+static inline double pure_op_floor(double a) { return floor(a); }
+
+/* CLAMP: *x held within low and high; CLAMP where low is above high. */
+static inline __attribute__((always_inline)) PureFault pure_op_clamp(double low, double high, double *x) {
+    if (low > high) return PURE_FAULT_CLAMP;
+    *x = maximum(low, minimum(*x, high));
+    return PURE_FAULT_NONE;
+}
+
+/* A position given as a number: LIMIT unless whole (INDEX_AT, and the counts an anchor moves by); NOT_FOUND unless
+ * within the count items it is a position of (INDEX_AT). */
+static inline PureFault pure_op_whole(double position) { return position != floor(position) ? PURE_FAULT_LIMIT : PURE_FAULT_NONE; }
+static inline PureFault pure_op_within(double position, double count) {
+    return position < 0 || position >= count ? PURE_FAULT_NOT_FOUND : PURE_FAULT_NONE;
+}
+
+/* ---- i64s: exact, failing as OVERFLOW past their range ------------------ */
+
+/* a op b of two i64s: I64_ADD, I64_SUB, I64_MUL (OVERFLOW past the range). */
+static inline __attribute__((always_inline)) PureFault pure_op_i64(uint8_t op, int64_t a, int64_t b, int64_t *out) {
+    bool over = op == PURE_OP_I64_ADD ? __builtin_add_overflow(a, b, out) :
+                op == PURE_OP_I64_SUB ? __builtin_sub_overflow(a, b, out) : __builtin_mul_overflow(a, b, out);
+    return over ? PURE_FAULT_OVERFLOW : PURE_FAULT_NONE;
+}
+
+/* I64_DIV and I64_MOD, floored: the remainder takes the divisor's sign. DIVIDE by 0; OVERFLOW of the least i64 over -1
+ * (any remainder by -1 is 0). */
+static inline __attribute__((always_inline)) PureFault pure_op_i64_divide(uint8_t op, int64_t a, int64_t b, int64_t *out) {
+    if (b == 0) return PURE_FAULT_DIVIDE;
+    if (b == -1) {
+        if (op == PURE_OP_I64_DIV && a == INT64_MIN) return PURE_FAULT_OVERFLOW;
+        *out = op == PURE_OP_I64_DIV ? -a : 0;
+        return PURE_FAULT_NONE;
+    }
+    int64_t q = a / b, r = a % b;
+    if (r != 0 && (r < 0) != (b < 0)) { --q; r += b; }
+    *out = op == PURE_OP_I64_DIV ? q : r;
+    return PURE_FAULT_NONE;
+}
+
+/* I64_MIN, I64_MAX. */
+static inline int64_t pure_op_i64_least(uint8_t op, int64_t a, int64_t b) { return (op == PURE_OP_I64_MIN ? b < a : b > a) ? b : a; }
+
+/* I64_NEG: OVERFLOW of the least i64. */
+static inline __attribute__((always_inline)) PureFault pure_op_i64_neg(int64_t a, int64_t *out) {
+    if (a == INT64_MIN) return PURE_FAULT_OVERFLOW;
+    *out = -a;
+    return PURE_FAULT_NONE;
+}
+
+/* I64_COMPARE: whether a and b are related as relation says. */
+static inline bool pure_op_i64_compare(uint32_t relation, int64_t a, int64_t b) { return related(relation, (a > b) - (a < b)); }
+
+/* I64_BITS: on integers in two's complement without end (027): AND, OR, XOR; a shift by b (LIMIT unless 0 to 63), right
+ * rounding down, left failing as OVERFLOW where bits leave. */
+static inline __attribute__((always_inline)) PureFault pure_op_i64_bits(uint32_t how, int64_t a, int64_t b, int64_t *out) {
+    int64_t r;
+    if (how == PURE_BITS_AND) r = a & b;
+    else if (how == PURE_BITS_OR) r = a | b;
+    else if (how == PURE_BITS_XOR) r = a ^ b;
+    else {
+        if (b < 0 || b > 63) return PURE_FAULT_LIMIT;
+        if (how == PURE_BITS_RIGHT) r = floor_shift(a, (unsigned)b);
+        else if (floor_shift(r = (int64_t)((uint64_t)a << b), (unsigned)b) != a) return PURE_FAULT_OVERFLOW;
+    }
+    *out = r;
+    return PURE_FAULT_NONE;
+}
+
+/* I64_FROM: a whole number in an i64's range (-2^63 is, 2^63 is not), else LIMIT. NUM_FROM: an i64 within 2^53 (every
+ * such is a number exactly), else LIMIT. */
+static inline __attribute__((always_inline)) PureFault pure_op_i64_from(double v, int64_t *out) {
+    if (!(v >= -9223372036854775808.0 && v < 9223372036854775808.0) || v != floor(v)) return PURE_FAULT_LIMIT;
+    *out = (int64_t)v;
+    return PURE_FAULT_NONE;
+}
+static inline __attribute__((always_inline)) PureFault pure_op_num_from(int64_t v, double *out) {
+    if (v > INT64_C(9007199254740992) || v < -INT64_C(9007199254740992)) return PURE_FAULT_LIMIT;
+    *out = (double)v;
+    return PURE_FAULT_NONE;
+}
+#endif

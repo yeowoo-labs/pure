@@ -100,10 +100,12 @@ $(BUILD)/test-module: core/test-module.c $(MODEL) $(STORE) $(HEADERS)
 # The model forms an empty value's span so, from an arena or a payload that has no bytes yet; C2y defines it (N3322),
 # and gcc's sanitizer, which keeps the check, passes it.)
 NULL_PLUS_ZERO := $(if $(findstring clang,$(shell $(CC) --version 2> /dev/null)),-fno-sanitize=pointer-overflow)
+# PURE_STACK_TEST (here and in the fuzzing builds): what the verifier notes of the stack at each instruction is checked as
+# a module loads, and the executor's stack against it as it runs (core/module-run.h; the process ends where they differ).
 $(BUILD)/test-module-sanitized: core/test-module.c $(MODEL) $(STORE) $(HEADERS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -std=c17 -Wall -Wextra -Wpedantic -Werror -O1 -g -fno-omit-frame-pointer \
-		-fsanitize=address,undefined $(NULL_PLUS_ZERO) -fno-sanitize-recover=all $(INCLUDES) -DPURE_STORE_TEST core/test-module.c \
+		-fsanitize=address,undefined $(NULL_PLUS_ZERO) -fno-sanitize-recover=all $(INCLUDES) -DPURE_STORE_TEST -DPURE_STACK_TEST core/test-module.c \
 		$(MODEL) $(STORE) $(LDFLAGS) -pthread -lm $(LDLIBS) -o $@
 
 # A link's two sides through a network of the test's own (pure-crypto.so beside it).
@@ -148,7 +150,7 @@ AUP ?= ../aup
 # it is given.
 # (pointer-overflow is left out, as in the sanitized tests under clang: NULL_PLUS_ZERO above.)
 FUZZ = clang -g -O1 -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined -fno-sanitize=pointer-overflow \
-	-fno-sanitize-recover=all $(INCLUDES)
+	-fno-sanitize-recover=all $(INCLUDES) -DPURE_STACK_TEST
 fuzz: $(BUILD)/fuzz-load $(BUILD)/fuzz-run
 $(BUILD)/fuzz-load: tests/fuzz-load.c $(MODEL) $(STORE) $(HEADERS)
 	@mkdir -p $(BUILD)
@@ -166,6 +168,7 @@ check: all $(BUILD)/test-module $(BUILD)/test-module-sanitized $(BUILD)/test-tre
 	$(BUILD)/test-log
 	$(BUILD)/test-module
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD)/test-module-sanitized > /dev/null
+	PURE_JIT=0 ASAN_OPTIONS=detect_leaks=1 $(BUILD)/test-module-sanitized > /dev/null
 	$(if $(OPENSSL),$(BUILD)/test-link,@echo "test-link is left out: no pure-crypto.so (OpenSSL's headers are not installed)")
 	$(BUILD)/test-message-json
 	$(MAKE) -C $(AUP) build/aup

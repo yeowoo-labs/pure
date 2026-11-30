@@ -4,6 +4,7 @@
  * (module-jit.c): their frame, and the steps the compiled code calls. Not a
  * public interface. */
 #include "module.h"
+#include "module-ops.h"
 #include <math.h>
 #include <string.h>
 
@@ -22,6 +23,26 @@ enum {
 };
 _Static_assert(PURE_OP_STEPS <= 256, "an instruction's op is a byte");
 
+/* The operand stack as the verifier knew it at each instruction of a block (m->height, m->pops, m->pushed), kept for what
+ * makes code of the block: as the instruction at pc begins, height[pc] values lie on the stack (counted from its block's
+ * start; a loop's block begins with none below it, a fold's with a stack of its own); it takes pops[pc] of them off the
+ * top and leaves one of the type pushed[pc] there (0: none). So a stack of types kept by these alone, from a block's
+ * start, is the verifier's at every instruction (where a branch lands it is the stack the branch left with: branches go
+ * forward only, so that one was seen first). PICK takes none and leaves a value of the type it copies; SLIDE takes the
+ * top and the values it drops under it, and leaves the top's type; a CALL takes its function's parameters and leaves
+ * its results (their types its signature's: pushed is 0); a RETURN takes its function's results; a LOOP, an EACH and a
+ * FOLD take the bounds they are given (a FOLD leaves its value after its block).
+ *
+ * An instruction is one block's alone (the load refuses a module whose blocks share one), so these are that block's.
+ * (The executor runs a part of a block as a run of its own where it reads a range's bound or a group's key: its stack
+ * there is the part's, these heights less the height where the part begins.)
+ *
+ * A type says how its value lies in a slot: a number, a bool (0 or 1), a cursor and an index are numbers (num; a
+ * cursor's and an index's with what they are in as bytes.owner); an i64 and a list (its number among the event's
+ * lists, or 0) are i64s; bytes and a text are bytes. */
+enum { STACK_NUM = 1, STACK_BYTES = 2, STACK_TEXT = 3, STACK_CURSOR = 4, STACK_INDEX = 6, STACK_BOOL = 10, STACK_I64 = 12,
+       STACK_LIST = 13 };
+
 /* Read from a message's bytes (little-endian). */
 static inline uint32_t read32(const unsigned char *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -34,10 +55,9 @@ static inline double read_double(const unsigned char *p) {
     return value;
 }
 
-static inline double minimum(double a, double b) { return a < b || (a == b && signbit(a)) ? a : b; }
-static inline double maximum(double a, double b) { return a > b || (a == b && !signbit(a)) ? a : b; }
-
-/* a op b as run computes it; false where run faults. */
+/* a op b as the lanes and the batches compute it one value at a time (module.c's run_lanes, module-batch.c), false where
+ * run faults: their own copy of pure_op_number's meaning (module-ops.h), kept as it is while they are (defined by that
+ * function, a batch's loops took up to 5 % more instructions); core/test-module.c holds the two to the same answers. */
 static inline bool number_op(uint8_t op, double a, double b, double *out) {
     double value;
     switch (op) {

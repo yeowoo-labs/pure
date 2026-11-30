@@ -8368,6 +8368,220 @@ static void blocks_apart(void) {
     pure_module_release(&module_a);
 }
 
+/* ---- The scalar instructions' meanings (module-ops.h) -------------------
+ * Each family at its edges: the value, or the fault. And number_op, the lanes' and the batches' own copy of the numbers'
+ * meaning (module-run.h), gives the same answers bit for bit. */
+static PureFault whole_op(uint8_t op, int64_t a, int64_t b, int64_t *out) {
+    if (op == PURE_OP_I64_DIV || op == PURE_OP_I64_MOD) return pure_op_i64_divide(op, a, b, out);
+    if (op == PURE_OP_I64_MIN || op == PURE_OP_I64_MAX) { *out = pure_op_i64_least(op, a, b); return PURE_FAULT_NONE; }
+    return pure_op_i64(op, a, b, out);
+}
+
+static void scalar_ops(void) {
+    enum { NONE = PURE_FAULT_NONE, OVER = PURE_FAULT_OVERFLOW, DIVIDE = PURE_FAULT_DIVIDE, LIMIT = PURE_FAULT_LIMIT,
+           IADD = PURE_OP_I64_ADD, ISUB = PURE_OP_I64_SUB, IMUL = PURE_OP_I64_MUL, IDIV = PURE_OP_I64_DIV, IMOD = PURE_OP_I64_MOD,
+           IMIN = PURE_OP_I64_MIN, IMAX = PURE_OP_I64_MAX };
+    const int64_t least = INT64_MIN, most = INT64_MAX;
+    const struct { uint8_t op; int64_t a, b; int fault; int64_t value; } wholes[] = {
+        {IADD, most, 0, NONE, most}, {IADD, most, 1, OVER, 0}, {IADD, least, -1, OVER, 0}, {IADD, -5, 7, NONE, 2},
+        {IADD, least, most, NONE, -1},
+        {ISUB, least, 1, OVER, 0}, {ISUB, least, 0, NONE, least}, {ISUB, 0, least, OVER, 0}, {ISUB, -1, least, NONE, most},
+        {ISUB, most, -1, OVER, 0},
+        {IMUL, least, -1, OVER, 0}, {IMUL, least, 1, NONE, least}, {IMUL, INT64_C(3037000500), INT64_C(3037000500), OVER, 0},
+        {IMUL, INT64_C(3037000499), INT64_C(3037000499), NONE, INT64_C(9223372030926249001)}, {IMUL, -3, 4, NONE, -12},
+        /* floored: the quotient rounds down and the remainder takes the divisor's sign */
+        {IDIV, 7, 2, NONE, 3}, {IDIV, -7, 2, NONE, -4}, {IDIV, 7, -2, NONE, -4}, {IDIV, -7, -2, NONE, 3}, {IDIV, 6, -3, NONE, -2},
+        {IDIV, 1, 0, DIVIDE, 0}, {IDIV, least, -1, OVER, 0}, {IDIV, most, -1, NONE, -most}, {IDIV, least, 1, NONE, least},
+        {IMOD, 7, 2, NONE, 1}, {IMOD, -7, 2, NONE, 1}, {IMOD, 7, -2, NONE, -1}, {IMOD, -7, -2, NONE, -1}, {IMOD, 6, 3, NONE, 0},
+        {IMOD, -6, 3, NONE, 0}, {IMOD, 1, 0, DIVIDE, 0}, {IMOD, least, -1, NONE, 0}, {IMOD, least, most, NONE, most - 1},
+        {IMIN, 3, -3, NONE, -3}, {IMAX, 3, -3, NONE, 3}, {IMIN, least, most, NONE, least}, {IMAX, least, most, NONE, most},
+        {IMIN, 4, 4, NONE, 4}, {IMAX, 4, 4, NONE, 4},
+    };
+    for (size_t i = 0; i < LEN(wholes); ++i) {
+        int64_t out = 0;
+        if ((int)whole_op(wholes[i].op, wholes[i].a, wholes[i].b, &out) != wholes[i].fault || (!wholes[i].fault && out != wholes[i].value)) {
+            fprintf(stderr, "i64 case %zu\n", i);
+            abort();
+        }
+    }
+    const struct { uint32_t how; int64_t a, b; int fault; int64_t value; } bits[] = {
+        {PURE_BITS_AND, 12, 10, NONE, 8}, {PURE_BITS_OR, 12, 10, NONE, 14}, {PURE_BITS_XOR, 12, 10, NONE, 6},
+        {PURE_BITS_AND, -1, least, NONE, least}, {PURE_BITS_XOR, -1, most, NONE, least}, {PURE_BITS_AND, 5, 64, NONE, 0},
+        /* a shift is by 0 to 63; left fails where bits leave (the sign too), right rounds down */
+        {PURE_BITS_LEFT, 1, 62, NONE, INT64_C(1) << 62}, {PURE_BITS_LEFT, 1, 63, OVER, 0}, {PURE_BITS_LEFT, -1, 63, NONE, least},
+        {PURE_BITS_LEFT, -2, 63, OVER, 0}, {PURE_BITS_LEFT, 0, 63, NONE, 0}, {PURE_BITS_LEFT, 3, 0, NONE, 3},
+        {PURE_BITS_LEFT, 1, 64, LIMIT, 0}, {PURE_BITS_LEFT, 1, -1, LIMIT, 0}, {PURE_BITS_LEFT, most, 1, OVER, 0},
+        {PURE_BITS_RIGHT, -1, 1, NONE, -1}, {PURE_BITS_RIGHT, -8, 1, NONE, -4}, {PURE_BITS_RIGHT, -7, 1, NONE, -4},
+        {PURE_BITS_RIGHT, 7, 1, NONE, 3}, {PURE_BITS_RIGHT, least, 63, NONE, -1}, {PURE_BITS_RIGHT, most, 63, NONE, 0},
+        {PURE_BITS_RIGHT, 5, 64, LIMIT, 0}, {PURE_BITS_RIGHT, 5, -1, LIMIT, 0}, {PURE_BITS_RIGHT, 5, 0, NONE, 5},
+    };
+    for (size_t i = 0; i < LEN(bits); ++i) {
+        int64_t out = 0;
+        if ((int)pure_op_i64_bits(bits[i].how, bits[i].a, bits[i].b, &out) != bits[i].fault || (!bits[i].fault && out != bits[i].value)) {
+            fprintf(stderr, "bits case %zu\n", i);
+            abort();
+        }
+    }
+    int64_t whole = 1;
+    double number = 1;
+    CHECK(pure_op_i64_neg(least, &whole) == PURE_FAULT_OVERFLOW && whole == 1 && pure_op_i64_neg(most, &whole) == PURE_FAULT_NONE &&
+          whole == -most && pure_op_i64_neg(0, &whole) == PURE_FAULT_NONE && whole == 0);
+    static const uint32_t relations[] = {PURE_LESS, PURE_LESS_EQUAL, PURE_GREATER, PURE_GREATER_EQUAL, PURE_EQUAL, PURE_NOT_EQUAL};
+    static const bool held[3][6] = {{1, 1, 0, 0, 0, 1}, {0, 1, 0, 1, 1, 0}, {0, 0, 1, 1, 0, 1}}; /* 1 ? 2, 2 ? 2, 2 ? 1 */
+    for (unsigned r = 0; r < 6; ++r)
+        CHECK(pure_op_i64_compare(relations[r], 1, 2) == held[0][r] && pure_op_i64_compare(relations[r], 2, 2) == held[1][r] &&
+              pure_op_i64_compare(relations[r], 2, 1) == held[2][r] && pure_op_i64_compare(relations[r], least, most) == held[0][r]);
+    /* A number an i64 where it is whole and in range (-2^63 is, 2^63 is not); an i64 a number within 2^53. */
+    CHECK(pure_op_i64_from(0.0, &whole) == PURE_FAULT_NONE && whole == 0 && pure_op_i64_from(-0.0, &whole) == PURE_FAULT_NONE && whole == 0);
+    CHECK(pure_op_i64_from(-9223372036854775808.0, &whole) == PURE_FAULT_NONE && whole == least);
+    CHECK(pure_op_i64_from(9223372036854774784.0, &whole) == PURE_FAULT_NONE && whole == INT64_C(9223372036854774784));
+    whole = 7;
+    CHECK(pure_op_i64_from(9223372036854775808.0, &whole) == PURE_FAULT_LIMIT && pure_op_i64_from(-9223372036854777856.0, &whole) == PURE_FAULT_LIMIT &&
+          pure_op_i64_from(1.5, &whole) == PURE_FAULT_LIMIT && pure_op_i64_from(-0.5, &whole) == PURE_FAULT_LIMIT &&
+          pure_op_i64_from(1e300, &whole) == PURE_FAULT_LIMIT && whole == 7);
+    CHECK(pure_op_num_from(INT64_C(9007199254740992), &number) == PURE_FAULT_NONE && number == 9007199254740992.0 &&
+          pure_op_num_from(-INT64_C(9007199254740992), &number) == PURE_FAULT_NONE && number == -9007199254740992.0 &&
+          pure_op_num_from(0, &number) == PURE_FAULT_NONE && number == 0 && !signbit(number));
+    number = 7;
+    CHECK(pure_op_num_from(INT64_C(9007199254740993), &number) == PURE_FAULT_LIMIT && pure_op_num_from(-INT64_C(9007199254740993), &number) == PURE_FAULT_LIMIT &&
+          pure_op_num_from(most, &number) == PURE_FAULT_LIMIT && pure_op_num_from(least, &number) == PURE_FAULT_LIMIT && number == 7);
+    /* (a list's cell made another kind is those two: pure_cell_as) */
+    PureCell cell = {.num = 1.5};
+    CHECK(!pure_cell_as(PURE_CELL_NUMBER, PURE_CELL_INTEGER, &cell) && cell.num == 1.5);
+    cell.num = -3;
+    CHECK(pure_cell_as(PURE_CELL_NUMBER, PURE_CELL_INTEGER, &cell) && cell.i64 == -3 && pure_cell_as(PURE_CELL_INTEGER, PURE_CELL_NUMBER, &cell) && cell.num == -3);
+    cell.i64 = INT64_C(9007199254740993);
+    CHECK(!pure_cell_as(PURE_CELL_INTEGER, PURE_CELL_NUMBER, &cell) && cell.i64 == INT64_C(9007199254740993));
+    /* Positions. */
+    CHECK(pure_op_whole(3) == PURE_FAULT_NONE && pure_op_whole(-0.0) == PURE_FAULT_NONE && pure_op_whole(0.5) == PURE_FAULT_LIMIT &&
+          pure_op_whole(-1e300) == PURE_FAULT_NONE && pure_op_within(0, 1) == PURE_FAULT_NONE && pure_op_within(-0.0, 1) == PURE_FAULT_NONE &&
+          pure_op_within(1, 1) == PURE_FAULT_NOT_FOUND && pure_op_within(-1, 1) == PURE_FAULT_NOT_FOUND &&
+          pure_op_within(0, 0) == PURE_FAULT_NOT_FOUND && pure_op_within(16777215, 16777216) == PURE_FAULT_NONE);
+    /* Numbers: one value's, CLAMP, and two. */
+    CHECK(signbit(pure_op_neg(0.0)) && pure_op_neg(-2.5) == 2.5 && pure_op_not(0.0) == 1 && pure_op_not(-0.0) == 1 && pure_op_not(1) == 0 &&
+          pure_op_floor(-0.5) == -1 && pure_op_floor(2.5) == 2 && signbit(pure_op_floor(-0.0)));
+    number = 5;
+    CHECK(pure_op_clamp(1, 3, &number) == PURE_FAULT_NONE && number == 3);
+    number = -5;
+    CHECK(pure_op_clamp(1, 3, &number) == PURE_FAULT_NONE && number == 1);
+    number = 2;
+    CHECK(pure_op_clamp(2, 2, &number) == PURE_FAULT_NONE && number == 2 && pure_op_clamp(3, 1, &number) == PURE_FAULT_CLAMP && number == 2);
+    number = 0.0;
+    CHECK(pure_op_clamp(-0.0, -0.0, &number) == PURE_FAULT_NONE && signbit(number)); /* -0 is below +0 */
+    const struct { uint8_t op; double a, b; int fault; double value; } numbers[] = {
+        {PURE_OP_ADD, 1e308, 1e308, PURE_FAULT_NON_FINITE, 0}, {PURE_OP_ADD, 0.1, 0.2, NONE, 0.1 + 0.2}, {PURE_OP_SUB, -1e308, 1e308, PURE_FAULT_NON_FINITE, 0},
+        {PURE_OP_SUB, 5, 7, NONE, -2}, {PURE_OP_MUL, 1e200, 1e200, PURE_FAULT_NON_FINITE, 0}, {PURE_OP_MUL, -3, 0.5, NONE, -1.5},
+        {PURE_OP_DIV, 1, 0, DIVIDE, 0}, {PURE_OP_DIV, 1, -0.0, DIVIDE, 0}, {PURE_OP_DIV, 0, 0, DIVIDE, 0}, {PURE_OP_DIV, 1, 4, NONE, 0.25},
+        {PURE_OP_DIV, 1e308, 1e-308, PURE_FAULT_NON_FINITE, 0},
+        {PURE_OP_LT, 1, 2, NONE, 1}, {PURE_OP_LT, 2, 2, NONE, 0}, {PURE_OP_LE, 2, 2, NONE, 1}, {PURE_OP_GT, 2, 1, NONE, 1}, {PURE_OP_GE, 1, 2, NONE, 0},
+        {PURE_OP_EQ, 0.0, -0.0, NONE, 1}, {PURE_OP_NE, 0.0, -0.0, NONE, 0}, {PURE_OP_NE, 1, 2, NONE, 1},
+        {PURE_OP_AND, 1, 1, NONE, 1}, {PURE_OP_AND, 1, 0, NONE, 0}, {PURE_OP_AND, 0, -0.0, NONE, 0}, {PURE_OP_OR, 0, 1, NONE, 1}, {PURE_OP_OR, 0, -0.0, NONE, 0},
+        {PURE_OP_MIN, 1, 2, NONE, 1}, {PURE_OP_MAX, 1, 2, NONE, 2}, {PURE_OP_MIN, -1e308, 1e308, NONE, -1e308},
+        /* the remainder takes the divisor's sign, as floor division leaves it; // is its quotient */
+        {PURE_OP_MOD, 7, 3, NONE, 1}, {PURE_OP_MOD, -7, 3, NONE, 2}, {PURE_OP_MOD, 7, -3, NONE, -2}, {PURE_OP_MOD, -7, -3, NONE, -1},
+        {PURE_OP_MOD, 5.5, 2, NONE, 1.5}, {PURE_OP_MOD, -5.5, 2, NONE, 0.5}, {PURE_OP_MOD, 1, 0, DIVIDE, 0}, {PURE_OP_MOD, 1, -0.0, DIVIDE, 0},
+        {PURE_OP_FLOORDIV, 7, 2, NONE, 3}, {PURE_OP_FLOORDIV, -7, 2, NONE, -4}, {PURE_OP_FLOORDIV, 7, -2, NONE, -4}, {PURE_OP_FLOORDIV, -7, -2, NONE, 3},
+        {PURE_OP_FLOORDIV, 5.5, 2, NONE, 2}, {PURE_OP_FLOORDIV, -5.5, 2, NONE, -3}, {PURE_OP_FLOORDIV, 1, 0, DIVIDE, 0},
+        {PURE_OP_FLOORDIV, 1e308, 1e-308, PURE_FAULT_NON_FINITE, 0},
+    };
+    for (size_t i = 0; i < LEN(numbers); ++i) {
+        double out = 0;
+        if ((int)pure_op_number(numbers[i].op, numbers[i].a, numbers[i].b, &out) != numbers[i].fault || (!numbers[i].fault && out != numbers[i].value)) {
+            fprintf(stderr, "number case %zu\n", i);
+            abort();
+        }
+    }
+    /* (zeros are signed: the lesser of the two zeros is -0, a remainder of nothing has the divisor's sign, a quotient
+     * of nothing the sign of the division) */
+    CHECK(pure_op_number(PURE_OP_MIN, 0.0, -0.0, &number) == PURE_FAULT_NONE && signbit(number) &&
+          pure_op_number(PURE_OP_MAX, -0.0, 0.0, &number) == PURE_FAULT_NONE && !signbit(number) &&
+          pure_op_number(PURE_OP_MOD, 6, -3, &number) == PURE_FAULT_NONE && number == 0 && signbit(number) &&
+          pure_op_number(PURE_OP_MOD, -6, 3, &number) == PURE_FAULT_NONE && number == 0 && !signbit(number) &&
+          pure_op_number(PURE_OP_FLOORDIV, 0, -5, &number) == PURE_FAULT_NONE && number == 0 && signbit(number) &&
+          pure_op_number(PURE_OP_FLOORDIV, 1, 1e300, &number) == PURE_FAULT_NONE && number == 0 && !signbit(number));
+    /* The lanes' and the batches' copy: the same answers (its instructions: every one of two numbers but FLOORDIV). */
+    static const uint8_t ops[] = {PURE_OP_ADD, PURE_OP_SUB, PURE_OP_MUL, PURE_OP_DIV, PURE_OP_LT, PURE_OP_LE, PURE_OP_GT, PURE_OP_GE,
+                                  PURE_OP_EQ, PURE_OP_NE, PURE_OP_AND, PURE_OP_OR, PURE_OP_MIN, PURE_OP_MAX, PURE_OP_MOD};
+    static const double pool[] = {0, -0.0, 1, -1, 2, 0.5, 3, 7, -3.5, 100, 255, 256, 65536.5, 1e308, -1e308, 4.9406564584124654e-324,
+                                  1e-308, 9007199254740992.0, 9007199254740994.0, -9007199254740992.0, 1e17, 0.1, -0.3};
+    uint32_t seed = 20261130;
+    for (unsigned round = 0; round < LEN(pool) * LEN(pool) + 100000; ++round) {
+        double a, b;
+        if (round < LEN(pool) * LEN(pool)) a = pool[round / LEN(pool)], b = pool[round % LEN(pool)];
+        else { /* wholes small and large, halves, and what is in the pool */
+            unsigned kind = next_random(&seed) % 4;
+            a = kind == 0 ? (double)((int)(next_random(&seed) % 2001) - 1000) : kind == 1 ? (double)next_random(&seed) * 4097.0 :
+                kind == 2 ? ((int)(next_random(&seed) % 2001) - 1000) / 8.0 : pool[next_random(&seed) % LEN(pool)];
+            kind = next_random(&seed) % 4;
+            b = kind == 0 ? (double)((int)(next_random(&seed) % 41) - 20) : kind == 1 ? (double)next_random(&seed) * 4097.0 :
+                kind == 2 ? ((int)(next_random(&seed) % 2001) - 1000) / 8.0 : pool[next_random(&seed) % LEN(pool)];
+        }
+        for (size_t o = 0; o < LEN(ops); ++o) {
+            double one = 0, other = 0;
+            bool ran = pure_op_number(ops[o], a, b, &one) == PURE_FAULT_NONE, also = number_op(ops[o], a, b, &other);
+            if (ran != also || (ran && memcmp(&one, &other, sizeof(one)))) {
+                fprintf(stderr, "op %u of %a and %a: %a (%d), the lanes' %a (%d)\n", (unsigned)ops[o], a, b, one, ran, other, also);
+                abort();
+            }
+        }
+    }
+}
+
+/* ---- What the verifier notes of the stack (module-run.h) ----------------
+ * A module written by hand, an instruction of each kind: at each, the stack's height, how many values the instruction
+ * takes and the type of the one it leaves, as the load keeps them for what makes code of a block. */
+static void stack_notes(void) {
+    enum { N, XS, AT = PURE_OP_INDEX_AT, LOOP = PURE_OP_LOOP, EACH = PURE_OP_EACH };
+    static const S nums[] = {{"n", 0}};
+    static const T states[] = {{"let.xs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}};
+    static const RF fields[] = {{"v", 0, 0}};
+    static const R records[] = {{"One", fields, 1}};
+    static const I inputs[] = {KEY("run", "KeyR")};
+    const struct { O op; uint8_t height, pops, pushed; } noted[] = {
+        {{C, 0, 5}, 0, 0, STACK_NUM}, {{C, 0, 2}, 1, 0, STACK_NUM}, {{LT, 0, 0}, 2, 2, STACK_BOOL}, {{JZ, 6, 0}, 1, 1, 0},
+        {{C, 0, 1}, 0, 0, STACK_NUM}, {{ST, N, 0}, 1, 1, 0},
+        /* 6: a list's instructions (an append takes its record's fields; PICK leaves a copy, SLIDE the top) */
+        {{C, 0, 7}, 0, 0, STACK_NUM}, {{LA, XS, 0}, 1, 1, 0}, {{XF, XS, 0}, 0, 0, STACK_INDEX}, {{IG, ITEM(XS, 0), 0}, 1, 1, STACK_NUM},
+        {{PICK, 0, 0}, 1, 0, STACK_NUM}, {{LC, XS, 0}, 2, 0, STACK_NUM}, {{SLIDE, 1, 0}, 3, 2, STACK_NUM}, {{ADD, 0, 0}, 2, 2, STACK_NUM},
+        {{ST, N, 0}, 1, 1, 0},
+        {{C, 0, 0}, 0, 0, STACK_NUM}, {{AT, XS, 0}, 1, 1, STACK_INDEX}, {{C, 0, 9}, 1, 0, STACK_NUM}, {{IS, ITEM(XS, 0), 0}, 2, 2, 0},
+        /* 19: i64s, and a call (it takes its parameter; its result is its signature's) */
+        {IC(3), 0, 0, STACK_I64}, {{PURE_OP_CALL, 0, 0}, 1, 1, 0}, {IC(4), 1, 0, STACK_I64}, {{PURE_OP_I64_ADD, 0, 0}, 2, 2, STACK_I64},
+        {{PURE_OP_NUM_FROM, 0, 0}, 1, 1, STACK_NUM}, {{ST, N, 0}, 1, 1, 0},
+        /* 25: a loop takes its bounds and its block begins with nothing; so a walk's, and a fold's (its value left after) */
+        {{C, 0, 0}, 0, 0, STACK_NUM}, {{C, 0, 3}, 1, 0, STACK_NUM}, {{LOOP, 1 | 4u << 16, 0}, 2, 2, 0},
+        {{L, N, 0}, 0, 0, STACK_NUM}, {{PURE_OP_LOCAL_LOAD, 1, 0}, 1, 0, STACK_NUM}, {{ADD, 0, 0}, 2, 2, STACK_NUM}, {{ST, N, 0}, 1, 1, 0},
+        {{EACH, WALKING(XS, 3), 0}, 0, 0, 0}, {{ROW, XS, 0}, 0, 0, STACK_INDEX}, {{IG, ITEM(XS, 0), 0}, 1, 1, STACK_NUM}, {{ST, N, 0}, 1, 1, 0},
+        {{FOLD, FOLDING(PURE_FOLD_SUM, XS, 3), 0}, 0, 0, STACK_NUM}, {{ROW, XS, 0}, 0, 0, STACK_INDEX},
+        {{IG, ITEM(XS, 0), 0}, 1, 1, STACK_NUM}, {{C, 1, 1}, 1, 0, STACK_BOOL}, {{ST, N, 0}, 1, 1, 0},
+        /* 41: a join (the branch at 44 brings the stack it left with) */
+        {{C, 1, 1}, 0, 0, STACK_BOOL}, {{JZ, 45, 0}, 1, 1, 0}, {{C, 0, 1}, 0, 0, STACK_NUM}, {{JMP, 46, 0}, 1, 0, 0},
+        {{C, 0, 2}, 0, 0, STACK_NUM}, {{ST, N, 0}, 1, 1, 0},
+        /* 47: the function: its parameter on its stack as it begins; RETURN takes its result */
+        {{PURE_OP_LOCAL_STORE, 0 | 3u << 8, 0}, 1, 1, 0}, {{PURE_OP_LOCAL_LOAD, 0 | 3u << 8, 0}, 0, 0, STACK_I64}, {{PURE_OP_RETURN, 0, 0}, 1, 1, 0},
+        /* 50: in no block: never verified, never run (the load makes it CONST 0) */
+        {{PURE_OP_I64_ADD, 0, 0}, 0, 0, STACK_NUM},
+    };
+    O code[LEN(noted)];
+    for (size_t i = 0; i < LEN(noted); ++i) code[i] = noted[i].op;
+    static const H handlers[] = {{1, 0, 47}};
+    static const FN fns[] = {{47, 3, 1, 1, {3, 3}, {0}}};
+    Spec spec = {nums, 1, inputs, 1, NULL, 0, handlers, 1, code, LEN(code), NULL, 0, states, 1, NULL, 0, NULL, 0, records, 1, NULL, 0};
+    CHECK(load_functions(spec, fns, 1, &module_a) == PURE_OK);
+    for (uint32_t pc = 0; pc < LEN(noted); ++pc)
+        if (module_a.height[pc] != noted[pc].height || module_a.pops[pc] != noted[pc].pops || module_a.pushed[pc] != noted[pc].pushed) {
+            fprintf(stderr, "instruction %u: noted height %u, pops %u, pushed %u\n", (unsigned)pc, (unsigned)module_a.height[pc],
+                    (unsigned)module_a.pops[pc], (unsigned)module_a.pushed[pc]);
+            abort();
+        }
+    /* (and it runs: 5 < 2 is not so; xs = [7], n = 7 + 1, xs[0] = 9; f(3) + 4; + 0 + 1 + 2; the item; the sum; 1) */
+    PureApp app;
+    CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK);
+    CHECK(press(&app, 0) == PURE_OK && app.values[N].num == 1);
+    pure_app_stop(&app);
+    pure_module_release(&module_a);
+}
+
 int main(void) {
 
     number_texts();
@@ -8402,6 +8616,8 @@ int main(void) {
     typed_buffers();
     buffer_budgets();
     blocks_apart();
+    scalar_ops();
+    stack_notes();
     view_bodies();
     ranges();
     keyed();

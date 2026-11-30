@@ -18,8 +18,9 @@ enum { STATE_BYTES = 16, INPUT_BYTES = 16, FIELD_BYTES = 8,
  * named, T_KEY for the type of the named keyed list's key, T_LOCAL for what
  * the named local holds, T_STATE for the type of the number, bool or i64
  * state named. */
-enum { T_NUM = 1, T_BYTES = 2, T_TEXT = 3, T_CURSOR = 4, T_FIELD = 5, T_INDEX = 6, T_ITEM = 7, T_KEY = 8, T_LOCAL = 9,
-       T_BOOL = 10, T_STATE = 11, T_I64 = 12, T_LIST = 13 }; /* T_LIST: a list value, its owner the record of its items */
+enum { T_NUM = STACK_NUM, T_BYTES = STACK_BYTES, T_TEXT = STACK_TEXT, T_CURSOR = STACK_CURSOR, T_FIELD = 5, T_INDEX = STACK_INDEX,
+       T_ITEM = 7, T_KEY = 8, T_LOCAL = 9, T_BOOL = STACK_BOOL, T_STATE = 11, T_I64 = STACK_I64,
+       T_LIST = STACK_LIST }; /* T_LIST: a list value, its owner the record of its items */
 enum { FROM_PAYLOAD, FROM_COPY, FROM_CONSTANT, FROM_TEXT, FROM_ARENA, FROM_ARGUMENTS, FROM_HELD };
 /* Where an opcode may appear. */
 /* IN_ARGUMENTS: fields read where nothing is done with them (a view's arguments, a message's fields in a fold). */
@@ -606,6 +607,36 @@ static Origin flow_produce(const Flow *flow, const PureModule *m, const PureOp *
     }
 }
 
+/* What the verifier knows of the stack at pc is kept (module-run.h): the values the instruction takes and the type of the
+ * one it leaves. */
+static void note_stack(const PureModule *m, uint32_t pc, unsigned pops, unsigned char out) {
+    m->pops[pc] = (uint8_t)pops, m->pushed[pc] = out;
+}
+
+#ifdef PURE_STACK_TEST
+/* The test builds' check of those notes: a second stack, kept by the notes alone as module-run.h says they are read,
+ * is the verifier's own as each instruction begins, or the process ends there. */
+typedef struct { unsigned char types[PURE_MODULE_STACK]; int height; } Noted;
+static void noted_set(Noted *n, const unsigned char *types, int height) {
+    n->height = height;
+    memcpy(n->types, types, (size_t)height);
+}
+static void noted_check(const Noted *n, const unsigned char *types, int height, uint32_t pc) {
+    if (n->height == height && !memcmp(n->types, types, (size_t)height)) return;
+    fprintf(stderr, "pure: the stack kept by the verifier's notes is not the verifier's at instruction %u\n", (unsigned)pc);
+    abort();
+}
+/* The instruction at pc done. */
+static void noted_step(Noted *n, const PureModule *m, uint32_t pc) {
+    const PureOp *op = &m->code[pc];
+    n->height -= m->pops[pc];
+    if (m->pushed[pc]) n->types[n->height++] = m->pushed[pc];
+    if (op->op == PURE_OP_CALL)
+        for (uint32_t k = 0, first = m->function[op->arg].first + m->function[op->arg].params; k < m->function[op->arg].results; ++k)
+            n->types[n->height++] = signature_stack_type(m, first + k);
+}
+#endif
+
 /* Whether a walk among walks walks list. */
 static bool walking(const uint32_t *walked, unsigned walks, uint32_t list) {
     for (unsigned k = 0; k < walks; ++k)
@@ -654,6 +685,10 @@ PURE_COLD static const char *verify_code(const PureModule *m, PureBlock block, i
             owners[height] = (unsigned char)(types[height] == T_LIST ? m->signature_record[f->first + height] : 0);
             if (flow) origins[height] = (Origin){0, flow->items + f->first + (uint32_t)height};
         }
+#ifdef PURE_STACK_TEST
+    Noted noted;
+    noted_set(&noted, types, height);
+#endif
     for (uint32_t i = 0; i <= block.length; ++i) {
         uint32_t pc = block.start + i;
         /* Branches here brought an empty stack (target) or the stack of a join. */
@@ -672,15 +707,24 @@ PURE_COLD static const char *verify_code(const PureModule *m, PureBlock block, i
             if (flow && join != open) memcpy(join_origins[join], join_origins[open], (size_t)joins[join].height * sizeof(Origin));
             reachable = true;
             straight = i;
+#ifdef PURE_STACK_TEST
+            noted_set(&noted, types, height); /* (the stack a branch left with) */
+#endif
         } else if (target[i]) {
             if (reachable && height) REFUSE("join with different stacks");
             height = 0;
             reachable = true;
             straight = i;
+#ifdef PURE_STACK_TEST
+            noted_set(&noted, types, height);
+#endif
         }
         if (i == block.length) break;
         if (!reachable) REFUSE("unreachable instruction");
-        if (m->height) m->height[pc] = (uint8_t)height; /* the compiled code's slots (021) */
+        m->height[pc] = (uint8_t)height; /* what makes code of the block reads it (021), with what is noted below */
+#ifdef PURE_STACK_TEST
+        noted_check(&noted, types, height, pc);
+#endif
         const PureOp *op = &m->code[pc];
         if (op->op >= PURE_OP_KEPT_GET) REFUSE("unknown opcode"); /* (a module's own were refused as it loaded) */
         unsigned allowed = signature[op->op].where, kind = signature[op->op].arg, of = signature[op->op].of;
@@ -744,6 +788,10 @@ PURE_COLD static const char *verify_code(const PureModule *m, PureBlock block, i
             owners[to] = pick ? owners[from] : owners[height - 1];
             if (flow) origins[to] = pick ? origins[from] : origins[height - 1];
             if (!pick) height = from + 1;
+            note_stack(m, pc, pick ? 0 : arg + 1, types[to]); /* PICK leaves a copy; SLIDE takes the top and those under it, and leaves the top */
+#ifdef PURE_STACK_TEST
+            noted_step(&noted, m, pc);
+#endif
             continue;
         }
         uint32_t skip = 0;
@@ -891,6 +939,10 @@ PURE_COLD static const char *verify_code(const PureModule *m, PureBlock block, i
             if (flow) origins[height] = flow_produce(flow, m, op, out);
             types[height++] = out;
         }
+        note_stack(m, pc, pops, out);
+#ifdef PURE_STACK_TEST
+        noted_step(&noted, m, pc);
+#endif
         if (kind == A_TARGET) {
             if (arg <= pc || arg > block.start + block.length) REFUSE("branch not forward within its block");
             join = open;
@@ -1725,10 +1777,10 @@ static double floor_divide(double a, double b) {
 }
 
 /* FLOORDIV's and MOD's values, out of the step (its code and registers as they were: a branch in there costs every op). */
-static __attribute__((noinline)) double floor_quotient(double a, double b) {
+__attribute__((noinline)) double pure_number_floor_quotient(double a, double b) {
     return whole_pair(a, b) ? whole_divide(a, b) : floor_divide(a, b);
 }
-static __attribute__((noinline)) double modulo(double a, double b) { /* the divisor's sign, as floor division leaves it */
+__attribute__((noinline)) double pure_number_modulo(double a, double b) { /* the divisor's sign, as floor division leaves it */
     if (whole_pair(a, b)) return whole_mod(a, b);
     double value = fmod(a, b);
     if (value != 0 && (value < 0) != (b < 0)) value += b;
@@ -2172,8 +2224,8 @@ void pure_module_release(PureModule *m) {
     m->jit = NULL;
     m->batches = m->calls = false;
     m->runner = 0;
-    free(m->height);
-    m->height = NULL;
+    free(m->height), free(m->pops), free(m->pushed);
+    m->height = m->pops = m->pushed = NULL;
     free(m->list_buffer);
     m->list_buffer = NULL;
     free(m->reuse_from), free(m->reuse_length);
@@ -2273,7 +2325,8 @@ PURE_COLD PureResult pure_module_load(const void *bytes, size_t size, PureModule
     }
     out->code = out->storage;
     if (!(out->height = calloc(out->code_count + 1, 1)) || !(out->reuse_from = calloc(out->code_count + 1, sizeof(uint32_t))) ||
-        !(out->reuse_length = calloc(out->code_count + 1, sizeof(uint32_t)))) {
+        !(out->reuse_length = calloc(out->code_count + 1, sizeof(uint32_t))) || !(out->pops = calloc(out->code_count + 1, 1)) ||
+        !(out->pushed = calloc(out->code_count + 1, 1))) {
         result = PURE_ALLOCATION;
         REFUSE("out of memory", 0);
     }
@@ -2675,7 +2728,7 @@ PURE_COLD PureResult pure_module_load(const void *bytes, size_t size, PureModule
     for (uint32_t i = 0; i < out->functions; ++i) twice = hold_block(held, out->function[i].code, twice);
     for (uint32_t i = 0; i < out->views; ++i) twice = hold_block(held, out->view_code[i], twice);
     for (uint32_t pc = 0; pc < out->code_count; ++pc)
-        if (!held[pc]) out->code[pc] = (PureOp){.op = PURE_OP_CONST};
+        if (!held[pc]) out->code[pc] = (PureOp){.op = PURE_OP_CONST}, out->pops[pc] = 0, out->pushed[pc] = STACK_NUM;
     free(held);
     if (twice != UINT32_MAX) REFUSE("instruction in two blocks", twice);
     if (!event_sets(out) || !call_keep_lists(out)) {
@@ -2949,12 +3002,6 @@ int pure_module_column(const PureModule *m, uint32_t table, const char *name) {
 /* IEEE 754-2019 minimum/maximum on finite values: -0 orders below +0. */
 
 
-/* Whether two values that order as order (below zero: the first below) are related as a relation says (PureRelation). */
-static bool related(uint32_t relation, int order) {
-    return relation == PURE_LESS ? order < 0 : relation == PURE_LESS_EQUAL ? order <= 0 : relation == PURE_GREATER ? order > 0 :
-           relation == PURE_GREATER_EQUAL ? order >= 0 : relation == PURE_EQUAL ? order == 0 : order != 0;
-}
-
 static PureResult fault(PureApp *app, PureFault kind, uint32_t pc) {
     app->fault = kind;
     app->fault_pc = pc;
@@ -3116,9 +3163,6 @@ static __attribute__((cold, noinline)) bool cursor_at(const PureApp *app, uint32
     *at = (double)position;
     return true;
 }
-
-/* x / 2^n rounded down, whatever the sign (027's RIGHT). */
-static inline int64_t floor_shift(int64_t x, unsigned n) { return x >= 0 ? x >> n : ~(~x >> n); }
 
 static bool take_byte(void *context, PureSpan span) {
     if (span.size) *(unsigned char *)context = span.data[0];
@@ -4575,14 +4619,13 @@ static inline __attribute__((always_inline)) int step(Frame *frame, const PureOp
     case PURE_OP_CONST: stack[sp++].i64 = op->integer; NEXT; /* the bits: a number's, a bool's or an i64's */
     case PURE_OP_LOAD: stack[sp++].i64 = values[arg].i64; NEXT;
     case PURE_OP_NOW: stack[sp++].num = app->now; NEXT;
-    case PURE_OP_FLOOR: top->num = floor(top->num); NEXT;
+    case PURE_OP_FLOOR: top->num = pure_op_floor(top->num); NEXT;
     case PURE_OP_STORE: case PURE_OP_CUR_STORE: values[arg].i64 = stack[--sp].i64; NEXT;
-    case PURE_OP_NEG: top->num = -top->num; NEXT;
-    case PURE_OP_NOT: top->num = top->num == 0; NEXT;
+    case PURE_OP_NEG: top->num = pure_op_neg(top->num); NEXT;
+    case PURE_OP_NOT: top->num = pure_op_not(top->num); NEXT;
     case PURE_OP_CLAMP: {
         double high = stack[--sp].num, low = stack[--sp].num;
-        if (low > high) { kind = PURE_FAULT_CLAMP; FAILED; }
-        stack[sp - 1].num = maximum(low, minimum(stack[sp - 1].num, high));
+        if ((kind = pure_op_clamp(low, high, &stack[sp - 1].num))) FAILED;
         NEXT;
     }
     case PURE_OP_FIELD: {
@@ -4672,7 +4715,7 @@ static inline __attribute__((always_inline)) int step(Frame *frame, const PureOp
     case PURE_OP_CUR_MOVE: case PURE_OP_INDEX_MOVE: {
         double count = stack[--sp].num;
         Slot *at = &stack[sp - 1];
-        if (count != floor(count)) { kind = PURE_FAULT_LIMIT; FAILED; }
+        if ((kind = pure_op_whole(count))) FAILED;
         if (op->op == PURE_OP_INDEX_MOVE) {
             size_t items = pure_list_count(app->lists[at->bytes.owner]);
             at->num = maximum(0, minimum(at->num + count, items ? (double)(items - 1) : 0));
@@ -4691,7 +4734,7 @@ static inline __attribute__((always_inline)) int step(Frame *frame, const PureOp
     }
     case PURE_OP_CUR_AT: {
         double count = top->num;
-        if (count != floor(count)) { kind = PURE_FAULT_LIMIT; FAILED; }
+        if ((kind = pure_op_whole(count))) FAILED;
         if (!cursor_at(app, arg, count, &top->num)) { kind = PURE_FAULT_NOT_FOUND; FAILED; }
         top->bytes.owner = (uint16_t)(arg & 0xFFFF);
         NEXT;
@@ -4957,37 +5000,26 @@ static inline __attribute__((always_inline)) int step(Frame *frame, const PureOp
     /* i64s: exact, and failing as OVERFLOW past their range */
     case PURE_OP_I64_ADD: case PURE_OP_I64_SUB: case PURE_OP_I64_MUL: {
         int64_t b = stack[--sp].i64, a = stack[sp - 1].i64, r;
-        bool over = op->op == PURE_OP_I64_ADD ? __builtin_add_overflow(a, b, &r) :
-                    op->op == PURE_OP_I64_SUB ? __builtin_sub_overflow(a, b, &r) : __builtin_mul_overflow(a, b, &r);
-        if (over) { kind = PURE_FAULT_OVERFLOW; FAILED; }
+        if ((kind = pure_op_i64(op->op, a, b, &r))) FAILED;
         stack[sp - 1].i64 = r;
         NEXT;
     }
-    case PURE_OP_I64_DIV: case PURE_OP_I64_MOD: { /* floored: the remainder takes the divisor's sign */
+    case PURE_OP_I64_DIV: case PURE_OP_I64_MOD: {
         int64_t b = stack[--sp].i64, a = stack[sp - 1].i64;
-        if (b == 0) { kind = PURE_FAULT_DIVIDE; FAILED; }
-        if (b == -1) { /* the least i64 over -1 is past the range; any remainder by -1 is 0 */
-            if (op->op == PURE_OP_I64_DIV && a == INT64_MIN) { kind = PURE_FAULT_OVERFLOW; FAILED; }
-            stack[sp - 1].i64 = op->op == PURE_OP_I64_DIV ? -a : 0;
-            NEXT;
-        }
-        int64_t q = a / b, r = a % b;
-        if (r != 0 && (r < 0) != (b < 0)) { --q; r += b; }
-        stack[sp - 1].i64 = op->op == PURE_OP_I64_DIV ? q : r;
+        if ((kind = pure_op_i64_divide(op->op, a, b, &stack[sp - 1].i64))) FAILED;
+        NEXT;
+    }
+    case PURE_OP_I64_MIN: case PURE_OP_I64_MAX: {
+        int64_t b = stack[--sp].i64, a = stack[sp - 1].i64;
+        stack[sp - 1].i64 = pure_op_i64_least(op->op, a, b);
         NEXT;
     }
     case PURE_OP_I64_NEG:
-        if (top->i64 == INT64_MIN) { kind = PURE_FAULT_OVERFLOW; FAILED; }
-        top->i64 = -top->i64;
+        if ((kind = pure_op_i64_neg(top->i64, &top->i64))) FAILED;
         NEXT;
-    case PURE_OP_I64_MIN: case PURE_OP_I64_MAX: {
-        int64_t b = stack[--sp].i64, a = stack[sp - 1].i64;
-        stack[sp - 1].i64 = (op->op == PURE_OP_I64_MIN ? b < a : b > a) ? b : a;
-        NEXT;
-    }
     case PURE_OP_I64_COMPARE: {
         int64_t b = stack[--sp].i64, a = stack[sp - 1].i64;
-        stack[sp - 1].num = related(arg, (a > b) - (a < b));
+        stack[sp - 1].num = pure_op_i64_compare(arg, a, b);
         NEXT;
     }
     case PURE_OP_I64_FROM: case PURE_OP_NUM_FROM: { /* a whole number in range; an i64 within 2^53 */
@@ -5002,14 +5034,7 @@ static inline __attribute__((always_inline)) int step(Frame *frame, const PureOp
     }
     case PURE_OP_I64_BITS: { /* on integers in two's complement without end (027) */
         int64_t b = stack[--sp].i64, a = stack[sp - 1].i64, r;
-        if (arg == PURE_BITS_AND) r = a & b;
-        else if (arg == PURE_BITS_OR) r = a | b;
-        else if (arg == PURE_BITS_XOR) r = a ^ b;
-        else {
-            if (b < 0 || b > 63) { kind = PURE_FAULT_LIMIT; FAILED; }
-            if (arg == PURE_BITS_RIGHT) r = floor_shift(a, (unsigned)b);
-            else if (floor_shift(r = (int64_t)((uint64_t)a << b), (unsigned)b) != a) { kind = PURE_FAULT_OVERFLOW; FAILED; }
-        }
+        if ((kind = pure_op_i64_bits(arg, a, b, &r))) FAILED;
         stack[sp - 1].i64 = r;
         NEXT;
     }
@@ -5042,8 +5067,8 @@ static inline __attribute__((always_inline)) int step(Frame *frame, const PureOp
         NEXT;
     }
     case PURE_OP_INDEX_AT: /* the item at a whole position */
-        if (top->num != floor(top->num)) { kind = PURE_FAULT_LIMIT; FAILED; }
-        if (top->num < 0 || top->num >= (double)pure_list_count(app->lists[arg])) { kind = PURE_FAULT_NOT_FOUND; FAILED; }
+        if ((kind = pure_op_whole(top->num))) FAILED;
+        if ((kind = pure_op_within(top->num, (double)pure_list_count(app->lists[arg])))) FAILED;
         top->bytes.owner = (uint16_t)arg;
         NEXT;
     case PURE_OP_BYTES_SLICE: { /* from a up to before c, both whole and within */
@@ -5187,35 +5212,8 @@ static inline __attribute__((always_inline)) int step(Frame *frame, const PureOp
     }
     default: break;
     }
-    double b = stack[--sp].num, a = stack[sp - 1].num, value;
-    switch (op->op) {
-    case PURE_OP_ADD: value = a + b; break;
-    case PURE_OP_SUB: value = a - b; break;
-    case PURE_OP_MUL: value = a * b; break;
-    case PURE_OP_DIV:
-        if (b == 0) { kind = PURE_FAULT_DIVIDE; FAILED; }
-        value = a / b;
-        break;
-    case PURE_OP_LT: value = a < b; break;
-    case PURE_OP_LE: value = a <= b; break;
-    case PURE_OP_GT: value = a > b; break;
-    case PURE_OP_GE: value = a >= b; break;
-    case PURE_OP_EQ: value = a == b; break;
-    case PURE_OP_NE: value = a != b; break;
-    case PURE_OP_AND: value = a != 0 && b != 0; break;
-    case PURE_OP_OR: value = a != 0 || b != 0; break;
-    case PURE_OP_MIN: value = minimum(a, b); break;
-    case PURE_OP_MOD: /* the divisor's sign, as floor division leaves it (a zero too) */
-        if (b == 0) { kind = PURE_FAULT_DIVIDE; FAILED; }
-        value = modulo(a, b);
-        break;
-    case PURE_OP_FLOORDIV: /* MOD's quotient, exactly (027's stage 5): a less its remainder, divided, as Python's // */
-        if (b == 0) { kind = PURE_FAULT_DIVIDE; FAILED; }
-        value = floor_quotient(a, b);
-        break;
-    default: value = maximum(a, b); break;
-    }
-    if (!isfinite(value)) { kind = PURE_FAULT_NON_FINITE; FAILED; }
+    double b = stack[--sp].num, a = stack[sp - 1].num, value; /* two numbers */
+    if ((kind = pure_op_number(op->op, a, b, &value))) FAILED;
     stack[sp - 1].num = value;
     NEXT;
 }
@@ -5298,6 +5296,19 @@ int pure_run_iterate(Frame *frame) {
     int how = iterate(frame, &next);
     return how != STEP_NEXT ? how : next != UINT32_MAX ? STEP_NEXT : STEP_DONE;
 }
+
+#ifdef PURE_STACK_TEST
+/* The test builds' check of the executor against the verifier: as an instruction begins in one of the executor's own
+ * loops, its stack is as high as the verifier noted, or the process ends there. below: the height noted where the run
+ * began (a part of a block run on its own, as a range's bound is, begins above what the block had there; a block, and a
+ * function's frame, at 0). */
+static void stack_as_noted(const Frame *frame, uint32_t pc, unsigned below) {
+    if (frame->sp + below == frame->m->height[pc]) return;
+    fprintf(stderr, "pure: the stack is %zu high at instruction %u, where the verifier noted %u\n", frame->sp + below, (unsigned)pc,
+            (unsigned)frame->m->height[pc]);
+    abort();
+}
+#endif
 
 /* A frame for block, its fields set one by one: a block runs often (a
  * fold's item, a view's cell), and filling the whole frame each time (the
@@ -5570,6 +5581,9 @@ static __attribute__((noinline, aligned(64))) PureResult run_calls(const PureMod
             if (!frame.depth || (how = iterate(&frame, &pc)) != STEP_NEXT) break;
             continue;
         }
+#ifdef PURE_STACK_TEST
+        stack_as_noted(&frame, pc, top ? 0 : m->height[block.start]);
+#endif
         if ((how = step(&frame, &m->code[pc], pc, &pc, true)) == STEP_NEXT) continue;
         if (how != STEP_CALL && how != STEP_BACK && how != STEP_BATCH) break;
         Frame apart = frame; /* the frame's copy (no call sees the frame itself: its fields stay in registers) */
@@ -5607,6 +5621,9 @@ static __attribute__((noinline, aligned(64))) PureResult run_batches(const PureM
             if (!frame.depth || (how = iterate(&frame, &pc)) != STEP_NEXT) break;
             continue;
         }
+#ifdef PURE_STACK_TEST
+        stack_as_noted(&frame, pc, m->height[block.start]);
+#endif
         if ((how = step(&frame, &m->code[pc], pc, &pc, true)) == STEP_NEXT) continue;
         if (how != STEP_BATCH) break;
         Frame apart = frame; /* the frame's copy (no call sees the frame itself: its fields stay in registers) */
@@ -5637,6 +5654,9 @@ static __attribute__((aligned(64))) PureResult run(const PureModule *m, PureValu
             if (!frame.depth || (how = iterate(&frame, &pc)) != STEP_NEXT) break;
             continue;
         }
+#ifdef PURE_STACK_TEST
+        stack_as_noted(&frame, pc, m->height[block.start]);
+#endif
         if ((how = step(&frame, &m->code[pc], pc, &pc, false)) != STEP_NEXT) break;
     }
     return finish(&frame, how, result);

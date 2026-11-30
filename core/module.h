@@ -472,6 +472,10 @@ typedef struct {
     /* Which load this is, of the process's: never 0, never the same twice. Who keeps a module's address to ask later
      * whether it is the same module asks this instead, since another may come to that address once one is freed. */
     uint64_t serial;
+    /* What else the verifier knew of the operand stack at each instruction (its height is above): how many values the
+     * instruction takes off its top, and the type of the one it leaves there (0: none; module-run.h says how they are
+     * read). For what makes code of a block, which does not walk the code as the verifier did to find them again. */
+    uint8_t *pops, *pushed;
 } PureModule;
 
 /* Whether a state of m is transient (PURE_STATE_TRANSIENT). */
