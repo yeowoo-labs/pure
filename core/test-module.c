@@ -584,10 +584,13 @@ static void rejections(void) {
         snprintf(message_names[i], 8, "m%u", i);
         messages[i] = (I){message_names[i], NULL, PURE_KIND_MESSAGE, NULL, 0};
     }
-    for (unsigned i = 0; i < VIEWS; ++i) snprintf(view_names[i], 8, "v%u", i), views[i] = (V){view_names[i], 4, 1};
-    static const O counted[] = {{L, 0, 0}, {C, 0, 1}, {ADD, 0, 0}, {ST, 0, 0}, {L, 0, 0}};
+    static O counted[4 + VIEWS] = {{L, 0, 0}, {C, 0, 1}, {ADD, 0, 0}, {ST, 0, 0}}; /* then each view's own instruction */
+    for (unsigned i = 0; i < VIEWS; ++i) {
+        snprintf(view_names[i], 8, "v%u", i), views[i] = (V){view_names[i], 4 + i, 1};
+        counted[4 + i] = (O){L, 0, 0};
+    }
     static const H last[] = {{1 + 2 * (INPUTS - 1), 0, 4}};
-    CHECK(load((Spec){s1, 1, messages, INPUTS, views, VIEWS, last, 1, counted, 5, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+    CHECK(load((Spec){s1, 1, messages, INPUTS, views, VIEWS, last, 1, counted, 4 + VIEWS, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
                       NULL, 0}, &module_a) == PURE_OK && module_a.inputs == INPUTS && module_a.views == VIEWS);
     CHECK(pure_app_start(&wide, &module_a, (PureData){0}) == PURE_OK);
     CHECK(pure_app_message(&wide, INPUTS - 1, (PureSpan){0}) == PURE_OK && pure_app_message(&wide, 0, (PureSpan){0}) == PURE_OK &&
@@ -2487,6 +2490,7 @@ static void tables(void) {
         {ROW, 1, 0}, {IG, DONE, 0}, {JZ, 25, 0}, {TK, 1, 0}, {JMP, 26, 0}, {TK, 2, 0},         /* 20 mark */
         {ROW, 1, 0}, {XN, 1, 0},                                                             /* 26 pos */
         {ROW, 1, 0}, {XN, 1, 0}, {XL, 2, 0}, {XN, 1, 0}, {EQ, 0, 0},                           /* 28 here */
+        {ROW, 1, 0}, {IG, TITLE, 0},                                                         /* 33 a title of another table's */
     };
     static const H handlers[] = {{1, 0, 5}, {3, 5, 5}};
     static const V text_views[] = {{"current", 10, 8}};
@@ -2530,7 +2534,7 @@ static void tables(void) {
     bad = spec; bad.w = twice; bad.nw = 3;
     CHECK(load(bad, &module_b) == PURE_INVALID && strstr(error, "duplicate column"));
     static const W two_tables[] = {{"board", 2, 0, 1, 0}, {"title", 1, 2, 18, 2}, {"other", 2, 0, 1, 0},
-                                   {"title", 1, 4, 18, 2}, {"tasks", 0, 4, 26, 2}};
+                                   {"title", 1, 4, 33, 2}, {"tasks", 0, 4, 26, 2}};
     bad = spec; bad.w = two_tables; bad.nw = 5;
     CHECK(load(bad, &module_b) == PURE_OK);   /* column names belong to their table */
     static const W not_a_table[] = {{"title", 1, 1, 18, 2}};
@@ -8312,7 +8316,60 @@ static void buffer_budgets(void) {
     printf("{\"buffer_budgets\":%zu,\"steps\":[%u,%u]}\n", LEN(runs), steps[0], steps[1]);
 }
 
+/* ---- An instruction is one block's alone ---------------------------------
+ * What the load finds out of an instruction (the stack's height there, its plan, the step it is given) it finds for the
+ * block the instruction is in: a module whose blocks share one is refused, views' too. Here a view's body reads a
+ * typed buffer, and a table's filter is that body's last two instructions: the body's get was given the buffer's step,
+ * which the lanes that run a filter do not know (they took it for an arithmetic of two numbers, of a stack that held
+ * one). */
+static void blocks_apart(void) {
+    enum { N, ITEMS, BS };
+    static const S nums[] = {{"n", 0}};
+    static const T states[] = {{"items", 3, 1}, {"let.bs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}};
+    static const RF flag[] = {{"v", 2, 0}}, number[] = {{"x", 0, 0}};
+    static const R records[] = {{"One", flag, 1}, {"Item", number, 1}};
+    static const I inputs[] = {KEY("add", "KeyA")};
+    static const O code[] = {
+        {C, 0, 1}, {LA, ITEMS, 0}, /* 0 add: items.add(Item { x: 1 }) */
+        /* 2 the view any, a body: bs.add(One { v: true }), a local set, bs's first item */
+        {C, 1, 1}, {LA, BS, 0}, {C, 0, 0}, {LOCAL_S, LOCAL(0, -1), 0}, {XF, BS, 0}, {IG, ITEM(BS, 0), 0},
+        {XF, BS, 0}, {IG, ITEM(BS, 0), 0}, /* 8 a filter of its own: the same two instructions */
+    };
+    static const H handlers[] = {{1, 0, 2}};
+    static const V any[] = {{"any", 2, 6 | BOOL_VIEW}}, two[] = {{"any", 2, 6 | BOOL_VIEW}, {"first", 6, 2 | BOOL_VIEW}};
+    /* a table of items whose filter is the body's last two instructions; a view that is them (the executor would run
+     * it, knowing the step: refused all the same); and two tables of one filter */
+    static const W within[] = {{"open", 2 | (ITEMS + 1) << 8, 0, 6, 2}},
+                   same[] = {{"open", 2 | (ITEMS + 1) << 8, 0, 8, 2}, {"shut", 2 | (ITEMS + 1) << 8, 0, 8, 2}},
+                   apart[] = {{"open", 2 | (ITEMS + 1) << 8, 0, 8, 2}};
+    const struct { const V *views; size_t nviews; const W *tables; size_t ntables; uint32_t at; } shared[] = {
+        {any, 1, within, 1, 6}, {two, 2, apart, 1, 6}, {any, 1, same, 2, 8}};
+    for (size_t i = 0; i < LEN(shared); ++i) {
+        Spec spec = {nums, 1, inputs, 1, shared[i].views, shared[i].nviews, handlers, 1, code, LEN(code), NULL, 0, states, 2, NULL, 0,
+                     NULL, 0, records, 2, shared[i].tables, shared[i].ntables};
+        char where[16];
+        snprintf(where, sizeof(where), "(%u)", (unsigned)shared[i].at);
+        if (load(spec, &module_a) != PURE_INVALID || !strstr(error, "instruction in two blocks") || !strstr(error, where)) {
+            fprintf(stderr, "shared case %zu: %s\n", i, error);
+            abort();
+        }
+    }
+    /* Apart, it loads and runs: the body's get has the buffer's step, the filter's is the instruction it was, and the
+     * filter (bs holds nothing outside the view's evaluation: no item passes) answers as the executor does. */
+    Spec spec = {nums, 1, inputs, 1, any, 1, handlers, 1, code, LEN(code), NULL, 0, states, 2, NULL, 0, NULL, 0, records, 2, apart, 1};
+    CHECK(load(spec, &module_a) == PURE_OK && module_a.list_buffer[BS] && module_a.view_body[0] && module_a.view_plan[1]);
+    CHECK(module_a.code[7].op == PURE_OP_BUFFER_GET && module_a.code[9].op == IG);
+    PureApp app;
+    double value = 0;
+    CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK);
+    CHECK(press(&app, 0) == PURE_OK && press(&app, 0) == PURE_OK && pure_list_count(app.lists[ITEMS]) == 2);
+    CHECK(pure_app_view(&app, 0, &value) && value == 1 && pure_app_rows(&app, 1) == 0 && !app.buffers_missed);
+    pure_app_stop(&app);
+    pure_module_release(&module_a);
+}
+
 int main(void) {
+
     number_texts();
     behaviour();
     faults();
@@ -8344,6 +8401,7 @@ int main(void) {
     loops();
     typed_buffers();
     buffer_budgets();
+    blocks_apart();
     view_bodies();
     ranges();
     keyed();

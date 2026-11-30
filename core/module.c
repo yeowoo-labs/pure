@@ -2209,12 +2209,11 @@ static uint8_t anchor_step(const PureModule *m, uint8_t op, uint32_t arg) {
     }
 }
 
-/* Block's instructions marked in held, as whose (1 a view's, 2 a handler's or a function's): the first of them that is a
- * handler's or a function's and another block's too (views may share one), else twice as it was. */
-PURE_COLD static uint32_t hold_block(unsigned char *held, PureBlock block, unsigned char whose, uint32_t twice) {
+/* Block's instructions marked in held: the first of them that is another block's too, else twice as it was. */
+PURE_COLD static uint32_t hold_block(unsigned char *held, PureBlock block, uint32_t twice) {
     for (uint32_t pc = block.start; pc < block.start + block.length; ++pc) {
-        if ((held[pc] & 2 || (held[pc] && whose == 2)) && twice == UINT32_MAX) twice = pc;
-        held[pc] |= whose;
+        if (held[pc] && twice == UINT32_MAX) twice = pc;
+        held[pc] = 1;
     }
     return twice;
 }
@@ -2659,19 +2658,22 @@ PURE_COLD PureResult pure_module_load(const void *bytes, size_t size, PureModule
         if (!loops_own_slots(out, out->handler[i].code)) { why = "loop's slot set in its block"; goto refused; }
     }
     flowing = NULL; /* every block is verified: the flow is whole */
-    /* A handler's or a function's instruction is its block's alone: what the load proves of it (its height, its plan)
-     * is that block's (one shared gave a function a handler's plan: a list lent there was the call's, emptied at its
-     * return); views may share a block. One in no block never runs and was never verified: it becomes CONST 0, so the
-     * passes below, which read every instruction's arguments, read only what was verified. */
+    /* An instruction is its block's alone (a handler's, a function's, a view's): what the load finds out of it (the
+     * stack's height there, its plan, the step it is given) it finds for that block, and another block running the
+     * instruction would run it by what was found for the first (one shared gave a function a handler's plan: a list
+     * lent there was the call's, emptied at its return; one shared by two views gave a table's filter, which the lanes
+     * run, the step a typed buffer has in a view's body, which the lanes do not know). One in no block never runs and
+     * was never verified: it becomes CONST 0, so the passes below, which read every instruction's arguments, read only
+     * what was verified. */
     unsigned char *held = calloc(out->code_count + 1, 1);
     if (!held) {
         result = PURE_ALLOCATION;
         REFUSE("out of memory", 0);
     }
     uint32_t twice = UINT32_MAX;
-    for (uint32_t i = 0; i < out->handlers; ++i) twice = hold_block(held, out->handler[i].code, 2, twice);
-    for (uint32_t i = 0; i < out->functions; ++i) twice = hold_block(held, out->function[i].code, 2, twice);
-    for (uint32_t i = 0; i < out->views; ++i) twice = hold_block(held, out->view_code[i], 1, twice);
+    for (uint32_t i = 0; i < out->handlers; ++i) twice = hold_block(held, out->handler[i].code, twice);
+    for (uint32_t i = 0; i < out->functions; ++i) twice = hold_block(held, out->function[i].code, twice);
+    for (uint32_t i = 0; i < out->views; ++i) twice = hold_block(held, out->view_code[i], twice);
     for (uint32_t pc = 0; pc < out->code_count; ++pc)
         if (!held[pc]) out->code[pc] = (PureOp){.op = PURE_OP_CONST};
     free(held);
