@@ -8941,6 +8941,41 @@ static void emitted_lists(void) {
     puts("{\"emitted_lists\":\"an index's list\"}");
 }
 
+/* A count's rounds in the emitted code (its own code, core/module-emit.c) put the event's arena back where the loop
+ * began, as the executor's do: 20,000 rounds that each make a text leave the arena no larger than one round needs. */
+static void emitted_rounds(void) {
+    static const S nums[] = {{"n", 0}};
+    enum { SAID = 1, LS_ = PURE_OP_LOCAL_STORE, LL_ = PURE_OP_LOCAL_LOAD, LOOP_ = PURE_OP_LOOP };
+    static const T others[] = {{"said", 1, 0}};
+    static const char *const constants[] = {""};
+    static const I inputs[] = {KEY("count", "KeyC")};
+    const O code[] = {IC(0), IC(20000), {LOOP_, 0 | PURE_LOOP_INTEGER | 3u << 16, 0}, {LL_, I64_LOCAL(0), 0}, {NTX, 2, 0},
+                      {PURE_OP_TEXT_SET, SAID, 0}};
+    static const H handlers[] = {{1, 0, 6}};
+    Spec spec = {nums, 1, inputs, 1, NULL, 0, handlers, 1, code, LEN(code), NULL, 0, others, 1, constants, 1, NULL, 0, NULL, 0, NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load(spec, &module_a) != PURE_OK) { fprintf(stderr, "emitted rounds: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load(spec, &module_b) == PURE_OK && !module_b.jit);
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    CHECK(press(&a, 0) == PURE_OK && press(&b, 0) == PURE_OK && a.work == b.work && !strcmp(state_text(&a, SAID), "19999") &&
+          !strcmp(state_text(&b, SAID), "19999"));
+    CHECK(a.arena.capacity == b.arena.capacity && a.arena.capacity <= 4096);
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_a);
+    pure_module_release(&module_b);
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    puts("{\"emitted_rounds\":\"the arena\"}");
+}
+
 int main(void) {
 
     number_texts();
@@ -8980,6 +9015,7 @@ int main(void) {
     emitted_flow();
     emitted_values();
     emitted_lists();
+    emitted_rounds();
     view_bodies();
     ranges();
     keyed();

@@ -52,12 +52,13 @@
 
 /* The registers the code keeps through a block (a call keeps them): the frame, how the run went (across the closing of
  * its calls), and what it reads often of the frame: its stack's slots, the event's locals, the states' values, the
- * app's lists (each a pointer there, read where it is used: a call changes whose a list is). x15 is
+ * app's lists (each a pointer there, read where it is used: a call changes whose a list is), the app and the work an
+ * event of it may count. x15 is
  * the emitter's own for a moment (a constant on its way to a slot); x16, x17 and d16 to d31 are a stencil's. Values:
  * x0 to x14 but x8, d0 to d7 (a call keeps none of them: before one, every value is in its slot).
  * The machine's frame, the same for every block's code (a function's code runs in the frame of the block that called):
  * [sp] x29 x30, [sp, 16] x19 to x26, [sp, 96] the innermost call's frame (the executor's Call, NULL: none). */
-enum { X_FRAME = 19, X_HOW = 20, X_STACK = 21, X_LOCALS = 22, X_VALUES = 23, X_LISTS = 24, X_TEMP = 15 };
+enum { X_FRAME = 19, X_HOW = 20, X_STACK = 21, X_LOCALS = 22, X_VALUES = 23, X_LISTS = 24, X_APP = 25, X_BUDGET = 26, X_TEMP = 15 };
 enum { FRAME_BYTES = 112, TOP_AT = 96 };
 static const uint16_t X_POOL = 0x7EFF, D_POOL = 0x00FF; /* x0-x7, x9-x14; d0-d7 */
 
@@ -65,7 +66,9 @@ enum { V_STEP, V_LOOP, V_EACH, V_ITERATE, V_BREAK, V_OPEN, V_CALL, V_RETURN, V_U
 
 typedef struct { uint32_t at, label; uint8_t kind; } Fix; /* a branch at a word, to a label: STENCIL_B26, B19 or B14 */
 typedef struct { uint32_t pc, to, block, loop, limit; } Jump; /* a branch seen: where it is and goes, the block and loop it is in, where that ends */
-typedef struct { uint32_t end, serial, body, iterate, after; } Open; /* a loop open in the walk: its block's end, its labels */
+/* A loop open in the walk: its block's end, its labels; its LOOP's place, what a round counts, and whether its rounds
+ * are the code's own (a count's, of a kind the stencils take: an i64's or a number's). */
+typedef struct { uint32_t end, serial, body, iterate, after, pc, amount; bool own, integer; } Open;
 typedef struct { uint32_t pc, label; uint8_t kind; } Exit; /* a fault's way out: the instruction, the fault */
 /* A value of the stack: in its slot, a constant (its bits), or a register. kind: what the verifier noted it is
  * (STACK_; 0: not known here, as past a place two ways meet). */
@@ -400,10 +403,12 @@ static void read_frame(Emit *e, bool whole) {
     if (!whole) return;
     registers[0] = X_FRAME, registers[1] = X_VALUES;
     place_with(e, ST_LOAD_AT, registers, offsetof(Frame, values) / 8, 0);
-    registers[1] = X_TEMP;
+    registers[1] = X_APP;
     place_with(e, ST_LOAD_AT, registers, offsetof(Frame, app) / 8, 0);
-    registers[0] = X_TEMP, registers[1] = X_LISTS;
+    registers[0] = X_APP, registers[1] = X_LISTS;
     place_with(e, ST_LOAD_AT, registers, offsetof(PureApp, lists) / 8, 0);
+    registers[1] = X_BUDGET;
+    place(e, ST_BUDGET, registers, NULL, 0, 0);
 }
 
 /* The label of where the code goes on at an instruction's number, from within a loop (or none: depth 0) of a block
@@ -736,13 +741,33 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
         while (depth && pc == open[depth - 1].end) { /* a loop's block ran: again, or on (an inner loop's first) */
             const Open *loop = &open[--depth];
             bind(e, loop->iterate);
-            put(e, MOV_X0_FRAME);
-            call(e, V_ITERATE);
-            put(e, CBNZ_W0_OVER);
-            branch(e, B, loop->body);
-            put(e, cmp_w0(STEP_DONE));
-            put(e, BEQ_OVER);
-            branch(e, B, e->leave);
+            if (loop->own) {
+                /* A count's round as the executor's iterate makes it, on the frame's loop (the depth'th of this
+                 * frame's): the arena as the loop began; the round counted, and past the last the loop closed; the
+                 * round's work counted, or the fault, at the LOOP; the loop's value in its local. */
+                uint8_t at = (uint8_t)take(e, false), loops[2] = {X_FRAME, X_TEMP}, address[2] = {X_TEMP, at}, frame[2] = {X_FRAME, at},
+                        work[2] = {X_APP, X_BUDGET};
+                uint32_t closed = new_label(e);
+                place_with(e, ST_LOAD_AT, loops, offsetof(Frame, loops) / 8, 0);
+                if (depth) place_with(e, ST_OFFSET, address, (int64_t)(depth * sizeof(Loop)), 0);
+                else place(e, ST_MOVE, address, NULL, 0, 0); /* (the frame's first loop: where its loops begin) */
+                place(e, ST_ROUND_ARENA, frame, NULL, 0, 0);
+                place(e, ST_ROUND_COUNT, &at, NULL, closed, 0);
+                place_with(e, ST_ROUND_WORK, work, loop->amount, loop->pc);
+                place(e, loop->integer ? ST_ROUND_I64 : ST_ROUND_NUM, &at, NULL, 0, 0);
+                branch(e, B, loop->body);
+                bind(e, closed);
+                place(e, ST_LOOP_DONE, frame, NULL, 0, 0);
+                e->used_x &= (uint16_t)~(1u << at);
+            } else {
+                put(e, MOV_X0_FRAME);
+                call(e, V_ITERATE);
+                put(e, CBNZ_W0_OVER);
+                branch(e, B, loop->body);
+                put(e, cmp_w0(STEP_DONE));
+                put(e, BEQ_OVER);
+                branch(e, B, e->leave);
+            }
             bind(e, loop->after);
             apart = true;
         }
@@ -782,8 +807,14 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
         case PURE_OP_LOOP: case PURE_OP_EACH: {
             uint32_t ends = pc + 1 + (op->arg >> 16);
             if (depth == m->nesting) { e->failed = true; break; } /* (the room for them; one that ends past where it may leaves a label unbound) */
-            Open *loop = &open[depth++];
-            *loop = (Open){ends, ++e->loops, new_label(e), new_label(e), new_label(e)};
+            Open *loop = &open[depth];
+            bool written;
+            uint32_t amount = (op->arg >> 16) + 1;
+            *loop = (Open){ends, ++e->loops, new_label(e), new_label(e), new_label(e), pc, amount,
+                           op->op == PURE_OP_LOOP && taking(ST_ROUND_WORK, amount, &written) != STENCIL_NONE &&
+                               (!depth || taking(ST_OFFSET, (int64_t)(depth * sizeof(Loop)), &written) != STENCIL_NONE),
+                           op->arg & PURE_LOOP_INTEGER};
+            ++depth;
             settle(e);
             put(e, MOV_X0_FRAME);
             put(e, movz_w(1, pc));
@@ -881,6 +912,7 @@ struct PureJit *pure_emit_make(const PureModule *m) {
                    sizeof(PureValue) == 8 && PURE_MODULE_STACK * sizeof(Slot) / 8 <= 4096 && sizeof(((Frame *)0)->sp) == 8 &&
                    offsetof(Frame, kind) % 4 == 0 && offsetof(Frame, fault_pc) % 4 == 0 && sizeof(((Frame *)0)->kind) == 4 &&
                    offsetof(Frame, app) % 8 == 0 && offsetof(PureApp, lists) % 8 == 0 && offsetof(PureApp, lists) / 8 < 4096 &&
+                   offsetof(Frame, loops) % 8 == 0 &&
                    (offsetof(Slot, bytes) + offsetof(PureBytes, owner)) % 2 == 0 && sizeof(((PureBytes *)0)->owner) == 2,
                    "the frame is read and written by 8 bytes at places a stencil's constant holds");
     static const uintptr_t helpers[VENEERS] = {

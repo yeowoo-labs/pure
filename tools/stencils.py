@@ -73,6 +73,7 @@ CHUNK = 2000
 
 # ---- What an instruction means: the function of core/module-ops.h, and the faults it may give (core/module.h's PureFault)
 FAULT = {'DIVIDE': 1, 'NON_FINITE': 2, 'CLAMP': 3, 'LIMIT': 4, 'NOT_FOUND': 5, 'OVERFLOW': 9, 'WORK': 10}
+QUIET = {'cmp', 'cmn', 'tst', 'fcmp', 'fcmpe', 'ccmp', 'ccmn', 'fccmp', 'fccmpe', 'cbz', 'cbnz', 'tbz', 'tbnz', 'str', 'strb', 'strh', 'stur', 'stp', 'nop', 'ret', 'br'}  # what writes no register
 OTHER = 15  # no fault: the exit of what a stencil leaves to the executor's step (the emitter writes the step's code there)
 OPS = ('+', '-', '*', '&', '|', '^', '<<', '>>')
 MEANS = {'+': ('pure_op_i64(PURE_OP_I64_ADD, {a}, {b}, &{r})', ('OVERFLOW',)),
@@ -335,7 +336,7 @@ class Compiler:
     def one(self, at, bodies):
         source, text, obj = (self.work / f'stencils-{os.getpid()}-{at}.{e}' for e in 'cso')
         exits = sorted({m for b in bodies for m in re.findall(r'\blose\d_\d+\b', b)})
-        head = ['#include "module-ops.h"', '#include "module-list-shape.h"', '#include <string.h>', 'typedef int64_t i64;', '#define TAIL',
+        head = ['#include "module-ops.h"', '#include "module-list-shape.h"', '#include "module-run.h"', '#include <string.h>', 'typedef int64_t i64;', '#define TAIL',
                 f'extern void next({PARAMS}); extern void head({PARAMS}); extern void fail({PARAMS}); extern void callee(void);',
                 'static inline double number_of(i64 bits) { double d; memcpy(&d, &bits, 8); return d; }',
                 'static inline i64 bits_of(double d) { i64 bits; memcpy(&bits, &d, 8); return bits; }',
@@ -351,10 +352,14 @@ class Compiler:
         name = None
         for line in asm.split('\n'):
             m = re.match(r'^(f\d+):', line)
+            code = line.split('//')[0].strip()
             if m:
                 name = m.group(1)
-            elif name in funcs and re.search(r'\b(sp|x29|x30)\b', line.split('//')[0]) and not line.lstrip().startswith('.'):
-                funcs[name]['framed'] = True
+            elif name in funcs and code and not code.startswith('.') and not code.endswith(':'):
+                if re.search(r'\b(sp|x29|x30)\b', code):
+                    funcs[name]['framed'] = True
+                mnemonic, _, rest = code.partition('\t')
+                funcs[name].setdefault('asm', []).append((mnemonic.strip(), [o.strip() for o in rest.split(',')] if rest.strip() else []))
         for e in (source, text, obj):
             e.unlink()
         return funcs
@@ -442,6 +447,24 @@ def derive(s, alias, base, variants, cross):
         return {'words': [a['words'][at[0]]], 'relocs': [[0, CALL26, 'callee']], 'holes': [], 'consts': [], 'n': 0}, None
     if any(f.get('framed') for f in base):
         return None, 'the compiler gave it a frame'
+    # What a stencil leaves to the executor's step (its other way out, no fault) it leaves with every register as it
+    # was but its result's: the emitter writes the values to their slots from their registers there. An exit takes no
+    # arguments, so the compiler is free to use an argument's register on the way to one: the assembly before the last
+    # branch to that exit is read for an instruction that writes one (its first operand; both of an ldp).
+    for placement, f in enumerate(base):
+        lines = f.get('asm', [])
+        last = max((i for i, (_, ops) in enumerate(lines) if ops and ops[-1] == f'lose2_{OTHER}'), default=-1)
+        if last < 0:
+            continue
+        placed = places(kinds, placement)
+        free = {f'{placed[-1][0]}{placed[-1][1]}'} if kind == 'set' and alias is None else set()
+        for mnemonic, ops in lines[:last]:
+            if mnemonic in QUIET or re.fullmatch(r'b(\.?(eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le))?', mnemonic):
+                continue
+            for op in ops[:2 if mnemonic == 'ldp' else 1]:
+                m = re.fullmatch(r'([xwdsv])(\d+)', op)
+                if m and int(m.group(2)) <= 7 and f'{"x" if m.group(1) in "xw" else "d"}{m.group(2)}' not in free:
+                    return None, 'its other way does not keep a register'
     same = lambda f, g: len(f['words']) == len(g['words']) and f['relocs'] == g['relocs']
     if not (same(a, b) and same(a, c)):
         return None, 'the placements differ in shape'
@@ -614,6 +637,20 @@ def shapes():
         'CELL_SET_NUM': spec('store', ('raw', '((double *)p1)[at] = p3', ('x', 'x', 'd', 'd'), (),
                                        f'uint64_t at = (uint64_t)p2; if (__builtin_expect(at >= ((const PureList *)p0)->count, 0)) {{ lose2_{OTHER}(); return; }}')),
         'LIST_CHANGED': spec('store', ('raw', '++((PureList *)p0)->version', ('x',))),
+        # a loop's round, as the executor's iterate makes it (core/module.c), in pieces no bigger than the compiler
+        # keeps in its own registers: the address a constant past another; the work an event may count (the app's
+        # budget, or the default); the arena as the loop began; the round counted, the other way out where the rounds
+        # are done; the round's work counted, or the fault; the loop's value in its local (a number's, an i64's); and
+        # the loop closed
+        'OFFSET': spec('set', ('raw', '(i64)((uint64_t)p0 + (uint64_t)kI0)', ('x',), ('I',))),
+        'BUDGET': spec('set', ('raw', '(i64)(app->work_budget ? app->work_budget : PURE_WORK_DEFAULT)', ('x',), (), 'const PureApp *app = (const PureApp *)p0;')),
+        'ROUND_ARENA': spec('store', ('raw', '((Frame *)p0)->arena->used = ((const Loop *)p1)->mark', ('x', 'x'))),
+        'ROUND_COUNT': spec('store', ('raw', '(void)0', ('x',), (), f'Loop *loop = (Loop *)p0; if (++loop->k >= loop->count) {{ lose2_{OTHER}(); return; }}')),
+        'ROUND_WORK': spec('store', ('raw', 'app->work += kI0', ('x', 'x'), ('I',),
+                                     f'PureApp *app = (PureApp *)p0; if (__builtin_expect((uint64_t)kI0 > (uint64_t)p1 - app->work, 0)) {{ lose2_{FAULT["WORK"]}(); return; }}')),
+        'ROUND_NUM': spec('store', ('raw', 'loop->slot->num = loop->low.num + (double)loop->k', ('x',), (), 'Loop *loop = (Loop *)p0;')),
+        'ROUND_I64': spec('store', ('raw', 'loop->slot->i64 = (int64_t)((uint64_t)loop->low.i64 + loop->k)', ('x',), (), 'Loop *loop = (Loop *)p0;')),
+        'LOOP_DONE': spec('store', ('raw', '(frame->end = loop->outer, --frame->depth)', ('x', 'x'), (), 'Frame *frame = (Frame *)p0; const Loop *loop = (const Loop *)p1;')),
     }
     for name, sym in (('ADD', '+'), ('SUB', '-'), ('MUL', '*'), ('DIV', '/'), ('MIN', 'min'), ('MAX', 'max'), ('LT', '<'), ('LE', '<='),
                       ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!='), ('AND', 'and'), ('OR', 'or')):
@@ -850,6 +887,17 @@ def probe(binary):
         write(lib, singles, named, report, check)
         if check.read_bytes() != KEPT.read_bytes():
             raise SystemExit('stencils: the file kept is not what this compiler makes (make stencils, and look at what moved)')
+        # The two refusals hold: a stencil written so that the compiler runs out of its own registers has a frame, and
+        # one whose way to the executor's step computes on the way there writes an argument's register. Neither may
+        # come out as a stencil.
+        framed = spec('store', ('raw', '(void)0', ('x', 'x'), (), 'Frame *frame = (Frame *)p0; Loop *loop = (Loop *)p1; PureApp *app = frame->app; '
+                                'frame->arena->used = loop->mark; if (++loop->k < loop->count) { uint64_t budget = app->work_budget ? app->work_budget : PURE_WORK_DEFAULT; '
+                                f'if (__builtin_expect(INT64_C(21) > budget - app->work, 0)) {{ lose2_{FAULT["WORK"]}(); return; }} app->work += INT64_C(21); '
+                                f'loop->slot->num = loop->low.num + (double)loop->k; lose2_{OTHER}(); return; }} frame->end = loop->outer; --frame->depth;'))
+        careless = spec('store', ('raw', '(void)0', ('x', 'x'), (), f'i64 *q = (i64 *)p0; if (q[0]) {{ q[1] = q[2] + q[3] * q[4] + q[5] * q[6] + q[7] * q[8]; lose2_{OTHER}(); return; }}'))
+        refused = [why for _, why in treat(Compiler(work), [(framed, None), (careless, None)], False, {})]
+        if refused != ['the compiler gave it a frame', 'its other way does not keep a register']:
+            raise SystemExit(f'stencils: what should be refused is not: {refused}')
         rnd, order = random.Random(23), list(lib)
         asks, direct = [], []
         pool = {'x': [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
