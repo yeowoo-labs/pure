@@ -123,6 +123,14 @@ static inline __attribute__((always_inline)) PureFault pure_op_i64_neg(int64_t a
 
 /* I64_COMPARE: whether a and b are related as relation says. */
 static inline bool pure_op_i64_compare(uint32_t relation, int64_t a, int64_t b) { return related(relation, (a > b) - (a < b)); }
+/* The same written as the comparison itself, for where the relation is known as the code is compiled (the emitter's
+ * stencils, tools/stencils.py): of the order's three ways the compiler makes six instructions where the comparison
+ * is two. The executor's step, whose relation is its instruction's argument, calls the one above (this one in its
+ * place moved the executor's other instructions' code). core/test-module.c holds the two to the same answers. */
+static inline bool pure_op_i64_related(uint32_t relation, int64_t a, int64_t b) {
+    return relation == PURE_LESS ? a < b : relation == PURE_LESS_EQUAL ? a <= b : relation == PURE_GREATER ? a > b :
+           relation == PURE_GREATER_EQUAL ? a >= b : relation == PURE_EQUAL ? a == b : a != b;
+}
 
 /* I64_BITS: on integers in two's complement without end (027): AND, OR, XOR; a shift by b (LIMIT unless 0 to 63), right
  * rounding down, left failing as OVERFLOW where bits leave. */

@@ -166,6 +166,21 @@ fuzz-corpus:
 $(BUILD)/two-ways: tests/two-ways.c tests/two-ways.h cli/pure-run.c $(BUILD)/libpure.a $(HEADERS)
 	$(CC) $(CPPFLAGS) -DPURE_VERSION='"two-ways"' $(CFLAGS) $(INCLUDES) tests/two-ways.c $(BUILD)/libpure.a $(LDFLAGS) -lm $(LDLIBS) -o $@
 
+# The emitter's stencils (core/stencils-aarch64.inc, read by core/module-stencil.h): machine code gcc made of what the
+# instructions mean (core/module-ops.h), kept in the repository so that a build needs no more than a C compiler.
+# stencils makes the file again (gcc 14, about two minutes); stencils-verify makes it again and holds the file kept to
+# the same bytes, then holds each stencil, filled by the C the emitter fills it with for registers and constants drawn,
+# to the compiler's own code for the same function with those constants written in (tools/stencils.py). Not part of
+# check: they take the compiler the file was made with.
+.PHONY: stencils stencils-verify
+stencils:
+	python3 tools/stencils.py build
+$(BUILD)/stencil-probe: tests/stencil-probe.c core/module-stencil.h core/stencils-aarch64.inc
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) tests/stencil-probe.c $(LDFLAGS) $(LDLIBS) -o $@
+stencils-verify: $(BUILD)/stencil-probe
+	python3 tools/stencils.py probe $(BUILD)/stencil-probe
+
 check: all $(BUILD)/test-module $(BUILD)/test-module-sanitized $(BUILD)/test-tree-store $(BUILD)/test-tree-store-sanitized \
 		$(BUILD)/test-log $(if $(OPENSSL),$(BUILD)/test-link) $(BUILD)/test-message-json $(BUILD)/module-probe $(BUILD)/clock-back.so
 	$(BUILD)/test-tree-store

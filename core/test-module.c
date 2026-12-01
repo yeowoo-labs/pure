@@ -8456,6 +8456,20 @@ static void scalar_ops(void) {
     for (unsigned r = 0; r < 6; ++r)
         CHECK(pure_op_i64_compare(relations[r], 1, 2) == held[0][r] && pure_op_i64_compare(relations[r], 2, 2) == held[1][r] &&
               pure_op_i64_compare(relations[r], 2, 1) == held[2][r] && pure_op_i64_compare(relations[r], least, most) == held[0][r]);
+    /* And the comparison written for a relation that is known (the emitter's stencils) answers as it, each relation
+     * written out so that it is known here too. */
+    static const int64_t ends[] = {INT64_MIN, INT64_MIN + 1, -2, -1, 0, 1, 2, INT64_MAX - 1, INT64_MAX};
+    for (unsigned i = 0; i < LEN(ends); ++i)
+        for (unsigned j = 0; j < LEN(ends); ++j) {
+            int64_t x = ends[i], y = ends[j];
+            CHECK(pure_op_i64_related(PURE_LESS, x, y) == pure_op_i64_compare(relations[0], x, y) &&
+                  pure_op_i64_related(PURE_LESS_EQUAL, x, y) == pure_op_i64_compare(relations[1], x, y) &&
+                  pure_op_i64_related(PURE_GREATER, x, y) == pure_op_i64_compare(relations[2], x, y) &&
+                  pure_op_i64_related(PURE_GREATER_EQUAL, x, y) == pure_op_i64_compare(relations[3], x, y) &&
+                  pure_op_i64_related(PURE_EQUAL, x, y) == pure_op_i64_compare(relations[4], x, y) &&
+                  pure_op_i64_related(PURE_NOT_EQUAL, x, y) == pure_op_i64_compare(relations[5], x, y));
+            for (unsigned r = 0; r < 6; ++r) CHECK(pure_op_i64_related(relations[r], x, y) == pure_op_i64_compare(relations[r], x, y));
+        }
     /* A number an i64 where it is whole and in range (-2^63 is, 2^63 is not); an i64 a number within 2^53. */
     CHECK(pure_op_i64_from(0.0, &whole) == PURE_FAULT_NONE && whole == 0 && pure_op_i64_from(-0.0, &whole) == PURE_FAULT_NONE && whole == 0);
     CHECK(pure_op_i64_from(-9223372036854775808.0, &whole) == PURE_FAULT_NONE && whole == least);

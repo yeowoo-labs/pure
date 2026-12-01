@@ -4,7 +4,9 @@
 # what pure-run answered in the checks' 486 runs (research/experiments/029-across-machines); the job after the four
 # fails unless the four records hold the same runs with the same bytes: the answers do not depend on the machine or
 # the compiler. Each job records the runs once more with the emitter's code (PURE_EMIT=1: core/module-emit.c, arm64) and
-# fails unless that record is its first one's, byte for byte. Node is there for aup's comparison with the workbench, Python's cryptography for the link's receiver
+# fails unless that record is its first one's, byte for byte. The arm64 job with gcc makes the emitter's stencils again
+# (core/stencils-aarch64.inc: machine code gcc 14 made, kept in the repository) and fails unless the file is the same
+# and each stencil, filled, is the compiler's own code (make stencils-verify). Node is there for aup's comparison with the workbench, Python's cryptography for the link's receiver
 # written from the protocol's document alone, and the fonts for Vega's glyphs, pixels and shaping; what needs Chromium
 # (Vega's page), a display's card and the accessibility bus is left out by Vega's check. Vega's upstream.py fetches
 # the Unicode data and the HarfBuzz source that its conformance tests and HarfBuzz's own suite read: a fresh checkout
@@ -60,6 +62,9 @@ jobs:
         run: make -C aup -j"$(nproc)" && make -C aup check
       - name: pure
         run: make -C pure -j"$(nproc)" && make -C pure check AUP=../aup
+      - name: The emitter's stencils, held to the compiler they were made with (arm64, Debian's gcc 14)
+        if: matrix.os == 'ubuntu-24.04-arm' && matrix.cc == 'gcc'
+        run: make -C pure stencils-verify
       - name: What Vega's text tests read (the Unicode data and the HarfBuzz release they are held to)
         run: python3 vega/text/upstream.py --fetch
       - name: vega

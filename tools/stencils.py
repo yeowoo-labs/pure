@@ -1,0 +1,776 @@
+#!/usr/bin/env python3
+"""The stencils the emitter puts code together from (core/module-emit.c), made when Pure is built, not when it runs:
+core/stencils-aarch64.inc, kept in the repository, so a build needs no more than a C compiler.
+
+A stencil is the machine code of one small C function, compiled by gcc, with its holes found: the registers its
+operands and its result are in, and its constants. The function calls what an instruction means (core/module-ops.h) on
+arguments that are registers, and ends in a tail call of what follows:
+
+    void f(i64 x0, ..., i64 x7) { i64 r; if (pure_op_i64(PURE_OP_I64_ADD, x0, x1, &r)) { lose2_9(); return; }
+                                  return next(x0, x1, r, x3, ..., x7); }
+
+so its body is the instruction's code and nothing of a call: `adds x2, x0, x1; b.vs lose2_9` (the branch to next, its
+last word, is left out: what follows comes next). Nothing here knows an instruction's encoding:
+
+  registers   the same function compiled with its operands in three placements; a field of five bits that follows a
+              role through the three is that role's hole; the words rebuilt from the holes must be the compiler's
+  constants   a class of them (S: a shift's amount, 1..63; I: a small amount, 1..4095; O: a slot's number, 0..4095;
+              U: a constant to set, 0..65535): compiled with other values, the bits of a word that move are bits of
+              the value, or of v - 1, 64 - v, ...: one form a word (a run of them the form's lowest bits). Every value of the class is compiled and compared
+              (the stencils of one operation; the pairs on a sample and on pairs of values with structure); a value the
+              compiler treats apart is the hole's exception, and has a stencil of its own with the constant written in
+  pairs       two operations in one stencil, kept only where the compiler's body is shorter than its parts' together:
+              which two this machine joins is not written here
+  aliases     where a stencil writes its result before it has read an operand, a second body compiled with the result
+              in that operand's register
+
+A fault leaves by a branch to lose<site>_<kind> (site: which of the stencil's operations, 0 and 1 its operands', 2 its
+own; kind: the PureFault), the work running out to fail, a loop's or a branch's other way to head.
+
+  tools/stencils.py build [OUT]     core/stencils-aarch64.inc (or OUT) made again: gcc 14, about two minutes
+  tools/stencils.py same            made again and compared with the file kept: the same bytes, or it says what moved
+  tools/stencils.py probe PROBE     the file kept is what the compiler makes now; each stencil filled by the C that the
+                                    emitter fills it with (build/stencil-probe), for registers and constants drawn,
+                                    is the compiler's own code for the same function with those constants written in;
+                                    and each stencil of two constants is, on pairs of them (two shift amounts on
+                                    every pair, the others on 2,000 drawn)
+
+The compiler is pinned (gcc's major version is written in the file): another one makes other code, and then the file is
+made again and looked at.
+"""
+import bisect, json, os, random, re, struct, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+KEPT = ROOT / 'core' / 'stencils-aarch64.inc'
+CC = os.environ.get('STENCIL_CC', 'gcc')
+FIXED = [8, 9, 10, 11, 12, 13, 14, 15, 18]  # not the compiler's to use: a stencil's own are x16 and x17
+FLAGS = ['-O2', '-std=c17', '-fno-asynchronous-unwind-tables', '-ffunction-sections', '-w', '-fno-ipa-icf',
+         *[f'-ffixed-x{r}' for r in FIXED]]
+# (-fno-ipa-icf: gcc folds a function into another that computes the same with its operands in another order, and the
+# body is then the other's: a stencil's code would depend on what was compiled beside it)
+PARAMS = ', '.join(f'i64 x{i}' for i in range(8))
+# three placements of a stencil's registers, each keeping their order (a compiler may order a commutative instruction's
+# operands by register: the placements must agree on it)
+PERMS = [lambda j: j, lambda j: j + 1, lambda j: j + 2]
+JUMP26, CONDBR19, TSTBR14, CALL26 = 282, 280, 279, 283
+RELOCS = {JUMP26: 0, CONDBR19: 1, TSTBR14: 2, CALL26: 3}
+CHUNK = 2000
+
+# ---- What an instruction means: the function of core/module-ops.h, and the faults it may give (core/module.h's PureFault)
+FAULT = {'DIVIDE': 1, 'NON_FINITE': 2, 'CLAMP': 3, 'LIMIT': 4, 'NOT_FOUND': 5, 'OVERFLOW': 9, 'WORK': 10}
+OPS = ('+', '-', '*', '&', '|', '^', '<<', '>>')
+MEANS = {'+': ('pure_op_i64(PURE_OP_I64_ADD, {a}, {b}, &{r})', ('OVERFLOW',)),
+         '-': ('pure_op_i64(PURE_OP_I64_SUB, {a}, {b}, &{r})', ('OVERFLOW',)),
+         '*': ('pure_op_i64(PURE_OP_I64_MUL, {a}, {b}, &{r})', ('OVERFLOW',)),
+         '&': ('pure_op_i64_bits(PURE_BITS_AND, {a}, {b}, &{r})', ()),
+         '|': ('pure_op_i64_bits(PURE_BITS_OR, {a}, {b}, &{r})', ()),
+         '^': ('pure_op_i64_bits(PURE_BITS_XOR, {a}, {b}, &{r})', ()),
+         '<<': ('pure_op_i64_bits(PURE_BITS_LEFT, {a}, {b}, &{r})', ('LIMIT', 'OVERFLOW')),
+         '>>': ('pure_op_i64_bits(PURE_BITS_RIGHT, {a}, {b}, &{r})', ('LIMIT',))}
+# The instructions with a stencil of their own and none of two operations: the call of the meaning, its faults.
+ALONE = {'neg': ('pure_op_i64_neg({a}, &{r})', ('OVERFLOW',)),
+         'div': ('pure_op_i64_divide(PURE_OP_I64_DIV, {a}, {b}, &{r})', ('DIVIDE', 'OVERFLOW')),
+         'mod': ('pure_op_i64_divide(PURE_OP_I64_MOD, {a}, {b}, &{r})', ('DIVIDE', 'OVERFLOW')),
+         'min': ('(({r} = pure_op_i64_least(PURE_OP_I64_MIN, {a}, {b})), PURE_FAULT_NONE)', ()),
+         'max': ('(({r} = pure_op_i64_least(PURE_OP_I64_MAX, {a}, {b})), PURE_FAULT_NONE)', ())}
+RELATIONS = {'<': 'PURE_LESS', '<=': 'PURE_LESS_EQUAL', '>': 'PURE_GREATER', '>=': 'PURE_GREATER_EQUAL', '==': 'PURE_EQUAL',
+             '!=': 'PURE_NOT_EQUAL'}
+
+CLASSES = {'S': (1, 63), 'I': (1, 4095), 'O': (0, 4095), 'U': (0, 65535)}
+CLASS_NUMBER = {'S': 1, 'I': 2, 'O': 3, 'U': 4}
+RIGHT = {'+': ('I',), '-': ('I',), '<<': ('S',), '>>': ('S',)}    # the classes an operation's right operand may be
+NAMED = {'&': (0xFFFFFFFF, 0xFFFF, 0xFF), '^': (-1,)}             # constants written into a shape as they are
+BASE = {'S': (7, 13), 'I': (21, 37), 'O': (5, 9), 'U': (0x1234, 0x2345)}
+R = ('r',)
+# A leaf's number in the table an operand is looked up by (core/module-stencil.h): a register, a class, a named constant.
+LEAVES = [R, ('c', 'S'), ('c', 'I'), ('c', 'O'), ('c', 'U'), ('n', 0xFFFFFFFF), ('n', 0xFFFF), ('n', 0xFF), ('n', -1)]
+
+
+def lit(value):
+    return '(-INT64_C(9223372036854775807) - 1)' if value == -2 ** 63 else f'(-INT64_C({-value}))' if value < 0 else f'INT64_C({value})'
+
+
+# ---- A shape's C
+
+def code_of(tree, roles, consts, body, site=2):
+    """A tree's C: the expression of its value, its operations' statements added to body (each calls its meaning and
+    leaves by its fault's exit). roles: its register leaves, in order; consts: the classes of its constant holes."""
+    t = tree[0]
+    if t == 'r':
+        roles.append(None)
+        return f'p{len(roles) - 1}'
+    if t == 'c':
+        consts.append(tree[1])
+        return f'k{tree[1]}{len(consts) - 1}'
+    if t == 'n':
+        return lit(tree[1])
+    if t in ('op', 'alone'):
+        a = code_of(tree[2], roles, consts, body, 0)
+        b = code_of(tree[3], roles, consts, body, 1) if len(tree) > 3 else None
+        call, kinds = (MEANS if t == 'op' else ALONE)[tree[1]]
+        r = f't{len(body)}'
+        text = f'i64 {r}; PureFault f{r} = {call.format(a=a, b=b, r=r)}; '
+        if kinds:
+            text += f'if (__builtin_expect(f{r} != PURE_FAULT_NONE, 0)) {{ '
+            for kind in kinds[:-1]:
+                text += f'if (f{r} == PURE_FAULT_{kind}) {{ lose{site}_{FAULT[kind]}(); return; }} '
+            text += f'lose{site}_{FAULT[kinds[-1]]}(); return; }}'
+        else:
+            text += f'(void)f{r};'
+        body.append(text)
+        return r
+    kids = [code_of(k, roles, consts, body, n) for n, k in enumerate(tree[1:])] if t not in ('if', 'if2') else []
+    if t == 'load':
+        return f'((const i64 *){kids[0]})[{kids[1]}]'
+    if t == 'byte':
+        return f'(i64)((const unsigned char *){kids[0]})[{kids[1]}]'
+    if t == 'store':
+        return f'((i64 *){kids[0]})[{kids[1]}] = {kids[2]}'
+    if t == 'ge':  # an unsigned comparison: a position at or past a count
+        return f'(uint64_t)({kids[0]}) >= (uint64_t)({kids[1]})'
+    if t == 'lt':
+        return f'({kids[0]}) < ({kids[1]})'
+    if t == 'if':  # two i64s related: I64_COMPARE's meaning (written for a relation that is known), as a branch's condition
+        a, b = code_of(tree[2], roles, consts, body, 0), code_of(tree[3], roles, consts, body, 1)
+        return f'pure_op_i64_related({RELATIONS[tree[1]]}, {a}, {b})'
+    assert t == 'if2', tree  # two of them, a branch when either (|) or both (&) hold
+    return f'(({code_of(tree[2], roles, consts, body)}) {tree[1]} ({code_of(tree[3], roles, consts, body)}))'
+
+
+def spec(kind, tree, **more):
+    roles, consts, body = [], [], []
+    text = tree if isinstance(tree, str) else code_of(tree, roles, consts, body)
+    if kind == 'charge' and isinstance(tree, str):
+        roles, consts = [None] * more.pop('n', 1), list(more.pop('classes', ['I']))
+    return dict(kind=kind, text=text, body=body, n=len(roles), classes=consts, tree=tree, **more)
+
+
+def key_of(s, alias=None):
+    return f'{s["kind"]}|{"" if alias is None else alias}|{" ".join(s["body"])} {s["text"]}|{s.get("fault", "")}'
+
+
+def function(name, s, alias, perm, values):
+    """The C function of a spec: its registers placed by perm, its constant holes given values."""
+    kind, n = s['kind'], s['n']
+    args = [f'x{i}' for i in range(8)]
+    sub = lambda t: re.sub(r'\bk[SIOU](\d+)\b', lambda m: lit(values[int(m.group(1))]), re.sub(r'\bp(\d+)\b', lambda m: f'x{perm(int(m.group(1)))}', t))
+    text, body, call = sub(s['text']), sub(' '.join(s['body'])), ', '.join(args)
+    if kind == 'ret':
+        return f'void {name}(void) {{ }}'
+    if kind == 'jump':   # to head
+        return f'void {name}({PARAMS}) {{ TAIL return head({call}); }}'
+    if kind == 'call':   # the one word that calls: taken out of a function that does nothing else
+        return f'void {name}(void) {{ callee(); callee(); }}'  # twice: the last call of a function is a jump
+    if kind == 'check':  # the fault's exit when the text holds
+        return f'void {name}({PARAMS}) {{ {body} if (__builtin_expect({text}, 0)) {{ lose2_{s["fault"]}(); return; }} TAIL return next({call}); }}'
+    if kind == 'branch':  # to head when the text holds
+        return f'void {name}({PARAMS}) {{ {body} if (__builtin_expect({text}, 0)) {{ TAIL return head({call}); }} TAIL return next({call}); }}'
+    out = list(args)
+    if kind == 'charge':  # role 0 is the work left: to fail below the amount (the registers as they are), else less the amount
+        out[perm(0)] = f'x{perm(0)} - {text}'
+        return (f'void {name}({PARAMS}) {{ if (__builtin_expect((uint64_t)x{perm(0)} < (uint64_t){text}, 0)) {{ TAIL return fail({call}); }} '
+                f'TAIL return next({", ".join(out)}); }}')
+    if kind == 'store':
+        return f'void {name}({PARAMS}) {{ {body} {text}; TAIL return next({call}); }}'
+    assert kind == 'set', kind
+    out[perm(alias if alias is not None else n)] = text
+    return f'void {name}({PARAMS}) {{ {body} TAIL return next({", ".join(out)}); }}'
+
+
+# ---- The compiler's code
+
+def read_elf(path):
+    """A relocatable aarch64 object's functions: their words and relocations (word index, type, symbol)."""
+    data = Path(path).read_bytes()
+    assert data[:4] == b'\x7fELF' and data[4] == 2 and data[5] == 1
+    shoff, = struct.unpack_from('<Q', data, 0x28)
+    shentsize, shnum, _ = struct.unpack_from('<HHH', data, 0x3A)
+    secs = []
+    for i in range(shnum):
+        name, typ, _, _, off, size, link, info, _, _ = struct.unpack_from('<IIQQQQIIQQ', data, shoff + i * shentsize)
+        secs.append({'name': name, 'type': typ, 'off': off, 'size': size, 'link': link, 'info': info})
+    text = lambda sec, o: data[sec['off'] + o:data.index(b'\0', sec['off'] + o)].decode()
+    symtab = next(s for s in secs if s['type'] == 2)
+    syms = []
+    for i in range(symtab['size'] // 24):
+        name, info, _, shndx, value, size = struct.unpack_from('<IBBHQQ', data, symtab['off'] + i * 24)
+        syms.append({'name': text(secs[symtab['link']], name), 'info': info, 'shndx': shndx, 'value': value, 'size': size})
+    funcs, by_sec = {}, {}
+    for s in syms:
+        if s['info'] & 0xF == 2:
+            sec = secs[s['shndx']]
+            f = {'words': list(struct.unpack_from(f'<{s["size"] // 4}I', data, sec['off'] + s['value'])), 'relocs': [],
+                 'sec': s['shndx'], 'value': s['value'], 'size': s['size']}
+            funcs[s['name']] = f
+            by_sec.setdefault(s['shndx'], []).append(f)
+    for r in secs:
+        if r['type'] == 4:
+            for i in range(r['size'] // 24):
+                off, info, _ = struct.unpack_from('<QQq', data, r['off'] + i * 24)
+                for f in by_sec.get(r['info'], ()):
+                    if f['value'] <= off < f['value'] + f['size']:
+                        f['relocs'].append(((off - f['value']) // 4, info & 0xFFFFFFFF, syms[info >> 32]['name']))
+    return funcs
+
+
+LABEL = re.compile(r'^(\.L\w+):\s*(//.*)?$')
+STUB = re.compile(r'^\s+b\s+(next|head|fail|lose\d_\d+)\s*$')
+GONE = re.compile(r'^\s+(b|ret|br)\b(?!\.)')
+NAME = re.compile(r'(?<![\w.])\.L\w+')
+
+
+def threaded(asm):
+    """The compiler's assembly with every stub (a local label, then one unconditional branch out of the function, not
+    fallen into) taken out, and the branches to it sent where it went. It reads a label's line and the mnemonic `b`."""
+    lines = asm.split('\n')
+    code = [k for k, l in enumerate(lines) if l.strip() and not l.strip().startswith(('.', '//', '#')) and not re.match(r'^[\w.$]+:', l.strip())]
+    to, kill = {}, set()
+    for at, line in enumerate(lines):
+        m = LABEL.match(line)
+        if not m:
+            continue
+        i = bisect.bisect_right(code, at)
+        if i == 0 or i >= len(code):
+            continue
+        if any(l.strip() and not l.strip().startswith(('//', '#')) for l in lines[at + 1:code[i]]):
+            continue  # something between the label and the branch (a function's end, the next one's name): not a stub
+        t = STUB.match(lines[code[i]])
+        if t and GONE.match(lines[code[i - 1]]):
+            to[m.group(1)] = t.group(1)
+            kill |= {at, code[i]}
+    return '\n'.join('' if k in kill else NAME.sub(lambda m: to.get(m.group(0), m.group(0)), l) if '.L' in l else l for k, l in enumerate(lines))
+
+
+class Compiler:
+    def __init__(self, work):
+        self.work, self.count, self.batches = Path(work), 0, 0
+        self.version = subprocess.run([CC, '-dumpfullversion'], capture_output=True, text=True, check=True).stdout.strip()
+
+    def one(self, at, bodies):
+        source, text, obj = (self.work / f'stencils-{os.getpid()}-{at}.{e}' for e in 'cso')
+        exits = sorted({m for b in bodies for m in re.findall(r'\blose\d_\d+\b', b)})
+        head = ['#include "module-ops.h"', 'typedef int64_t i64;', '#define TAIL',
+                f'extern void next({PARAMS}); extern void head({PARAMS}); extern void fail({PARAMS}); extern void callee(void);',
+                *[f'extern void {e}(void);' for e in exits]]
+        source.write_text('\n'.join(head + bodies) + '\n')
+        subprocess.run([CC, *FLAGS, f'-I{ROOT / "core"}', '-S', str(source), '-o', str(text)], check=True)
+        text.write_text(threaded(text.read_text()))
+        subprocess.run([CC, '-c', str(text), '-o', str(obj)], check=True)
+        funcs = read_elf(obj)
+        for e in (source, text, obj):
+            e.unlink()
+        return funcs
+
+    def run(self, jobs):
+        """jobs: (spec, alias, perm, values) -> each one's words and relocations, in order."""
+        chunks = [jobs[i:i + CHUNK] for i in range(0, len(jobs), CHUNK)]
+        bodies = [[function(f'f{i}', *job) for i, job in enumerate(chunk)] for chunk in chunks]
+        out = []
+        with ThreadPoolExecutor(4) as pool:
+            for chunk, funcs in zip(chunks, pool.map(self.one, range(self.batches, self.batches + len(chunks)), bodies)):
+                out += [funcs[f'f{i}'] for i in range(len(chunk))]
+        self.batches += len(chunks)
+        self.count += len(jobs)
+        return out
+
+
+# ---- The holes
+
+def samples(cls, exhaustive, extra=()):
+    lo, hi = CLASSES[cls]
+    if exhaustive or cls == 'S':
+        return list(range(lo, hi + 1))
+    rnd = random.Random(cls)
+    s = {lo, lo + 1, lo + 2, hi, hi - 1, *BASE[cls]} | {v for k in range(17) for v in ((1 << k) - 1, 1 << k, (1 << k) + 1) if lo <= v <= hi}
+    return sorted(s | {v for v in extra if lo <= v <= hi} | {rnd.randint(lo, hi) for _ in range(16)})
+
+
+def base_values(s):
+    seen, out = {}, []
+    for cls in s['classes']:
+        out.append(BASE[cls][seen.get(cls, 0)])
+        seen[cls] = seen.get(cls, 0) + 1
+    return out
+
+
+def instance(st, regs, values):
+    """A stencil's words with its holes filled (as core/module-stencil.h's stencil_put fills them)."""
+    words = list(st['words'])
+    for k, v in zip(st['consts'], values):
+        if 'table' in k:
+            for w, x in k['table'][v]:
+                words[w] ^= x
+        else:
+            for w, i, j, sign, c in k['fields']:
+                words[w] = words[w] & ~(1 << i) | ((sign * v + c) >> j & 1) << i
+    for w, p, role in st['holes']:
+        words[w] = words[w] & ~(31 << p) | regs[role] << p
+    return words
+
+
+FORMS = [(1, 0)] + sorted(((sign, c) for sign in (1, -1) for c in range(-2, 66) if (sign, c) != (1, 0)), key=lambda f: (abs(f[1]), -f[0]))
+SIGNS = {}
+
+
+def signatures(values):
+    """For each form of a value (sign * v + c): the bit of it that gives each pattern over these values."""
+    if values not in SIGNS:
+        out = []
+        for sign, c in FORMS:
+            by = {}
+            for j in range(16, -1, -1):
+                by[tuple((sign * v + c) >> j & 1 for v in values)] = j
+            out.append(((sign, c), by))
+        SIGNS[values] = out
+    return SIGNS[values]
+
+
+def exit_of(sym):
+    return sym in ('next', 'head', 'fail') or re.fullmatch(r'lose\d_\d+', sym)
+
+
+def derive(s, alias, base, variants, cross):
+    """The holes of one stencil from its compilations: base (three placements of its registers), variants (for each
+    constant hole, (value, compiled) at the first placement), cross ((values, compiled) at the third)."""
+    kind, n = s['kind'], s['n']
+    roles = 0 if kind == 'ret' else n + (1 if kind == 'set' and alias is None else 0)
+    regs = [[perm(j) for j in range(roles)] for perm in PERMS]
+    a, b, c = base
+    if kind == 'call':  # the word with the call's relocation, nothing of the frame around it
+        at = [w for w, typ, sym in a['relocs'] if typ == CALL26 and sym == 'callee']
+        if not at:
+            return None, 'no call'
+        return {'words': [a['words'][at[0]]], 'relocs': [[0, CALL26, 'callee']], 'holes': [], 'consts': [], 'n': 0}, None
+    same = lambda f, g: len(f['words']) == len(g['words']) and f['relocs'] == g['relocs']
+    if not (same(a, b) and same(a, c)):
+        return None, 'the placements differ in shape'
+    for w, typ, sym in a['relocs']:
+        if typ not in (JUMP26, CONDBR19, TSTBR14) or not exit_of(sym):
+            return None, f'relocation {typ} to {sym}'
+    holes = []
+    for w, word in enumerate(a['words']):
+        fields = [(p, role) for role in range(roles) for p in range(28)
+                  if (word >> p) & 31 == regs[0][role] and (b['words'][w] >> p) & 31 == regs[1][role] and (c['words'][w] >> p) & 31 == regs[2][role]]
+        for other, r in ((b, regs[1]), (c, regs[2])):
+            rebuilt = word
+            for p, role in fields:
+                rebuilt = rebuilt & ~(31 << p) | r[role] << p
+            if rebuilt != other['words'][w]:
+                return None, 'a word is not its register fields'
+        holes += [(w, p, role) for p, role in fields]
+    st = {'words': list(a['words']), 'relocs': [list(r) for r in a['relocs']], 'holes': holes, 'consts': [], 'n': n}
+    for h, cls in enumerate(s['classes']):
+        breaks = [v for v, f in variants[h] if not same(a, f)]
+        good = [(v, f) for v, f in variants[h] if same(a, f)]
+        fields, bad = None, set()
+        for attempt in range(6):  # the bits that move over a few values are looked at; a value the compiler treats apart may be among them: again
+            look = random.Random(f'{h} {attempt}').sample(good, min(24, len(good)))
+            mask = [0] * len(a['words'])
+            for v, f in look:
+                for w, word in enumerate(f['words']):
+                    mask[w] |= word ^ look[0][1]['words'][w]
+            signs = signatures(tuple(v for v, _ in look))
+            fields, bad = [], set()
+            for w, m in enumerate(mask):  # a word's bits follow one form of the value (v, v - 1, 64 - v, ...): the form with the fewest values it fails on
+                bits = [i for i in range(32) if m >> i & 1]
+                if not bits:
+                    continue
+                sig = {i: tuple(f['words'][w] >> i & 1 for _, f in look) for i in bits}
+                best = None
+                for form, by in signs:
+                    if not all(sig[i] in by for i in bits):
+                        continue
+                    mine = [(w, i, by[sig[i]], *form) for i in bits]
+                    probe = {'words': a['words'], 'consts': [{'fields': mine}], 'holes': []}
+                    wrong = {v for v, f in good if instance(probe, [], [v])[w] != f['words'][w]}
+                    if best is None or len(wrong) < len(best[1]):
+                        best = (mine, wrong)
+                    if not wrong:
+                        break
+                if best is None:
+                    fields = None
+                    break
+                fields += best[0]
+                bad |= best[1]
+            if fields is not None:  # and the words that did not move among those looked at
+                probe = {'words': a['words'], 'consts': [{'fields': fields}], 'holes': []}
+                bad |= {v for v, f in good if instance(probe, [], [v]) != f['words']}
+                if len(bad) <= len(good) // 4:
+                    break
+        if cls == 'S' and (fields is None or bad):  # a small class: the compiler's words for every value, as differences
+            table = {v: [(w, f['words'][w] ^ a['words'][w]) for w in range(len(a['words'])) if f['words'][w] != a['words'][w]] for v, f in good}
+            st['consts'].append({'cls': cls, 'table': table, 'except': breaks})
+            continue
+        if fields is None:
+            return None, f'a constant of class {cls} is not a field'
+        k = {'cls': cls, 'fields': fields, 'except': sorted(set(breaks) | bad)}
+        if len(k['except']) > len(variants[h]) // 4:
+            return None, f'a constant of class {cls} is a field for too few values'
+        st['consts'].append(k)
+    for values, f in cross:
+        if any(v in k['except'] for v, k in zip(values, st['consts'])):
+            continue
+        if not same(a, f) or instance(st, regs[2], values) != f['words']:
+            return None, 'the holes are not independent'
+    if kind not in ('ret', 'jump'):
+        if st['relocs'] and st['relocs'][-1] == [len(st['words']) - 1, JUMP26, 'next']:
+            st['words'].pop()
+            st['relocs'].pop()
+        elif not any(sym == 'next' for _, _, sym in st['relocs']):
+            return None, 'no tail call of next'
+    if kind == 'set' and alias is None:  # may the result be an operand's register: no hole of the result before the operand's last
+        first = min((w for w, _, role in holes if role == n), default=0)
+        st['safe'] = [first >= max((w for w, _, role in holes if role == j), default=0) for j in range(n)]
+    return st, None
+
+
+def treat(cc, specs, exhaustive, extra):
+    """Every spec's stencil ((spec, alias) -> stencil or the reason there is none)."""
+    jobs, plan = [], []
+    rnd = random.Random(7)
+    for s, alias in specs:
+        base = base_values(s)
+        at = {'base': len(jobs)}
+        jobs += [(s, alias, perm, base) for perm in PERMS]
+        at['variants'] = []
+        for h, cls in enumerate(s['classes']):
+            values = samples(cls, exhaustive, extra.get(cls, ()))
+            at['variants'].append((len(jobs), values))
+            jobs += [(s, alias, PERMS[0], base[:h] + [v] + base[h + 1:]) for v in values]
+        at['cross'] = []
+        both = []
+        if len(s['classes']) == 2:  # two constants: also where they are equal, where they sum to a word's width, each at its ends
+            (lo0, hi0), (lo1, hi1) = (CLASSES[c] for c in s['classes'])
+            both = [[v, v] for v in (1, 8, 16, 31, 32, 63)] + [[v, t - v] for t in (32, 64) for v in (1, 7, 13, 16, 24, 31)]
+            both += [[lo0, lo1], [lo0, hi1], [hi0, lo1], [hi0, hi1]]
+            both = [v for v in both if lo0 <= v[0] <= hi0 and lo1 <= v[1] <= hi1]
+        for values in both + [[rnd.randint(*CLASSES[cls]) for cls in s['classes']] for _ in range(1 if len(s['classes']) < 2 else 24)]:
+            at['cross'].append((len(jobs), values))
+            jobs.append((s, alias, PERMS[2], values))
+        plan.append(at)
+    done = cc.run(jobs)
+    out = []
+    for (s, alias), at in zip(specs, plan):
+        out.append(derive(s, alias, done[at['base']:at['base'] + 3],
+                          [[(v, done[i + k]) for k, v in enumerate(values)] for i, values in at['variants']],
+                          [(values, done[i]) for i, values in at['cross']]))
+    return out
+
+
+# ---- The shapes: from rules, none picked for a module
+
+def leaves_of(op):
+    return [R] + [('c', cls) for cls in RIGHT.get(op, ())] + [('n', v) for v in NAMED.get(op, ())]
+
+
+def shapes():
+    singles = [('op', op, R, y) for op in OPS for y in leaves_of(op)]
+    named = {  # the stencils the emitter asks for by name (ST_ in the file)
+        'MOVE': spec('set', R), 'SET': spec('set', ('c', 'U')),
+        'LOAD': spec('set', ('load', R, R)), 'LOAD_AT': spec('set', ('load', R, ('c', 'O'))),
+        'BYTE': spec('set', ('byte', R, R)), 'BYTE_AT': spec('set', ('byte', R, ('c', 'O'))),
+        'STORE': spec('store', ('store', R, R, R)), 'STORE_AT': spec('store', ('store', R, ('c', 'O'), R)),
+        'PAST': spec('check', ('ge', R, R), fault=FAULT['NOT_FOUND']), 'PAST_SMALL': spec('check', ('ge', R, ('c', 'I')), fault=FAULT['NOT_FOUND']),
+        'BELOW': spec('branch', ('lt', R, R)), 'BELOW_SMALL': spec('branch', ('lt', R, ('c', 'I'))),
+        'CHARGE': spec('charge', 'kI0'), 'CHARGE_BY': spec('charge', 'p1', n=2, classes=[]),
+        'RETURN': spec('ret', ''), 'JUMP': spec('jump', ''), 'CALL': spec('call', ''),
+        'NEG': spec('set', ('alone', 'neg', R)), 'DIV': spec('set', ('alone', 'div', R, R)), 'MOD': spec('set', ('alone', 'mod', R, R)),
+        'MIN': spec('set', ('alone', 'min', R, R)), 'MAX': spec('set', ('alone', 'max', R, R)),
+    }
+    column = ('load', R, ('c', 'O'))  # a list's column: its array's address in a slot of a block
+    named.update({'COLUMN_LOAD': spec('set', ('load', column, R)), 'COLUMN_STORE': spec('store', ('store', column, R, R))})
+    for name, sym in (('LT', '<'), ('LE', '<='), ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!=')):  # a branch on I64_COMPARE
+        named[f'IF_{name}'] = spec('branch', ('if', sym, R, R))
+        named[f'IF_{name}_SMALL'] = spec('branch', ('if', sym, R, ('c', 'I')))
+        named[f'IF_{name}_ZERO'] = spec('branch', ('if', sym, R, ('n', 0)))
+    pairs = []
+    for op in OPS:
+        for x, y in [(x, y) for x in singles for y in leaves_of(op) + singles] + [(R, y) for y in singles]:
+            parts = [t for t in (x, y) if t[0] == 'op'] + [('op', op, R, y if y[0] in ('c', 'n') else R)]
+            pairs.append(spec('set', ('op', op, x, y), parts=parts))
+    stores = []
+    for index in (R, ('c', 'O')):
+        stores += [spec('store', ('store', R, index, t), parts=[t, ('store', R, index, R)]) for t in singles]
+    return [spec('set', t) for t in singles], named, pairs, stores
+
+
+def build(work):
+    cc, clock, t0 = Compiler(work), {}, time.time()
+    singles, named, pairs, stores = shapes()
+    by_tree = {}
+    # 1: the stencils of one operation and the named ones, each constant hole checked on every value of its class
+    whole = singles + list(named.values())
+    lib = {}
+    for s, (st, why) in zip(whole, treat(cc, [(s, None) for s in whole], True, {})):
+        if st is None:
+            raise SystemExit(f'{s["kind"]} {s["text"]}: {why}')
+        lib[key_of(s)] = st
+    # a value a hole fails on (the compiler treats it apart): a stencil of its own, the constant written in
+    apart = []
+    for s in whole:
+        if len(s['classes']) != 1:
+            continue
+        k = lib[key_of(s)]['consts'][0]
+        if 'table' in k or len(k['except']) > 16:
+            continue
+        for v in k['except']:
+            tree = fill(s['tree'], [v]) if not isinstance(s['tree'], str) else s['tree'].replace(f'k{k["cls"]}0', lit(v))
+            more = {key: s[key] for key in ('fault',) if key in s}
+            apart.append((s, v, dict(spec(s['kind'], tree, **more) if not isinstance(tree, str) else dict(s, text=tree, classes=[], tree=tree), apart=True)))
+    for (s, v, t), (st, why) in zip(apart, treat(cc, [(t, None) for _, _, t in apart], True, {})):
+        if st is None:
+            raise SystemExit(f'{t["kind"]} {t["text"]}: {why}')
+        lib[key_of(t)] = st
+        lib[key_of(s)].setdefault('apart', {})[v] = key_of(t)
+    clock['whole'], functions_whole = time.time() - t0, cc.count
+    extra = {}
+    for st in lib.values():
+        for k in st['consts']:
+            extra.setdefault(k['cls'], set()).update(k['except'][:8])
+    # 2: the pairs and the stores of a result: one compilation each, kept where shorter than the parts
+    t1 = time.time()
+    cands = pairs + stores
+    once = cc.run([(s, None, PERMS[0], base_values(s)) for s in cands])
+    part = lambda t: key_of(spec('set' if t[0] == 'op' else 'store', t))
+    kept = []
+    for s, f in zip(cands, once):
+        words = len(f['words']) - (1 if f['relocs'] and f['relocs'][-1] == (len(f['words']) - 1, JUMP26, 'next') else 0)
+        if words < sum(len(lib[part(t)]['words']) for t in s['parts']):
+            kept.append(s)
+    clock['choose'] = time.time() - t1
+    t2 = time.time()
+    failed = {}
+    for s, (st, why) in zip(kept, treat(cc, [(s, None) for s in kept], False, extra)):
+        if st is None:
+            failed[why] = failed.get(why, 0) + 1
+        else:
+            lib[key_of(s)] = st
+    clock['pairs'] = time.time() - t2
+    # 3: a second body where the result may not be an operand's register
+    t3 = time.time()
+    by_key = {key_of(s): s for s in whole + [t for _, _, t in apart] + kept}
+    again = [(by_key[k], j) for k, st in lib.items() if 'safe' in st for j, ok in enumerate(st['safe']) if not ok]
+    aliases = 0
+    for (s, j), (st, why) in zip(again, treat(cc, again, False, extra)):
+        if st is None:
+            failed['alias: ' + why] = failed.get('alias: ' + why, 0) + 1
+        else:
+            lib[key_of(s, j)] = st
+            lib[key_of(s)].setdefault('alias', {})[j] = key_of(s, j)
+            aliases += 1
+    clock['aliases'] = time.time() - t3
+    for s in whole + [t for _, _, t in apart] + kept:
+        if key_of(s) in lib:
+            lib[key_of(s)]['spec'] = s
+    report = {'cc': f'{CC} {cc.version}', 'singles': len(singles), 'named': len(named), 'apart': len(apart), 'pair_candidates': len(pairs),
+              'store_candidates': len(stores), 'kept': sum(1 for s in kept if key_of(s) in lib), 'failed': failed, 'alias_bodies': aliases,
+              'stencils': len(lib), 'words': sum(len(st['words']) for st in lib.values()), 'functions_compiled': cc.count,
+              'functions_whole': functions_whole, 'seconds': {k: round(v, 1) for k, v in clock.items()}, 'seconds_total': round(time.time() - t0, 1),
+              'longest': max(len(st['words']) for st in lib.values())}
+    return lib, singles, named, report
+
+
+def fill(tree, values, at=None):
+    """A tree with its constant holes written in."""
+    at = at if at is not None else [0]
+    if tree[0] == 'c':
+        at[0] += 1
+        return ('n', values[at[0] - 1])
+    return tree if tree[0] in ('r', 'n') else tuple(fill(x, values, at) if isinstance(x, tuple) else x for x in tree)
+
+
+# ---- The file
+
+def operand_code(tree, singles):
+    """An operand's number in the table of operations: a leaf's, or past the leaves a stencil of one operation's."""
+    if tree in LEAVES:
+        return LEAVES.index(tree)
+    return len(LEAVES) + singles.index(tree)
+
+
+def write(lib, singles, named, report, out):
+    single_trees = [s['tree'] for s in singles]
+    order = list(lib)  # the stencils' numbers: as they were made (the named ones among the first)
+    number = {k: i for i, k in enumerate(order)}
+    words, holes, fields, tables, table_rows, excepts, relocs, consts, rows = [], [], [], [], [], [], [], [], []
+    form_of = lambda sign, c: (sign, c)
+    for key in order:
+        st = lib[key]
+        first_hole, first_reloc, first_const = len(holes), len(relocs), len(consts)
+        holes += [(w, p, role) for w, p, role in st['holes']]
+        for w, typ, sym in st['relocs']:
+            target = {'next': 0, 'head': 1, 'fail': 2, 'callee': 3}.get(sym)
+            if target is None:
+                site, kind = re.fullmatch(r'lose(\d)_(\d+)', sym).groups()
+                target = 16 + int(site) * 16 + int(kind)
+            relocs.append((w, RELOCS[typ], target))
+        for k in st['consts']:
+            first_except = len(excepts)
+            excepts += sorted(k['except'])
+            if 'table' in k:  # a shift's amount with no field: each value's words as differences
+                first = len(tables)
+                for v in range(1, 64):
+                    row = k['table'].get(v)
+                    tables.append((len(table_rows), len(row) if row is not None else 255))
+                    table_rows += row or []
+                consts.append((CLASS_NUMBER[k['cls']], 1, first, 63, first_except, len(k['except'])))
+            else:  # runs of bits: a word's bits i.. are the bits j.. of sign * v + c
+                first, runs = len(fields), []
+                for w, i, j, sign, c in sorted(k['fields']):
+                    if runs and runs[-1][0] == w and runs[-1][1] + runs[-1][3] == i and runs[-1][2] + runs[-1][3] == j and runs[-1][4:] == (sign, c):
+                        runs[-1] = (w, runs[-1][1], runs[-1][2], runs[-1][3] + 1, sign, c)
+                    else:
+                        runs.append((w, i, j, 1, sign, c))
+                if any(j for _, _, j, _, _, _ in runs):  # (none does today, and the file has no place for where a run begins in the value)
+                    raise SystemExit(f'{key}: a run of a constant\'s bits does not begin at the value\'s lowest bit')
+                fields += runs
+                consts.append((CLASS_NUMBER[k['cls']], 0, first, len(runs), first_except, len(k['except'])))
+        alias = [0xFFFF] * 4  # the body to use with the result in operand j's register: this one (0xFFFE), another, or none
+        for j, ok in enumerate(st.get('safe', [])):
+            alias[j] = 0xFFFE if ok else number.get(st.get('alias', {}).get(j), 0xFFFF)
+        rows.append((len(words), len(st['words']), first_hole, len(holes) - first_hole, first_reloc, len(relocs) - first_reloc,
+                     first_const, len(consts) - first_const, st['n'], alias))
+        words += st['words']
+    nx = len(LEAVES) + len(single_trees)
+    tree_table = [0] * (len(OPS) * nx * nx)
+    store_table = [0] * (2 * len(single_trees))
+    apart_rows = []
+    for key in order:
+        s = lib[key].get('spec')
+        if s is None or isinstance(s['tree'], str) or s.get('apart'):  # (a constant's own stencil is found by stencil_aparts)
+            continue
+        t = s['tree']
+        if s['kind'] == 'set' and t[0] == 'op':
+            tree_table[(OPS.index(t[1]) * nx + operand_code(t[2], single_trees)) * nx + operand_code(t[3], single_trees)] = number[key] + 1
+        elif s['kind'] == 'store' and t[0] == 'store' and t[3][0] == 'op' and t[1] == R:
+            store_table[(0 if t[2] == R else 1) * len(single_trees) + single_trees.index(t[3])] = number[key] + 1
+    for key in order:
+        for v, other in sorted(lib[key].get('apart', {}).items()):
+            apart_rows.append((number[key], v, number[other]))
+    L = []
+    L.append(f'/* Made by tools/stencils.py with {report["cc"]} ({" ".join(FLAGS)}): the emitter\'s stencils (core/module-stencil.h says')
+    L.append(f' * how they are read). Not written by hand: `make stencils` makes it again, `make stencils-verify` holds it to the compiler.')
+    L.append(f' * {len(order)} stencils, {len(words)} words: {report["singles"]} of one operation, {report["named"]} named, {report["apart"]} for a constant')
+    L.append(f' * the compiler treats apart, {report["kept"]} of two operations (of {report["pair_candidates"] + report["store_candidates"]} tried: the others no shorter than their parts), {report["alias_bodies"]} second bodies. */')
+    L.append(f'enum {{ STENCIL_GCC = {report["cc"].split()[1].split(".")[0]}, STENCIL_COUNT = {len(order)}, STENCIL_LEAVES = {len(LEAVES)}, STENCIL_SINGLES = {len(single_trees)}, STENCIL_OPERANDS = {nx} }};')
+    names = {key_of(s): name for name, s in named.items()}
+    L.append('enum {')
+    L += [f'    ST_{names[key]} = {number[key]},' for key in order if key in names]
+    L.append('};')
+
+    def table(decl, items, per=12):
+        L.append(f'static const {decl} = {{')
+        for i in range(0, len(items), per):
+            L.append('    ' + ' '.join(f'{x},' for x in items[i:i + per]))
+        L.append('};')
+    table('uint32_t stencil_words[]', [f'0x{w:08x}' for w in words], 8)
+    table('StencilHole stencil_holes[]', [f'{{{w}, {p}, {role}}}' for w, p, role in holes] or ['{0, 0, 0}'])
+    table('StencilField stencil_fields[]', [f'{{{w}, {i}, {n}, {sign}, {c}}}' for w, i, j, n, sign, c in fields] or ['{0, 0, 0, 0, 0}'], 8)
+    table('StencilShift stencil_shifts[]', [f'{{{at}, {n}}}' for at, n in tables] or ['{0, 0}'])
+    table('StencilDelta stencil_deltas[]', [f'{{{w}, 0x{x:08x}}}' for w, x in table_rows] or ['{0, 0}'], 8)
+    table('uint16_t stencil_excepts[]', excepts or [0], 16)
+    table('StencilReloc stencil_relocs[]', [f'{{{w}, {typ}, {target}}}' for w, typ, target in relocs] or ['{0, 0, 0}'])
+    table('StencilConst stencil_consts[]', [f'{{{cls}, {how}, {first}, {n}, {fe}, {ne}}}' for cls, how, first, n, fe, ne in consts] or ['{0, 0, 0, 0, 0, 0}'], 6)
+    table('Stencil stencils[]', [f'{{{at}, {n}, {fh}, {nh}, {fr}, {nr}, {fc}, {nc}, {roles}, {{{", ".join(str(a) for a in alias)}}}}}'
+                                 for at, n, fh, nh, fr, nr, fc, nc, roles, alias in rows], 2)
+    table('uint16_t stencil_trees[]', tree_table, 24)
+    table('uint16_t stencil_stores[]', store_table, 24)
+    table('StencilApart stencil_aparts[]', [f'{{{a}, {v}, {b}}}' for a, v, b in apart_rows] or ['{0, 0, 0}'], 8)
+    L.append(f'enum {{ STENCIL_APARTS = {len(apart_rows)} }};')
+    Path(out).write_text('\n'.join(L) + '\n')
+
+
+def make(out):
+    with tempfile.TemporaryDirectory() as work:
+        lib, singles, named, report = build(work)
+        write(lib, singles, named, report, out)
+    return lib, singles, named, report
+
+
+def probe(binary):
+    """Each stencil filled by stencil_put (the probe prints its words) against the compiler's code for the same
+    function with the constants written in, its registers placed by the holes that code has."""
+    with tempfile.TemporaryDirectory() as work:
+        lib, singles, named, report = build(work)
+        check = Path(work) / 'kept.inc'
+        write(lib, singles, named, report, check)
+        if check.read_bytes() != KEPT.read_bytes():
+            raise SystemExit('stencils: the file kept is not what this compiler makes (make stencils, and look at what moved)')
+        rnd, order = random.Random(23), list(lib)
+        asks, direct = [], []
+        pool = [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+        for n, key in enumerate(order):
+            st = lib[key]
+            s, alias = st.get('spec'), None
+            if s is None:  # a second body: its spec is the first's, the result in an operand's register
+                first = next(k for k in order if key in lib[k].get('alias', {}).values())
+                s, alias = lib[first]['spec'], next(j for j, k in lib[first]['alias'].items() if k == key)
+            roles = 0 if s['kind'] in ('ret', 'call', 'jump') else s['n'] + (1 if s['kind'] == 'set' and alias is None else 0)
+            for _ in range(4):
+                values = []
+                for k in st['consts']:
+                    lo, hi = CLASSES[k['cls']]
+                    ok = [v for v in (rnd.randint(lo, hi) for _ in range(64)) if v not in k['except'] and ('table' not in k or v in k['table'])]
+                    values.append(ok[0])
+                regs = sorted(rnd.sample(pool, roles)) if roles else []
+                asks.append((n, regs, values))
+                tree = s['tree'] if isinstance(s['tree'], str) else fill(s['tree'], values)
+                more = {k: s[k] for k in ('fault',) if k in s}
+                direct.append((spec(s['kind'], tree, **more) if not isinstance(tree, str)
+                               else dict(s, text=re.sub(r'\bk[SIOU](\d+)\b', lambda m: lit(values[int(m.group(1))]), s['text']), classes=[]), alias))
+        made = treat(Compiler(work), direct, False, {})
+        told = subprocess.run([binary], input='\n'.join(f'{n} {len(regs)} {" ".join(map(str, regs))} {len(values)} {" ".join(map(str, values))}'
+                                                         for n, regs, values in asks) + '\n', capture_output=True, text=True, check=True).stdout.split('\n')
+        wrong = 0
+        for (n, regs, values), (d, why), line in zip(asks, made, told):
+            if d is None:
+                raise SystemExit(f'stencil {n} with {values}: no code of its own to compare with ({why})')
+            want, got = instance(d, regs, []), [int(w, 16) for w in line.split()]
+            if want != got:
+                wrong += 1
+                print(f'stencil {n} ({order[n]}) regs {regs} consts {values}: the compiler {[f"{w:08x}" for w in want]}, the file {[f"{w:08x}" for w in got]}', file=sys.stderr)
+        # Every stencil of two constants on pairs of them: two shift amounts on all 63 x 63, the others on 2,000 drawn.
+        jobs, plan = [], []
+        for key in order:
+            st = lib[key]
+            if len(st['consts']) != 2 or 'spec' not in st:
+                continue
+            ok = lambda k, v: v in k['table'] if 'table' in k else v not in k['except']
+            classes = [k['cls'] for k in st['consts']]
+            (lo0, hi0), (lo1, hi1) = (CLASSES[c] for c in classes)
+            pairs = ([[a, b] for a in range(lo0, hi0 + 1) for b in range(lo1, hi1 + 1)] if classes == ['S', 'S']
+                     else [[rnd.randint(lo0, hi0), rnd.randint(lo1, hi1)] for _ in range(2000)])
+            pairs = [v for v in pairs if all(ok(k, x) for k, x in zip(st['consts'], v))]
+            plan.append((key, st, len(jobs), pairs))
+            jobs += [(st['spec'], None, PERMS[0], v) for v in pairs]
+        done = Compiler(work).run(jobs)
+        regs, two, apart = [PERMS[0](j) for j in range(8)], 0, 0
+        for key, st, at, pairs in plan:
+            differ = [v for k, v in enumerate(pairs)
+                      if done[at + k]['words'][:len(st['words'])] != instance(st, regs, v) or len(done[at + k]['words']) - len(st['words']) > 1]
+            two += len(pairs)
+            apart += len(differ)
+            if differ:
+                print(f'stencil {order.index(key)} ({key}): {len(differ)} of {len(pairs)} pairs of constants differ from the compiler, the first {differ[:4]}', file=sys.stderr)
+        print(json.dumps({'stencils': len(order), 'filled': len(asks), 'differ': wrong, 'of_two_constants': len(plan), 'pairs': two, 'pairs_differ': apart}))
+        return wrong + apart
+
+
+if __name__ == '__main__':
+    how = sys.argv[1] if len(sys.argv) > 1 else ''
+    if how == 'build':
+        _, _, _, report = make(sys.argv[2] if len(sys.argv) > 2 else KEPT)
+        print(json.dumps(report))
+    elif how == 'same':
+        with tempfile.TemporaryDirectory() as d:
+            _, _, _, report = make(Path(d) / 'again.inc')
+            again = (Path(d) / 'again.inc').read_bytes()
+        if again != KEPT.read_bytes():
+            raise SystemExit(f'stencils: {KEPT.name} is not what {report["cc"]} makes now (make stencils, and look at what moved)')
+        print(json.dumps(report))
+    elif how == 'probe':
+        sys.exit(1 if probe(sys.argv[2]) else 0)
+    else:
+        raise SystemExit(__doc__)
