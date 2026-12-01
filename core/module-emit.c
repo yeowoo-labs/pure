@@ -123,7 +123,7 @@ static bool room_for(void **array, size_t *room, size_t need, size_t size) {
 }
 
 static void put(Emit *e, uint32_t word) {
-    if (e->failed || !room_for((void **)&e->words, &e->room, e->count + 1, sizeof(*e->words))) {
+    if (e->failed || (e->count == e->room && !room_for((void **)&e->words, &e->room, e->count + 1, sizeof(*e->words)))) {
         e->failed = true;
         return;
     }
@@ -131,7 +131,7 @@ static void put(Emit *e, uint32_t word) {
 }
 
 static uint32_t new_label(Emit *e) {
-    if (e->failed || !room_for((void **)&e->labels, &e->label_room, e->label_count + 1, sizeof(*e->labels))) {
+    if (e->failed || (e->label_count == e->label_room && !room_for((void **)&e->labels, &e->label_room, e->label_count + 1, sizeof(*e->labels)))) {
         e->failed = true;
         return 0;
     }
@@ -148,7 +148,7 @@ static void bind(Emit *e, uint32_t label) {
 
 /* The word at `at` branches to a label: its field is filled once every label is bound. */
 static void fix(Emit *e, size_t at, uint32_t label, unsigned kind) {
-    if (e->failed || !room_for((void **)&e->fixes, &e->fix_room, e->fix_count + 1, sizeof(*e->fixes))) {
+    if (e->failed || (e->fix_count == e->fix_room && !room_for((void **)&e->fixes, &e->fix_room, e->fix_count + 1, sizeof(*e->fixes)))) {
         e->failed = true;
         return;
     }
@@ -183,8 +183,8 @@ static void leave_unless_next(Emit *e) {
 
 /* The exit of a fault of kind at the instruction pc: its label (its code comes where the block's exits are written). */
 static uint32_t exit_to(Emit *e, uint32_t pc, unsigned kind) {
-    for (size_t i = 0; i < e->exit_count; ++i)
-        if (e->exits[i].pc == pc && e->exits[i].kind == kind) return e->exits[i].label;
+    for (size_t i = e->exit_count; i-- && e->exits[i].pc == pc;) /* (an instruction's are asked for together) */
+        if (e->exits[i].kind == kind) return e->exits[i].label;
     if (!room_for((void **)&e->exits, &e->exit_room, e->exit_count + 1, sizeof(*e->exits))) {
         e->failed = true;
         return 0;
@@ -210,17 +210,14 @@ static void put_exits(Emit *e, bool over) {
     e->exit_count = 0;
 }
 
-/* A stencil's words with its registers and constants (one its hole takes each), its ways out fixed: head where its
- * other way goes (a branch's), pc the instruction whose faults its exits are. */
+/* A stencil's words with its registers and constants (one its hole takes each: whoever asks has looked, by taking), its
+ * ways out fixed: head where its other way goes (a branch's), pc the instruction whose faults its exits are. */
 static void place(Emit *e, unsigned stencil, const uint8_t *registers, const int64_t *constants, uint32_t head, uint32_t pc) {
     const Stencil *s = &stencils[stencil];
-    if (e->failed || !room_for((void **)&e->words, &e->room, e->count + s->words, sizeof(*e->words))) {
+    if (e->failed || (e->count + s->words > e->room && !room_for((void **)&e->words, &e->room, e->count + s->words, sizeof(*e->words)))) {
         e->failed = true;
         return;
     }
-    for (unsigned k = 0; k < s->consts; ++k)
-        if (!stencil_takes(s, k, constants[k])) e->failed = true; /* (whoever asks has looked) */
-    if (e->failed) return;
     size_t at = e->count;
     uint32_t next = 0;
     e->count += stencil_put(e->words + at, stencil, registers, constants);
