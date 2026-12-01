@@ -7,6 +7,9 @@
 #   sh tests/fuzz.sh load|run MINUTES [WORKERS]      fuzz for MINUTES (three workers: a core is left); the corpus
 #                                                    grows in place, a crash is left in build/fuzz-crashes/
 #
+# A run input runs two ways that must agree (tests/two-ways.h): as the environment has the module loaded, and with the
+# emitter's code (core/module-emit.c). PURE_JIT=0 PURE_BATCH=0 makes the first way the interpreter alone.
+#
 # Not part of make check: it runs for as long as it is given. research/guard.py keeps it within 2 GiB.
 set -eu
 cd "$(dirname "$0")/.."

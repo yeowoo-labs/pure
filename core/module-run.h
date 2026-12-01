@@ -248,7 +248,33 @@ extern const size_t pure_pack_layout[];
  * the environment, none): a block's code runs a frame as run does, giving how
  * it went (a STEP_). */
 typedef int (*PureCompiled)(Frame *);
+/* The code of a module's blocks: its memory (to be run and read only), each block's code by its start, and, where the
+ * emitter made it (module-emit.c), the word of the code that follows each CALL, by the instruction after it. */
+struct PureJit {
+    unsigned char *memory;
+    size_t size;
+    struct PureEntry { uint32_t length; PureCompiled code; } *by_start;
+    uint32_t code_count;
+    const uint32_t *sites;
+};
 struct PureJit *pure_jit_make(const PureModule *);
 void pure_jit_free(struct PureJit *);
 PureCompiled pure_jit_code(const struct PureJit *, PureBlock);
+
+/* Emitted code (module-emit.c): every block's, each instruction a call of the executor's step. NULL: none (not asked
+ * for, another machine, a module it does not know, no memory), and the executor runs the module. What its code calls of
+ * the executor besides the steps above (module.c): the loops' room of a module nesting past PURE_MODULE_NESTING;
+ * a CALL (next: the instruction after it) and a RETURN, the frames the executor's own (top: the innermost one open, kept
+ * by the code; a RETURN gives the code its caller goes on at); every frame still open closed; and, in the test builds,
+ * the stack held to the height the verifier noted (below: the height where the block run began). */
+struct PureJit *pure_emit_make(const PureModule *);
+struct Call;
+typedef struct { uint64_t how; const void *to; } PureBack;
+int pure_emit_open(Frame *);
+int pure_emit_call(Frame *, uint32_t next, struct Call **top);
+PureBack pure_emit_return(Frame *, struct Call **top);
+void pure_emit_unwind(Frame *, struct Call **top);
+#ifdef PURE_STACK_TEST
+void pure_emit_noted(Frame *, uint32_t pc, uint32_t below);
+#endif
 #endif

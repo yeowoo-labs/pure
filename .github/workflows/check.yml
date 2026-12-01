@@ -3,7 +3,8 @@
 # builds and checks aup, pure and vega, runs the READMEs' commands from clean clones (tests/first-hour.sh), and records
 # what pure-run answered in the checks' 486 runs (research/experiments/029-across-machines); the job after the four
 # fails unless the four records hold the same runs with the same bytes: the answers do not depend on the machine or
-# the compiler. Node is there for aup's comparison with the workbench, Python's cryptography for the link's receiver
+# the compiler. Each job records the runs once more with the emitter's code (PURE_EMIT=1: core/module-emit.c, arm64) and
+# fails unless that record is its first one's, byte for byte. Node is there for aup's comparison with the workbench, Python's cryptography for the link's receiver
 # written from the protocol's document alone, and the fonts for Vega's glyphs, pixels and shaping; what needs Chromium
 # (Vega's page), a display's card and the accessibility bus is left out by Vega's check. Vega's upstream.py fetches
 # the Unicode data and the HarfBuzz source that its conformance tests and HarfBuzz's own suite read: a fresh checkout
@@ -72,6 +73,10 @@ jobs:
           name: record-${{ matrix.os }}-${{ matrix.cc }}
           path: record.jsonl
           if-no-files-found: error
+      - name: The same runs with the emitter's code (on arm64, every block machine code that calls the interpreter's steps)
+        run: |
+          PURE_EMIT=1 python3 pure/research/experiments/029-across-machines/record_all.py aup pure "$PWD/record-emitted.jsonl"
+          python3 pure/research/experiments/029-across-machines/compare.py --whole record.jsonl record-emitted.jsonl
 
   same:
     needs: check

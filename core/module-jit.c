@@ -31,13 +31,6 @@
 /* The states a module it compiles has at most: its sets of lists and states are a word's bits (027's 4f-2). */
 enum { JIT_STATES = 32 };
 
-struct PureJit {
-    unsigned char *memory; /* the code, executable */
-    size_t size;
-    struct Entry { uint32_t length; PureCompiled code; } *by_start; /* a block's code by its start */
-    uint32_t code_count;
-};
-
 /* ---- Emitting instructions */
 
 typedef struct { size_t at; int label; unsigned kind; } Fixup; /* kind: 0 B, 1 B.cond, CBZ/CBNZ and LDR (literal), 2 TBZ/TBNZ */
@@ -5884,7 +5877,7 @@ struct PureJit *pure_jit_make(const PureModule *m) {
             if (mprotect(memory, jit->size, PROT_READ | PROT_EXEC)) ok = false;
             for (size_t i = 0; ok && i < count; ++i)
                 jit->by_start[made[i].block.start] =
-                    (struct Entry){made[i].block.length, (PureCompiled)((uintptr_t)jit->memory + made[i].entry * sizeof(uint32_t))};
+                    (struct PureEntry){made[i].block.length, (PureCompiled)((uintptr_t)jit->memory + made[i].entry * sizeof(uint32_t))};
         } else
             ok = false;
     } else
@@ -5910,7 +5903,7 @@ void pure_jit_free(struct PureJit *jit) {
 
 PureCompiled pure_jit_code(const struct PureJit *jit, PureBlock block) {
     if (!jit || block.start > jit->code_count) return NULL;
-    const struct Entry *entry = &jit->by_start[block.start];
+    const struct PureEntry *entry = &jit->by_start[block.start];
     return entry->code && entry->length == block.length ? entry->code : NULL;
 }
 

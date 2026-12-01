@@ -383,10 +383,35 @@ static PureResult type_in(PureApp *app, uint32_t input, PureSpan text) {
 }
 static char error[128];
 
+/* Whether a module loads with the emitter's code (module-emit.c: PURE_EMIT=1 and not PURE_JIT=0), not the tier's; and
+ * a module's code made again as its load made it (a test changed its plans). */
+static bool emitting(void) {
+    const char *emit = getenv("PURE_EMIT"), *code = getenv("PURE_JIT");
+    return emit && !strcmp(emit, "1") && !(code && !strcmp(code, "0"));
+}
+static struct PureJit *code_again(const PureModule *m) { return emitting() ? pure_emit_make(m) : pure_jit_make(m); }
+
 static PureResult load(Spec spec, PureModule *out) {
     static unsigned char bytes[65536];
     size_t size = build(bytes, spec);
-    return pure_module_load(bytes, size, out, error, sizeof(error));
+    PureResult result = pure_module_load(bytes, size, out, error, sizeof(error));
+#if defined(__aarch64__) && defined(__linux__)
+    /* The emitter makes code of every module with code that these tests load, and of each of its blocks that run
+     * enters (a handler's, a view's, a fold's): none is a module it does not know (one it made no code of would run in
+     * the executor, and the tests would pass without it). */
+    if (result == PURE_OK && emitting() && out->code_count) {
+        bool whole = out->jit != NULL;
+        for (uint32_t k = 0; whole && k < out->handlers + out->views; ++k) {
+            PureBlock block = k < out->handlers ? out->handler[k].code : out->view_code[k - out->handlers];
+            whole = !block.length || pure_jit_code(out->jit, block);
+        }
+        for (uint32_t pc = 0; whole && pc < out->code_count; ++pc)
+            if (out->code[pc].op == PURE_OP_FOLD && out->code[pc].arg >> 16)
+                whole = pure_jit_code(out->jit, (PureBlock){pc + 1, out->code[pc].arg >> 16}) != NULL;
+        if (!whole) { fprintf(stderr, "a module loaded without emitted code for a block of it\n"); abort(); }
+    }
+#endif
+    return result;
 }
 
 static PureResult load_functions(Spec spec, const FN *fns, size_t count, PureModule *out) {
@@ -570,7 +595,7 @@ static void rejections(void) {
     static const I key_in[] = {KEY("go", "KeyG")};
     static const H go[] = {{1, 0, 4}};
     CHECK(load((Spec){many, MANY, key_in, 1, clash, 0, go, 1, count_last, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0},
-               &module_a) == PURE_OK && module_a.state_words == 5 && !module_a.jit);
+               &module_a) == PURE_OK && module_a.state_words == 5 && (!module_a.jit || emitting()));
     PureApp wide;
     CHECK(pure_app_start(&wide, &module_a, (PureData){0}) == PURE_OK && press(&wide, 0) == PURE_OK && press(&wide, 0) == PURE_OK &&
           wide.values[MANY - 1].num == 2 && wide.values[0].num == 0);
@@ -3836,7 +3861,7 @@ static void lane_folds(void) {
         planned += module_a.view_plan[VIEWS];
         memset(module_b.view_plan, 0, module_b.views * sizeof(*module_b.view_plan));
         pure_jit_free(module_b.jit); /* its code changed: compiled again (021) */
-        module_b.jit = pure_jit_make(&module_b);
+        module_b.jit = code_again(&module_b);
         PureApp a, b;
         CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
         pure_app_work(&a, UINT64_MAX); /* counted, never past it */
@@ -4432,7 +4457,7 @@ static void ranges(void) {
     for (uint32_t i = 0; i < module_b.code_count; ++i) module_b.code[i].range = 0;
     memset(module_b.view_range, 0, module_b.views * sizeof(*module_b.view_range));
     pure_jit_free(module_b.jit); /* its code changed: compiled again (021) */
-    module_b.jit = pure_jit_make(&module_b);
+    module_b.jit = code_again(&module_b);
     uint32_t seed = 0x7a45e11u;
     unsigned compared = 0, walked = 0;
     for (unsigned round = 0; round < 60; ++round) {
@@ -7880,7 +7905,7 @@ static void loops(void) {
     CHECK(load(nested, &module_b) == PURE_OK && module_b.nesting == 8 && module_b.runner != 2); /* on the stack */
     H forty[] = {{1, 0, LEN(deeper)}};
     nested.o = deeper, nested.no = LEN(deeper), nested.h = forty;
-    CHECK(load(nested, &module_b) == PURE_OK && module_b.nesting == DEEPER && module_b.runner == 2 && !module_b.jit);
+    CHECK(load(nested, &module_b) == PURE_OK && module_b.nesting == DEEPER && module_b.runner == 2 && (!module_b.jit || emitting()));
     PureApp deep_app;
     CHECK(pure_app_start(&deep_app, &module_b, (PureData){0}) == PURE_OK);
     pure_app_work(&deep_app, 100000); /* (2^40 rounds would never end) */
@@ -8196,7 +8221,7 @@ static void typed_buffers(void) {
     static const H loops_[] = {{1, 0, LEN(looping)}};
     Spec with_loop = {nums, 1, inputs, 1, NULL, 0, loops_, 1, looping, LEN(looping), NULL, 0, tiered, 1, NULL, 0, NULL, 0, records, 1, NULL, 0};
     CHECK(load(with_loop, &module_a) == PURE_OK && module_a.list_buffer[TS] == 1);
-    bool made = pure_jit_code(module_a.jit, module_a.handler[0].code) != NULL;
+    bool made = !emitting() && pure_jit_code(module_a.jit, module_a.handler[0].code) != NULL; /* (the tier's: the emitter's code takes steps) */
     CHECK(made == (module_a.code[1].op == LA) && (made || module_a.code[1].op == PURE_OP_BUFFER_APPEND));
     CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK && press(&app, 0) == PURE_OK && app.values[N].num == 11 &&
           !app.buffers_missed);
@@ -8582,6 +8607,112 @@ static void stack_notes(void) {
     pure_module_release(&module_a);
 }
 
+/* The emitter's code (module-emit.c) against the executor on the flow it writes itself: two loops whose blocks end at one
+ * instruction, a branch to that end (the inner loop's next round), a BREAK, a CALL in the middle of a loop's block and
+ * one as its last instruction (the caller goes on at the loop's next round), a function that calls itself, and one
+ * that never returns (its frames closed on the way out, out of work and out of room). The module loaded both ways answers
+ * the same, and under every work budget from 1 up fails at the same instruction with the same work counted and nothing
+ * left open. */
+static void emitted_flow(void) {
+    static const S nums[] = {{"n", 0}};
+    enum { IV = 1, LS_ = PURE_OP_LOCAL_STORE, LL_ = PURE_OP_LOCAL_LOAD, LOOP_ = PURE_OP_LOOP, BREAK_ = PURE_OP_BREAK };
+    static const T others[] = {{"i", PURE_STATE_I64, 0}};
+    static const I inputs[] = {KEY("loops", "KeyL"), KEY("deep", "KeyD")};
+    const O code[] = {
+        /* 0 fib(n): n < 2 ? n : fib(n - 1) + fib(n - 2) */
+        {LS_, I64_LOCAL(0), 0}, {LL_, I64_LOCAL(0), 0}, IC(2), {ICMP, PURE_LESS, 0}, {JZ, 7, 0},
+        {LL_, I64_LOCAL(0), 0}, {RET, 0, 0},
+        {LL_, I64_LOCAL(0), 0}, IC(1), {ISUB, 0, 0}, {CALL, 0, 0}, {LL_, I64_LOCAL(0), 0}, IC(2), {ISUB, 0, 0}, {CALL, 0, 0},
+        {IADD, 0, 0}, {RET, 0, 0},
+        /* 17 bump(): n = n + 1 */
+        {L, 0, 0}, {C, 0, 1}, {ADD, 0, 0}, {ST, 0, 0}, {RET, 1, 0},
+        /* 22 deep(k): deep(k + 1), never returning */
+        IC(1), {IADD, 0, 0}, {CALL, 2, 0}, {RET, 2, 0},
+        /* 26 handler loops: acc = 0; for a in 0 .. 5 { for b in 0 .. 4 { if b == 1 { continue }; if a == 3 { break };
+         * acc = acc + fib(b); bump() } } (both blocks end at 50) */
+        IC(0), {LS_, I64_LOCAL(2), 0}, IC(0), IC(5), {LOOP_, 0 | PURE_LOOP_INTEGER | 19u << 16, 0},
+        IC(0), IC(4), {LOOP_, 1 | PURE_LOOP_INTEGER | 16u << 16, 0},
+        {LL_, I64_LOCAL(1), 0}, IC(1), {ICMP, PURE_EQUAL, 0}, {JZ, 39, 0}, {JMP, 50, 0},
+        {LL_, I64_LOCAL(0), 0}, IC(3), {ICMP, PURE_EQUAL, 0}, {JZ, 44, 0}, {BREAK_, 0, 0},
+        {LL_, I64_LOCAL(2), 0}, {LL_, I64_LOCAL(1), 0}, {CALL, 0, 0}, {IADD, 0, 0}, {LS_, I64_LOCAL(2), 0}, {CALL, 1, 0},
+        /* 50 i = (acc == 12 ? 5 + 0 : 5 * 0) + acc: a branch on a value with two under it (the 0 just under is what a
+         * branch reading another slot would take for it) */
+        IC(5), IC(0), {LL_, I64_LOCAL(2), 0}, IC(12), {ICMP, PURE_EQUAL, 0}, {JZ, 58, 0}, {IADD, 0, 0}, {JMP, 59, 0}, {IMUL, 0, 0},
+        {LL_, I64_LOCAL(2), 0}, {IADD, 0, 0}, {ST, IV, 0},
+        /* 62 handler deep: i = deep(0) */
+        IC(0), {CALL, 2, 0}, {ST, IV, 0},
+    };
+    static const FN fns[] = {{0, 17, 1, 1, {FN_I64, FN_I64}, {0}}, {17, 5, 0, 0, {0}, {0}}, {22, 4, 1, 1, {FN_I64, FN_I64}, {0}}};
+    static const H handlers[] = {{1, 26, 36}, {3, 62, 3}};
+    CHECK(LEN(code) == 65);
+    Spec spec = {nums, 1, inputs, LEN(inputs), NULL, 0, handlers, LEN(handlers), code, LEN(code), NULL, 0,
+                 others, LEN(others), NULL, 0, NULL, 0, NULL, 0, NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load_functions(spec, fns, LEN(fns), &module_a) != PURE_OK) { fprintf(stderr, "emitted flow: %s\n", error); abort(); }
+#if defined(__aarch64__) && defined(__linux__)
+    CHECK(module_a.jit && pure_jit_code(module_a.jit, module_a.handler[0].code) && pure_jit_code(module_a.jit, module_a.handler[1].code) &&
+          !pure_jit_code(module_a.jit, module_a.function[0].code)); /* (a function's code is entered by a CALL alone) */
+    /* What the emitter does not know it makes no code of (the verifier refuses each of these; here the loaded code is
+     * changed by hand): a branch into a loop's block from outside it, a branch that goes back, a BREAK in no loop, a
+     * RETURN in no function, a loop's block past its block's end. */
+    const struct { uint32_t pc; PureOp op; } unknown[] = {
+        {28, {.op = JMP, .arg = 34}}, {38, {.op = JMP, .arg = 34}}, {26, {.op = BREAK_}}, {26, {.op = RET}},
+        {33, {.op = LOOP_, .arg = 1 | PURE_LOOP_INTEGER | 40u << 16}},
+    };
+    for (size_t k = 0; k < LEN(unknown); ++k) {
+        PureOp was = module_a.code[unknown[k].pc];
+        module_a.code[unknown[k].pc] = unknown[k].op;
+        struct PureJit *made = pure_emit_make(&module_a);
+        CHECK(!made);
+        module_a.code[unknown[k].pc] = was;
+    }
+    PureBlock second = module_a.handler[1].code; /* and two blocks that are one (an instruction would have code twice) */
+    module_a.handler[1].code = module_a.handler[0].code;
+    CHECK(!pure_emit_make(&module_a));
+    module_a.handler[1].code = second;
+    struct PureJit *again = pure_emit_make(&module_a); /* (and of the code as it was, it makes it) */
+    CHECK(again && pure_jit_code(again, module_a.handler[0].code));
+    pure_jit_free(again);
+#else
+    CHECK(!module_a.jit);
+#endif
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load_functions(spec, fns, LEN(fns), &module_b) == PURE_OK && !module_b.jit);
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    CHECK(press(&a, 0) == PURE_OK && a.values[IV].i64 == 17 && a.values[0].num == 12);
+    CHECK(press(&b, 0) == PURE_OK && b.values[IV].i64 == 17 && b.values[0].num == 12 && a.work == b.work);
+    uint64_t whole = a.work;
+    unsigned passed = 0;
+    for (uint64_t budget = 1; budget <= 2000; ++budget) {
+        pure_app_work(&a, budget), pure_app_work(&b, budget);
+        for (uint32_t input = 0; input < 2; ++input) {
+            PureResult ra = press(&a, input), rb = press(&b, input);
+            CHECK(ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.grown == b.grown &&
+                  a.spent == b.spent && a.values[IV].i64 == b.values[IV].i64 && a.values[0].num == b.values[0].num);
+            CHECK(a.calls.at == 0 && !a.calls.used && b.calls.at == 0 && !b.calls.used);
+            passed += ra == PURE_OK;
+        }
+    }
+    CHECK(whole > 100 && whole < 2000 && passed == 2001 - whole && a.values[0].num == 12.0 * (1 + passed)); /* loops ran whole from its work up */
+    pure_app_work(&a, 0), pure_app_work(&b, 0); /* deep with work to spare: out of room, a few hundred thousand frames open */
+    CHECK(press(&a, 1) == PURE_BUDGET && press(&b, 1) == PURE_BUDGET && a.fault == PURE_FAULT_MEMORY && b.fault == PURE_FAULT_MEMORY &&
+          a.fault_pc == b.fault_pc && a.work == b.work && a.work > 400000 && a.calls.at == 0 && !a.calls.used);
+    CHECK(press(&a, 0) == PURE_OK && press(&b, 0) == PURE_OK && a.values[IV].i64 == 17 && a.work == b.work);
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_a);
+    pure_module_release(&module_b);
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    puts("{\"emitted\":\"flow-calls-budgets\"}");
+}
+
 int main(void) {
 
     number_texts();
@@ -8618,6 +8749,7 @@ int main(void) {
     blocks_apart();
     scalar_ops();
     stack_notes();
+    emitted_flow();
     view_bodies();
     ranges();
     keyed();

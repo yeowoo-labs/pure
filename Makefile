@@ -23,7 +23,7 @@ BUILD ?= build
 # store/test-log.c, link/test-link.c, serve/test-message-json.c);
 # tests/check.py checks the hosts end to end.
 INCLUDES = -Icore
-MODEL = core/module.c core/module-batch.c core/module-jit.c core/module-list.c core/module-save.c core/module-text.c core/module-store.c core/flow.c
+MODEL = core/module.c core/module-batch.c core/module-jit.c core/module-list.c core/module-save.c core/module-text.c core/module-store.c core/flow.c core/module-emit.c
 STORE = store/store-tree.c store/store-log.c
 LINK = link/link-protocol.c link/link.c link/sending.c link/crypto.c
 SERVE = serve/serve.c serve/deliver.c serve/message-json.c serve/sha256.c
@@ -155,11 +155,16 @@ fuzz: $(BUILD)/fuzz-load $(BUILD)/fuzz-run
 $(BUILD)/fuzz-load: tests/fuzz-load.c $(MODEL) $(STORE) $(HEADERS)
 	@mkdir -p $(BUILD)
 	$(FUZZ) tests/fuzz-load.c $(MODEL) $(STORE) -pthread -lm -o $@
-$(BUILD)/fuzz-run: tests/fuzz-run.c cli/pure-run.c $(MODEL) $(STORE) $(HEADERS)
+$(BUILD)/fuzz-run: tests/fuzz-run.c tests/two-ways.h cli/pure-run.c $(MODEL) $(STORE) $(HEADERS)
 	@mkdir -p $(BUILD)
 	$(FUZZ) -DPURE_VERSION='"fuzz"' tests/fuzz-run.c $(MODEL) $(STORE) -pthread -lm -o $@
 fuzz-corpus:
 	sh tests/fuzz.sh corpus $(AUP) $(AUP)/../vega
+
+# Inputs of the run corpus run two ways under every work budget (tests/two-ways.c): as loaded and with the emitter's
+# code. Not part of check: it takes the corpus.
+$(BUILD)/two-ways: tests/two-ways.c tests/two-ways.h cli/pure-run.c $(BUILD)/libpure.a $(HEADERS)
+	$(CC) $(CPPFLAGS) -DPURE_VERSION='"two-ways"' $(CFLAGS) $(INCLUDES) tests/two-ways.c $(BUILD)/libpure.a $(LDFLAGS) -lm $(LDLIBS) -o $@
 
 check: all $(BUILD)/test-module $(BUILD)/test-module-sanitized $(BUILD)/test-tree-store $(BUILD)/test-tree-store-sanitized \
 		$(BUILD)/test-log $(if $(OPENSSL),$(BUILD)/test-link) $(BUILD)/test-message-json $(BUILD)/module-probe $(BUILD)/clock-back.so
@@ -169,6 +174,8 @@ check: all $(BUILD)/test-module $(BUILD)/test-module-sanitized $(BUILD)/test-tre
 	$(BUILD)/test-module
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD)/test-module-sanitized > /dev/null
 	PURE_JIT=0 ASAN_OPTIONS=detect_leaks=1 $(BUILD)/test-module-sanitized > /dev/null
+	PURE_EMIT=1 $(BUILD)/test-module > /dev/null
+	PURE_EMIT=1 ASAN_OPTIONS=detect_leaks=1 $(BUILD)/test-module-sanitized > /dev/null
 	$(if $(OPENSSL),$(BUILD)/test-link,@echo "test-link is left out: no pure-crypto.so (OpenSSL's headers are not installed)")
 	$(BUILD)/test-message-json
 	$(MAKE) -C $(AUP) build/aup

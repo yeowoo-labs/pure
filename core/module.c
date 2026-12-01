@@ -2874,8 +2874,15 @@ PURE_COLD PureResult pure_module_load(const void *bytes, size_t size, PureModule
         default: break;
         }
     }
-    out->jit = pure_jit_make(out); /* none: the executor runs it all */
-    buffer_steps(out);
+    /* PURE_EMIT=1: every block's code from the emitter (module-emit.c), the tier's none. PURE_JIT=0: no code of either. */
+    const char *emitted = getenv("PURE_EMIT"), *code = getenv("PURE_JIT");
+    if (emitted && !strcmp(emitted, "1") && !(code && !strcmp(code, "0"))) {
+        buffer_steps(out); /* (its code calls the executor's steps: the buffers' as where the executor alone runs) */
+        out->jit = pure_emit_make(out);
+    } else {
+        out->jit = pure_jit_make(out); /* none: the executor runs it all */
+        buffer_steps(out);
+    }
     static uint64_t loads;
     out->serial = __atomic_add_fetch(&loads, 1, __ATOMIC_RELAXED);
     return PURE_OK;
@@ -7418,3 +7425,33 @@ PURE_COLD PureResult pure_app_replace(PureApp *app, const PureModule *module) {
     }
     return open_module(app, module);
 }
+
+/* ---- What emitted code calls of the executor besides the steps (module-run.h, module-emit.c). At this file's end:
+ * what is above keeps its place. */
+int pure_emit_open(Frame *frame) {
+    Loop *loops = deep_loops(frame->app, frame->m->nesting);
+    if (!loops) {
+        frame->status = PURE_ALLOCATION;
+        return STEP_RETURN;
+    }
+    frame->loops = loops;
+    return STEP_NEXT;
+}
+
+int pure_emit_call(Frame *frame, uint32_t next, Call **top) { return enter_call(frame, top, &next); }
+
+PureBack pure_emit_return(Frame *frame, Call **top) {
+    uint32_t back = 0;
+    int how = leave_call(frame, top, &back);
+    const struct PureJit *jit = frame->m->jit;
+    return (PureBack){(uint64_t)how, how == STEP_NEXT ? jit->memory + (size_t)jit->sites[back] * sizeof(uint32_t) : NULL};
+}
+
+void pure_emit_unwind(Frame *frame, Call **top) {
+    unwind_calls(frame, *top);
+    *top = NULL;
+}
+
+#ifdef PURE_STACK_TEST
+void pure_emit_noted(Frame *frame, uint32_t pc, uint32_t below) { stack_as_noted(frame, pc, below); }
+#endif
