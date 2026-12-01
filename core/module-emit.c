@@ -2,10 +2,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ---- Emitted code: a module's blocks as machine code made in one walk of its verified code when it loads, each
- * instruction a call of the executor's step (module.c), so what a block answers, where it fails and what it counts are
- * the executor's. Here are the ways in and out and the flow; the instructions' own code (which takes the place of a
- * call, one kind of instruction at a time) comes after this.
+/* ---- Emitted code: a module's blocks as machine code made in one walk of its verified code when it loads. An
+ * instruction's code is a stencil (core/module-stencil.h: what the C compiler made of the instruction's meaning, its
+ * registers and constants filled in), or, where there is none for it, a call of the executor's step (module.c): what
+ * a block answers, where it fails and what it counts are the executor's either way.
  *
  * Made only where PURE_EMIT=1 is in the environment as the module loads (then the tier of module-jit.c makes nothing):
  * AArch64 Linux; elsewhere none, and the executor runs the module.
@@ -16,10 +16,17 @@
  * executor's loop would leave it. A part of a block that run takes on its own (a range's bound, a group's key) has none:
  * the executor runs it.
  *
- * The operand stack is the frame's and frame->sp its height, kept by the steps. The flow is here:
+ * The operand stack. As the emitter walks a block it keeps, for each value the verifier's stack holds there, where the
+ * value is: in its slot of the frame's stack (as the executor keeps it), a constant not yet anywhere, or a register
+ * (an i64's in an x register; a number's or a bool's, which is a number, in a d register). A stencil takes its operands
+ * from registers and leaves its result in one; nothing is written to a slot until something needs it there. That is
+ * a step (it reads the frame's stack, and frame->sp), a place two ways meet (a branch's target: there every value is
+ * in its slot), a loop's edge and a call. A value of any other kind (a text, bytes, an index, a list) stays in its slot,
+ * and what takes it is a step.
  *
- *   an instruction   step(frame, pc); not STEP_NEXT: out, with what it gave
- *   JZ               the top taken off and compared with 0 as the executor compares it; JMP a branch
+ * The flow is the emitter's:
+ *
+ *   JZ               the top compared with 0 as the executor compares it; JMP a branch
  *   LOOP, EACH       pure_run_loop, pure_run_each: its block next, or past it; where its block ends, pure_run_iterate:
  *                    the block again, or on. A branch to a loop's end goes to that iteration; so does a block whose
  *                    last instruction is a loop's too (the inner one's first)
@@ -31,25 +38,38 @@
  *   FOLD             a step (its block's code is run by the run inside the step); a FIND joined to the ITEM_GET after
  *                    it is one step for the two
  *
- * A way out, whatever the depth of calls: the frames still open are closed (pure_emit_unwind), and how it went is given
- * back. What it does not know it does not make: a branch that does not stay in its loop's block, a BREAK in no loop, a
- * RETURN in no function, a block run twice (the verifier refuses these; were one to come, the module has no code and
- * the executor runs it). */
+ * A fault in a stencil's code leaves by a branch to an exit, one for each instruction and kind of fault, which gives
+ * the two to the way out, where they are written into the frame as the executor's step writes them. On any way out the
+ * frames still open are closed (pure_emit_unwind), and how it went is given back. What it does not know it does not
+ * make: a branch that does not stay in its loop's block or goes back, a BREAK in no loop, a RETURN in no function, an
+ * instruction that would have code twice, a stack that is not as high there as the verifier noted (the verifier
+ * refuses these; were one to come, the module has no code and the executor runs it). */
 
 #if defined(__aarch64__) && defined(__linux__)
+#include "module-stencil.h"
 #include <stddef.h>
 #include <sys/mman.h>
 
-/* x19: the frame. x20: how the run went, across the closing of its calls. The machine's frame, the same for every
- * block's code (a function's code runs in the frame of the block that called): [sp] x29 x30, [sp, 16] x19 x20,
- * [sp, 32] the innermost call's frame (the executor's Call, NULL: none). */
-enum { FRAME_BYTES = 48, TOP_AT = 32 };
+/* The registers the code keeps through a block (a call keeps them): the frame, how the run went (across the closing of
+ * its calls), and what it reads often of the frame: its stack's slots, the event's locals, the states' values. x15 is
+ * the emitter's own for a moment (a constant on its way to a slot); x16, x17 and d16 to d31 are a stencil's. Values:
+ * x0 to x14 but x8, d0 to d7 (a call keeps none of them: before one, every value is in its slot).
+ * The machine's frame, the same for every block's code (a function's code runs in the frame of the block that called):
+ * [sp] x29 x30, [sp, 16] x19 to x26, [sp, 96] the innermost call's frame (the executor's Call, NULL: none). */
+enum { X_FRAME = 19, X_HOW = 20, X_STACK = 21, X_LOCALS = 22, X_VALUES = 23, X_TEMP = 15 };
+enum { FRAME_BYTES = 112, TOP_AT = 96 };
+static const uint16_t X_POOL = 0x7EFF, D_POOL = 0x00FF; /* x0-x7, x9-x14; d0-d7 */
 
 enum { V_STEP, V_LOOP, V_EACH, V_ITERATE, V_BREAK, V_OPEN, V_CALL, V_RETURN, V_UNWIND, V_NOTED, VENEERS };
 
-typedef struct { uint32_t at, label; } Fix; /* a B or BL at a word, to a label */
+typedef struct { uint32_t at, label; uint8_t kind; } Fix; /* a branch at a word, to a label: STENCIL_B26, B19 or B14 */
 typedef struct { uint32_t pc, to, block, loop, limit; } Jump; /* a branch seen: where it is and goes, the block and loop it is in, where that ends */
 typedef struct { uint32_t end, serial, body, iterate, after; } Open; /* a loop open in the walk: its block's end, its labels */
+typedef struct { uint32_t pc, label; uint8_t kind; } Exit; /* a fault's way out: the instruction, the fault */
+/* A value of the stack: in its slot, a constant (its bits), or a register. kind: what the verifier noted it is
+ * (STACK_; 0: not known here, as past a place two ways meet). */
+typedef struct { uint8_t where, reg, kind; int64_t bits; } Value;
+enum { IN_SLOT, IN_CONST, IN_X, IN_D };
 typedef struct {
     const PureModule *m;
     uint32_t *words;
@@ -60,11 +80,18 @@ typedef struct {
     size_t fix_count, fix_room;
     Jump *jumps;
     size_t jump_count, jump_room;
+    Exit *exits; /* those of the block being made whose code is not yet written */
+    size_t exit_count, exit_room, exit_from; /* (exit_from: the word of the first branch to one of them) */
     Open *open;           /* the loops open in the walk: the module's nesting of them at most */
     uint32_t (*where)[2]; /* each instruction's block and loop as it was given code (0: none yet) */
     uint32_t *sites;      /* where the code after a CALL is: the label, by the instruction after it (0: none) */
+    uint8_t *joins;       /* the instructions a branch goes to */
     uint32_t blocks, loops; /* serials */
-    uint32_t leave, veneer[VENEERS];
+    uint32_t leave, lost, veneer[VENEERS];
+    Value stack[PURE_MODULE_STACK];
+    unsigned height;       /* how many values the stack holds here, from where the run began */
+    int synced;            /* what frame->sp is here (-1: not known) */
+    uint16_t used_x, used_d, held_x, held_d; /* the registers that hold a value; those not to be given up for another just now */
     bool failed;
 } Emit;
 
@@ -102,12 +129,17 @@ static void bind(Emit *e, uint32_t label) {
     else e->labels[label] = (int64_t)e->count;
 }
 
-static void branch(Emit *e, uint32_t word, uint32_t label) { /* B (0x14000000) or BL (0x94000000) */
+/* The word at `at` branches to a label: its field is filled once every label is bound. */
+static void fix(Emit *e, size_t at, uint32_t label, unsigned kind) {
     if (e->failed || !room_for((void **)&e->fixes, &e->fix_room, e->fix_count + 1, sizeof(*e->fixes))) {
         e->failed = true;
         return;
     }
-    e->fixes[e->fix_count++] = (Fix){(uint32_t)e->count, label};
+    e->fixes[e->fix_count++] = (Fix){(uint32_t)at, label, (uint8_t)kind};
+}
+
+static void branch(Emit *e, uint32_t word, uint32_t label) { /* B (0x14000000) or BL (0x94000000) */
+    fix(e, e->count, label, STENCIL_B26);
     put(e, word);
 }
 
@@ -115,12 +147,11 @@ static const uint32_t B = 0x14000000, BL = 0x94000000,
                       MOV_X0_FRAME = 0xAA1303E0, /* mov x0, x19 */
                       CBZ_W0_OVER = 0x34000040,  /* cbz w0, .+8 */
                       CBNZ_W0_OVER = 0x35000040, /* cbnz w0, .+8 */
-                      BEQ_OVER = 0x54000040,     /* b.eq .+8 */
-                      BNE_OVER = 0x54000041;     /* b.ne .+8 */
+                      BEQ_OVER = 0x54000040;     /* b.eq .+8 */
 static uint32_t movz_w(unsigned r, uint32_t value) { return 0x52800000 | (value & 0xFFFF) << 5 | r; } /* mov wR, #value (16 bits) */
 static uint32_t cmp_w0(uint32_t value) { return 0x7100001F | value << 10; }                           /* cmp w0, #value */
 static uint32_t ldr_x(unsigned r, unsigned base, size_t at) { return 0xF9400000 | (uint32_t)(at / 8) << 10 | base << 5 | r; }
-static uint32_t str_x(unsigned r, unsigned base, size_t at) { return 0xF9000000 | (uint32_t)(at / 8) << 10 | base << 5 | r; }
+static uint32_t str_w(unsigned r, unsigned base, size_t at) { return 0xB9000000 | (uint32_t)(at / 4) << 10 | base << 5 | r; }
 static uint32_t add_x_sp(unsigned r, uint32_t value) { return 0x910003E0 | value << 10 | r; } /* add xR, sp, #value */
 
 static void call(Emit *e, unsigned helper) { branch(e, BL, e->veneer[helper]); }
@@ -131,26 +162,420 @@ static void leave_unless_next(Emit *e) {
     branch(e, B, e->leave);
 }
 
+/* ---- Stencils */
+
+/* The exit of a fault of kind at the instruction pc: its label (its code comes where the block's exits are written). */
+static uint32_t exit_to(Emit *e, uint32_t pc, unsigned kind) {
+    for (size_t i = 0; i < e->exit_count; ++i)
+        if (e->exits[i].pc == pc && e->exits[i].kind == kind) return e->exits[i].label;
+    if (!room_for((void **)&e->exits, &e->exit_room, e->exit_count + 1, sizeof(*e->exits))) {
+        e->failed = true;
+        return 0;
+    }
+    if (!e->exit_count) e->exit_from = e->count;
+    e->exits[e->exit_count] = (Exit){pc, new_label(e), (uint8_t)kind};
+    return e->exits[e->exit_count++].label;
+}
+
+/* The exits asked for so far, written: each gives its instruction and its fault to where the way out takes them from.
+ * over: the code runs into here (the exits are branched over). */
+static void put_exits(Emit *e, bool over) {
+    if (!e->exit_count) return;
+    uint32_t past = over ? new_label(e) : 0;
+    if (over) branch(e, B, past);
+    for (size_t i = 0; i < e->exit_count; ++i) {
+        bind(e, e->exits[i].label);
+        put(e, movz_w(1, e->exits[i].pc));
+        put(e, movz_w(2, e->exits[i].kind));
+        branch(e, B, e->lost);
+    }
+    if (over) bind(e, past);
+    e->exit_count = 0;
+}
+
+/* A stencil's words with its registers and constants (one its hole takes each), its ways out fixed: head where its
+ * other way goes (a branch's), pc the instruction whose faults its exits are. */
+static void place(Emit *e, unsigned stencil, const uint8_t *registers, const int64_t *constants, uint32_t head, uint32_t pc) {
+    const Stencil *s = &stencils[stencil];
+    if (e->failed || !room_for((void **)&e->words, &e->room, e->count + s->words, sizeof(*e->words))) {
+        e->failed = true;
+        return;
+    }
+    for (unsigned k = 0; k < s->consts; ++k)
+        if (!stencil_takes(s, k, constants[k])) e->failed = true; /* (whoever asks has looked) */
+    if (e->failed) return;
+    size_t at = e->count;
+    uint32_t next = 0;
+    e->count += stencil_put(e->words + at, stencil, registers, constants);
+    for (unsigned r = 0; r < s->relocs; ++r) {
+        const StencilReloc *reloc = &stencil_relocs[s->first_reloc + r];
+        uint32_t to;
+        if (reloc->target == STENCIL_NEXT) {
+            if (!next) next = new_label(e);
+            to = next;
+        } else if (reloc->target == STENCIL_HEAD) to = head;
+        else if (reloc->target >= STENCIL_LOSE && (reloc->target - STENCIL_LOSE) >> 4 == 2) to = exit_to(e, pc, reloc->target & 15);
+        else { e->failed = true; return; } /* (a call, the work's exit, an operand's fault: none is asked for yet) */
+        fix(e, at + reloc->word, to, reloc->type);
+    }
+    if (next) bind(e, next);
+}
+
+/* The stencil that takes value in its one constant hole: the stencil itself, the one made for that very constant, or
+ * STENCIL_NONE. *written: the constant is written into it (it takes none). */
+static unsigned taking(unsigned stencil, int64_t value, bool *written) {
+    *written = false;
+    if (stencil_takes(&stencils[stencil], 0, value)) return stencil;
+    for (unsigned k = 0; k < STENCIL_APARTS; ++k)
+        if (stencil_aparts[k].stencil == stencil && stencil_aparts[k].value == value) {
+            *written = true;
+            return stencil_aparts[k].apart;
+        }
+    return STENCIL_NONE;
+}
+
+/* A stencil of registers and one constant placed (the constant's own stencil where the hole does not take it). */
+static void place_with(Emit *e, unsigned stencil, const uint8_t *registers, int64_t constant, uint32_t pc) {
+    bool written;
+    unsigned use = taking(stencil, constant, &written);
+    if (use == STENCIL_NONE) { e->failed = true; return; }
+    place(e, use, registers, written ? NULL : &constant, 0, pc);
+}
+
+/* The 64 bits in an x register: 16 at a time, the first set and the others kept in beside it. */
+static void set_bits(Emit *e, unsigned reg, int64_t bits) {
+    static const unsigned set[] = {ST_SET, ST_SET_16, ST_SET_32, ST_SET_48}, keep[] = {ST_KEEP_0, ST_KEEP_16, ST_KEEP_32, ST_KEEP_48};
+    uint8_t registers[2] = {(uint8_t)reg, (uint8_t)reg};
+    bool first = true;
+    for (unsigned k = 0; k < 4; ++k) {
+        int64_t part = (int64_t)((uint64_t)bits >> (16 * k) & 0xFFFF);
+        if (!part && (k < 3 || !first)) continue; /* (all 0: the last place sets it) */
+        if (first) place_with(e, part ? set[k] : ST_SET, registers, part, 0);
+        else { /* kept in, the result in its operand's register: by the stencil itself where it may be, else its other body */
+            bool written;
+            unsigned use = taking(keep[k], part, &written);
+            if (use == STENCIL_NONE || stencils[use].alias[0] == STENCIL_NONE) { e->failed = true; return; }
+            place(e, stencils[use].alias[0] == STENCIL_ITSELF ? use : stencils[use].alias[0], registers, written ? NULL : &part, 0, 0);
+        }
+        first = false;
+    }
+}
+
+/* ---- The stack's values */
+
+/* Where a slot's value lies from the stack's base, in the 8 bytes a stencil counts by. */
+static int64_t slot_at(unsigned slot) { return (int64_t)(slot * (sizeof(Slot) / 8)); }
+
+static void free_value(Emit *e, const Value *v) {
+    if (v->where == IN_X) e->used_x &= (uint16_t)~(1u << v->reg);
+    if (v->where == IN_D) e->used_d &= (uint16_t)~(1u << v->reg);
+}
+
+/* A value written to its slot (its bits: a number's as an i64's), its register free. */
+static void to_slot(Emit *e, unsigned slot) {
+    Value *v = &e->stack[slot];
+    if (v->where == IN_SLOT) return;
+    uint8_t registers[2] = {X_STACK, v->reg};
+    if (v->where == IN_CONST) {
+        set_bits(e, X_TEMP, v->bits);
+        registers[1] = X_TEMP;
+    }
+    place_with(e, v->where == IN_D ? ST_STORE_NUM_AT : ST_STORE_AT, registers, slot_at(slot), 0);
+    free_value(e, v);
+    v->where = IN_SLOT;
+}
+
+/* A register of a kind (x, or d) that holds no value: one of the pool, or the register of the lowest value that may be
+ * given up, that value written to its slot. */
+static unsigned take(Emit *e, bool d) {
+    uint16_t *used = d ? &e->used_d : &e->used_x, pool = d ? D_POOL : X_POOL, held = d ? e->held_d : e->held_x;
+    for (unsigned r = 0; r < 16; ++r)
+        if (pool >> r & 1 && !(*used >> r & 1)) {
+            *used |= (uint16_t)(1u << r);
+            return r;
+        }
+    for (unsigned slot = 0; slot < e->height; ++slot) {
+        Value *v = &e->stack[slot];
+        if (v->where == (d ? IN_D : IN_X) && !(held >> v->reg & 1)) {
+            unsigned r = v->reg;
+            to_slot(e, slot);
+            *used |= (uint16_t)(1u << r);
+            return r;
+        }
+    }
+    e->failed = true; /* (more values held at once than registers: no instruction asks for so many) */
+    return 0;
+}
+
+/* The value at a slot in a register of a kind (an i64's in x, a number's in d), read or made there if it is not; the
+ * register is held until release. */
+static unsigned in_register(Emit *e, unsigned slot, bool d) {
+    Value *v = &e->stack[slot];
+    if (v->where != (d ? IN_D : IN_X)) {
+        if (v->where == IN_X || v->where == IN_D) { e->failed = true; return 0; } /* (a value is of one kind) */
+        unsigned r = take(e, d);
+        uint8_t registers[2] = {X_STACK, (uint8_t)r};
+        if (v->where == IN_SLOT) place_with(e, d ? ST_LOAD_NUM_AT : ST_LOAD_AT, registers, slot_at(slot), 0);
+        else if (!d) set_bits(e, r, v->bits);
+        else {
+            set_bits(e, X_TEMP, v->bits);
+            registers[0] = X_TEMP;
+            place(e, ST_BITS_NUM, registers, NULL, 0, 0);
+        }
+        v->where = d ? IN_D : IN_X, v->reg = (uint8_t)r;
+    }
+    if (d) e->held_d |= (uint16_t)(1u << v->reg);
+    else e->held_x |= (uint16_t)(1u << v->reg);
+    return v->reg;
+}
+
+static void release(Emit *e) { e->held_x = e->held_d = 0; }
+
+/* A value put on the stack in a register just taken. */
+static void push(Emit *e, bool d, unsigned reg, unsigned kind) {
+    e->stack[e->height++] = (Value){.where = d ? IN_D : IN_X, .reg = (uint8_t)reg, .kind = (uint8_t)kind};
+}
+
+/* The top n values taken off, their registers free. */
+static void pop(Emit *e, unsigned n) {
+    while (n--) free_value(e, &e->stack[--e->height]);
+}
+
+/* Every value in its slot and frame->sp what the stack holds: as the executor has them, for what reads them there. */
+static void settle(Emit *e) {
+    for (unsigned slot = 0; slot < e->height; ++slot) to_slot(e, slot);
+    if (e->synced != (int)e->height) {
+        uint8_t registers[2] = {X_FRAME, X_TEMP};
+        set_bits(e, X_TEMP, e->height);
+        place_with(e, ST_STORE_AT, registers, offsetof(Frame, sp) / 8, 0);
+        e->synced = (int)e->height;
+    }
+}
+
+/* The stack as it is where the code is entered from elsewhere (a branch's target, what follows a transfer): as high
+ * as the verifier noted, every value in its slot, of no kind known here. */
+static void arrive(Emit *e, unsigned height) {
+    e->height = height, e->synced = (int)height, e->used_x = e->used_d = 0;
+    for (unsigned slot = 0; slot < height; ++slot) e->stack[slot] = (Value){.where = IN_SLOT};
+}
+
+/* What the code reads often of the frame, in its registers: at a block's entry (whole), and again where a call or a
+ * return has changed whose stack and locals the frame's are. */
+static void read_frame(Emit *e, bool whole) {
+    uint8_t registers[2] = {X_FRAME, X_STACK};
+    place_with(e, ST_LOAD_AT, registers, offsetof(Frame, stack) / 8, 0);
+    registers[1] = X_TEMP;
+    place_with(e, ST_LOAD_AT, registers, offsetof(Frame, ev) / 8, 0);
+    registers[0] = X_TEMP, registers[1] = X_LOCALS;
+    place_with(e, ST_LOAD_AT, registers, offsetof(Event, locals) / 8, 0);
+    if (!whole) return;
+    registers[0] = X_FRAME, registers[1] = X_VALUES;
+    place_with(e, ST_LOAD_AT, registers, offsetof(Frame, values) / 8, 0);
+}
+
 /* The label of where the code goes on at an instruction's number, from within a loop (or none: depth 0) of a block
  * ending at end (done: its end's label): a loop's end is its iteration, the block's end its end. */
 static uint32_t label_to(const Open *open, unsigned depth, uint32_t end, uint32_t done, uint32_t to) {
     return depth && to == open[depth - 1].end ? open[depth - 1].iterate : to == end ? done : to;
 }
 
+/* A step: the instruction at pc run by the executor on the frame (every value in its slot first), then the stack as
+ * the verifier noted the step leaves it (next: the instruction after; one joined to it is within the step). */
+static void emit_step(Emit *e, uint32_t pc, uint32_t next, uint32_t below) {
+    const PureModule *m = e->m;
+    settle(e);
 #ifdef PURE_STACK_TEST
-/* The test builds' check, as the executor's loops make it: the stack as high as the verifier noted. */
-static void noted(Emit *e, uint32_t pc, uint32_t below) {
-    put(e, MOV_X0_FRAME);
+    put(e, MOV_X0_FRAME); /* the test builds' check, as the executor's loops make it: the stack as high as the verifier noted */
     put(e, movz_w(1, pc));
     put(e, movz_w(2, below));
     call(e, V_NOTED);
-}
 #else
-static void noted(Emit *e, uint32_t pc, uint32_t below) { (void)e, (void)pc, (void)below; }
+    (void)below;
 #endif
+    put(e, MOV_X0_FRAME);
+    put(e, movz_w(1, pc));
+    call(e, V_STEP);
+    leave_unless_next(e);
+    for (uint32_t at = pc; at < next && at <= pc + 1; ++at) { /* (a fold's block is not the step's own instructions) */
+        if (m->pops[at] > e->height) { e->failed = true; return; }
+        e->height -= m->pops[at];
+        if (m->pushed[at]) e->stack[e->height++] = (Value){.where = IN_SLOT, .kind = m->pushed[at]};
+        if (m->code[pc].op == PURE_OP_FOLD) break;
+    }
+    e->synced = (int)e->height;
+}
+
+/* Whether a kind of value is one a register holds (a number or a bool in d; an i64 in x), and which. */
+static bool simple(unsigned kind, bool *d) {
+    *d = kind == STACK_NUM || kind == STACK_BOOL;
+    return *d || kind == STACK_I64;
+}
+
+/* An instruction's own code, where it has a stencil and its operands are what a stencil takes: false leaves it to a
+ * step. */
+static bool emit_own(Emit *e, uint32_t pc) {
+    const PureModule *m = e->m;
+    const PureOp *op = &m->code[pc];
+    uint32_t arg = op->arg;
+    unsigned h = e->height;
+    bool d;
+    switch (op->op) {
+    case PURE_OP_CONST:
+        if (!simple(m->pushed[pc], &d) || h == PURE_MODULE_STACK) return false;
+        e->stack[e->height++] = (Value){.where = IN_CONST, .kind = m->pushed[pc], .bits = op->integer};
+        return true;
+    case PURE_OP_LOCAL_LOAD: case PURE_OP_LOAD: { /* a local's or a state's 8 bytes: a number's, a bool's, an i64's */
+        bool local = op->op == PURE_OP_LOCAL_LOAD;
+        int64_t at = local ? arg & 0xFF : arg;
+        if (!simple(m->pushed[pc], &d) || at > 4095 || h == PURE_MODULE_STACK) return false;
+        uint8_t registers[2] = {local ? X_LOCALS : X_VALUES, (uint8_t)take(e, d)};
+        place_with(e, d ? ST_LOAD_NUM_AT : ST_LOAD_AT, registers, at, pc);
+        push(e, d, registers[1], m->pushed[pc]);
+        return true;
+    }
+    case PURE_OP_LOCAL_STORE: case PURE_OP_STORE: { /* the top's 8 bytes to a local or a state, whatever it is */
+        bool local = op->op == PURE_OP_LOCAL_STORE;
+        int64_t at = local ? arg & 0xFF : arg;
+        Value *top = &e->stack[h - 1];
+        if (at > 4095 || !h) return false;
+        uint8_t registers[2] = {local ? X_LOCALS : X_VALUES, X_TEMP};
+        if (top->where == IN_CONST) set_bits(e, X_TEMP, top->bits);
+        else registers[1] = (uint8_t)in_register(e, h - 1, top->where == IN_D);
+        place_with(e, top->where == IN_D ? ST_STORE_NUM_AT : ST_STORE_AT, registers, at, pc);
+        release(e);
+        pop(e, 1);
+        return true;
+    }
+    case PURE_OP_PICK: { /* a copy of a value below: of one a register holds */
+        if (arg >= h || h == PURE_MODULE_STACK) return false;
+        Value *from = &e->stack[h - 1 - arg];
+        if (from->where == IN_SLOT && !simple(from->kind, &d)) return false;
+        if (from->where == IN_CONST) { e->stack[e->height++] = *from; return true; }
+        d = from->where == IN_D || (from->where == IN_SLOT && d);
+        uint8_t registers[2] = {(uint8_t)in_register(e, h - 1 - arg, d), 0}, kind = from->kind;
+        registers[1] = (uint8_t)take(e, d);
+        place(e, d ? ST_MOVE_NUM : ST_MOVE, registers, NULL, 0, pc);
+        release(e);
+        push(e, d, registers[1], kind);
+        return true;
+    }
+    case PURE_OP_SLIDE: { /* the top in the place of the values under it: of one a register holds, or a constant */
+        if (arg >= h) return false;
+        Value *top = &e->stack[h - 1];
+        if (top->where == IN_SLOT) {
+            if (!simple(top->kind, &d)) return false;
+            (void)in_register(e, h - 1, d);
+            release(e);
+        }
+        Value kept = *top;
+        e->height = h - 1;
+        pop(e, arg);
+        e->stack[e->height++] = kept;
+        return true;
+    }
+    case PURE_OP_I64_ADD: case PURE_OP_I64_SUB: case PURE_OP_I64_MUL: case PURE_OP_I64_BITS: {
+        static const uint8_t bits[] = {[PURE_BITS_AND] = STENCIL_AND, [PURE_BITS_OR] = STENCIL_OR, [PURE_BITS_XOR] = STENCIL_XOR,
+                                       [PURE_BITS_LEFT] = STENCIL_LEFT, [PURE_BITS_RIGHT] = STENCIL_RIGHT};
+        if (h < 2 || (op->op == PURE_OP_I64_BITS && arg > PURE_BITS_RIGHT)) return false;
+        unsigned how = op->op == PURE_OP_I64_ADD ? STENCIL_ADD : op->op == PURE_OP_I64_SUB ? STENCIL_SUB :
+                       op->op == PURE_OP_I64_MUL ? STENCIL_MUL : bits[arg];
+        /* The right operand a constant the operation has a place for (a small amount, a shift's, a mask written in):
+         * else it is in a register, as the left is. */
+        Value *right = &e->stack[h - 1];
+        int64_t k = right->bits;
+        unsigned leaf = STENCIL_REGISTER, stencil = STENCIL_NONE;
+        bool written = false;
+        if (right->where == IN_CONST) {
+            leaf = how == STENCIL_ADD || how == STENCIL_SUB ? STENCIL_C_SMALL : how == STENCIL_LEFT || how == STENCIL_RIGHT ? STENCIL_C_SHIFT :
+                   how == STENCIL_AND && k == 0xFFFFFFFF ? STENCIL_N_32 : how == STENCIL_AND && k == 0xFFFF ? STENCIL_N_16 :
+                   how == STENCIL_AND && k == 0xFF ? STENCIL_N_8 : how == STENCIL_XOR && k == -1 ? STENCIL_N_ONES : STENCIL_REGISTER;
+            if (leaf != STENCIL_REGISTER) {
+                stencil = stencil_of(how, STENCIL_REGISTER, leaf);
+                if (stencil != STENCIL_NONE && (leaf == STENCIL_C_SMALL || leaf == STENCIL_C_SHIFT)) stencil = taking(stencil, k, &written);
+                if (stencil == STENCIL_NONE) leaf = STENCIL_REGISTER;
+            }
+        }
+        if (leaf == STENCIL_REGISTER) stencil = stencil_of(how, STENCIL_REGISTER, STENCIL_REGISTER);
+        if (stencil == STENCIL_NONE) return false;
+        bool hole = (leaf == STENCIL_C_SMALL || leaf == STENCIL_C_SHIFT) && !written;
+        uint8_t registers[3] = {(uint8_t)in_register(e, h - 2, false), 0, 0};
+        unsigned n = 1;
+        if (leaf == STENCIL_REGISTER) registers[n++] = (uint8_t)in_register(e, h - 1, false);
+        registers[n] = (uint8_t)take(e, false);
+        place(e, stencil, registers, hole ? &k : NULL, 0, pc);
+        release(e);
+        pop(e, 2);
+        push(e, false, registers[n], STACK_I64);
+        return true;
+    }
+    case PURE_OP_I64_NEG: {
+        if (!h) return false;
+        uint8_t registers[2] = {(uint8_t)in_register(e, h - 1, false), 0};
+        registers[1] = (uint8_t)take(e, false);
+        place(e, ST_NEG, registers, NULL, 0, pc);
+        release(e);
+        pop(e, 1);
+        push(e, false, registers[1], STACK_I64);
+        return true;
+    }
+    case PURE_OP_I64_DIV: case PURE_OP_I64_MOD: case PURE_OP_I64_MIN: case PURE_OP_I64_MAX: case PURE_OP_I64_COMPARE: {
+        static const unsigned related[] = {[PURE_LESS] = ST_REL_LT, [PURE_LESS_EQUAL] = ST_REL_LE, [PURE_GREATER] = ST_REL_GT,
+                                           [PURE_GREATER_EQUAL] = ST_REL_GE, [PURE_EQUAL] = ST_REL_EQ, [PURE_NOT_EQUAL] = ST_REL_NE};
+        bool compare = op->op == PURE_OP_I64_COMPARE; /* its value a bool: a number */
+        if (h < 2 || (compare && arg > PURE_NOT_EQUAL)) return false;
+        unsigned stencil = compare ? related[arg] : op->op == PURE_OP_I64_DIV ? ST_DIV : op->op == PURE_OP_I64_MOD ? ST_MOD :
+                           op->op == PURE_OP_I64_MIN ? ST_MIN : ST_MAX;
+        uint8_t registers[3] = {(uint8_t)in_register(e, h - 2, false), 0, 0};
+        registers[1] = (uint8_t)in_register(e, h - 1, false);
+        registers[2] = (uint8_t)take(e, compare);
+        place(e, stencil, registers, NULL, 0, pc);
+        release(e);
+        pop(e, 2);
+        push(e, compare, registers[2], compare ? STACK_BOOL : STACK_I64);
+        return true;
+    }
+    case PURE_OP_ADD: case PURE_OP_SUB: case PURE_OP_MUL: case PURE_OP_DIV: case PURE_OP_MIN: case PURE_OP_MAX: case PURE_OP_LT:
+    case PURE_OP_LE: case PURE_OP_GT: case PURE_OP_GE: case PURE_OP_EQ: case PURE_OP_NE: case PURE_OP_AND: case PURE_OP_OR: {
+        static const unsigned numbers[PURE_OP_COUNT] = {
+            [PURE_OP_ADD] = ST_NUM_ADD, [PURE_OP_SUB] = ST_NUM_SUB, [PURE_OP_MUL] = ST_NUM_MUL, [PURE_OP_DIV] = ST_NUM_DIV,
+            [PURE_OP_MIN] = ST_NUM_MIN, [PURE_OP_MAX] = ST_NUM_MAX, [PURE_OP_LT] = ST_NUM_LT, [PURE_OP_LE] = ST_NUM_LE,
+            [PURE_OP_GT] = ST_NUM_GT, [PURE_OP_GE] = ST_NUM_GE, [PURE_OP_EQ] = ST_NUM_EQ, [PURE_OP_NE] = ST_NUM_NE,
+            [PURE_OP_AND] = ST_NUM_AND, [PURE_OP_OR] = ST_NUM_OR};
+        if (h < 2) return false;
+        uint8_t registers[3] = {(uint8_t)in_register(e, h - 2, true), 0, 0};
+        registers[1] = (uint8_t)in_register(e, h - 1, true);
+        registers[2] = (uint8_t)take(e, true);
+        place(e, numbers[op->op], registers, NULL, 0, pc);
+        release(e);
+        pop(e, 2);
+        push(e, true, registers[2], m->pushed[pc]);
+        return true;
+    }
+    case PURE_OP_NEG: case PURE_OP_NOT: case PURE_OP_FLOOR: case PURE_OP_I64_FROM: case PURE_OP_NUM_FROM: {
+        bool from = op->op == PURE_OP_NUM_FROM, to = op->op != PURE_OP_I64_FROM; /* the operand an i64; the result a number */
+        if (!h) return false;
+        uint8_t registers[2] = {(uint8_t)in_register(e, h - 1, !from), 0};
+        registers[1] = (uint8_t)take(e, to);
+        place(e, op->op == PURE_OP_NEG ? ST_NUM_NEG : op->op == PURE_OP_NOT ? ST_NUM_NOT : op->op == PURE_OP_FLOOR ? ST_NUM_FLOOR :
+                     from ? ST_NUM_FROM : ST_I64_FROM, registers, NULL, 0, pc);
+        release(e);
+        pop(e, 1);
+        push(e, to, registers[1], m->pushed[pc]);
+        return true;
+    }
+    default: return false;
+    }
+}
+
+/* A branch at pc to an instruction's number, noted to be held to its block and loop (emit_block's end). */
+static bool note_jump(Emit *e, uint32_t pc, uint32_t to, uint32_t block, const Open *open, unsigned depth, uint32_t end) {
+    if (!room_for((void **)&e->jumps, &e->jump_room, e->jump_count + 1, sizeof(*e->jumps))) return false;
+    e->jumps[e->jump_count++] = (Jump){pc, to, block, depth ? open[depth - 1].serial : 0, depth ? open[depth - 1].end : end};
+    return true;
+}
 
 /* A block's code from where the emitter stands: its instructions, then its end (out, with STEP_NEXT). function: it is
- * one's (a RETURN is its). */
+ * one's (a RETURN is its; it is entered by a CALL, the frame's stack and locals the call's). */
 static void emit_block(Emit *e, PureBlock block, bool function) {
     const PureModule *m = e->m;
     uint32_t end = block.start + block.length, serial = ++e->blocks, done = new_label(e);
@@ -158,7 +583,9 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
     Open *open = e->open;
     unsigned depth = 0;
     size_t first_jump = e->jump_count;
+    bool apart = true; /* the code here is entered from elsewhere alone (not run into from the instruction before) */
     for (uint32_t pc = block.start; pc <= end && !e->failed;) {
+        if (depth && pc == open[depth - 1].end && !apart) settle(e);
         while (depth && pc == open[depth - 1].end) { /* a loop's block ran: again, or on (an inner loop's first) */
             const Open *loop = &open[--depth];
             bind(e, loop->iterate);
@@ -170,38 +597,47 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
             put(e, BEQ_OVER);
             branch(e, B, e->leave);
             bind(e, loop->after);
+            apart = true;
         }
         if (pc == end) break;
         const PureOp *op = &m->code[pc];
         uint32_t next = after(op, pc);
         if (depth && next > open[depth - 1].end) { e->failed = true; break; } /* (a fold's block past its loop's) */
-        if (next > end) { e->failed = true; break; }
+        if (next > end || m->height[pc] < below) { e->failed = true; break; }
+        /* Where the code is entered from elsewhere, every value is in its slot: those the code before left in
+         * registers are written first. */
+        if (e->joins[pc] && !apart) settle(e);
+        if (e->joins[pc] || apart) arrive(e, m->height[pc] - below);
+        if (e->exit_count && e->count - e->exit_from > 4096) put_exits(e, true); /* (a stencil's branch reaches 32 KB) */
         bind(e, pc);
+        if (function && pc == block.start) read_frame(e, false);
+        apart = false;
         e->where[pc][0] = serial, e->where[pc][1] = depth ? open[depth - 1].serial : 0;
-        noted(e, pc, below);
+        if (e->height != m->height[pc] - below) { e->failed = true; break; } /* the stack is as high as the verifier noted */
         switch (op->op) {
         case PURE_OP_JZ: { /* the top taken off; the branch if it is 0 as a number (the executor's top->num == 0) */
-            put(e, ldr_x(9, 19, offsetof(Frame, sp)));
-            put(e, 0xD1000529); /* sub x9, x9, #1 */
-            put(e, str_x(9, 19, offsetof(Frame, sp)));
-            put(e, ldr_x(10, 19, offsetof(Frame, stack)));
-            put(e, movz_w(11, sizeof(Slot)));
-            put(e, 0x9B0B292A); /* madd x10, x9, x11, x10 */
-            put(e, 0xFD400140); /* ldr d0, [x10] */
-            put(e, 0x1E602008); /* fcmp d0, #0.0 */
-            put(e, BNE_OVER);
+            if (!e->height) { e->failed = true; break; }
+            uint8_t condition = (uint8_t)in_register(e, e->height - 1, true);
+            e->stack[--e->height].where = IN_SLOT; /* (off the stack; its register its own until the branch) */
+            settle(e);
+            if (!note_jump(e, pc, op->arg, serial, open, depth, end)) { e->failed = true; break; }
+            place(e, ST_IF_ZERO_NUM, &condition, NULL, label_to(open, depth, end, done, op->arg), pc);
+            release(e);
+            e->used_d &= (uint16_t)~(1u << condition);
+            break;
         }
-            __attribute__((fallthrough));
         case PURE_OP_JMP:
-            if (!room_for((void **)&e->jumps, &e->jump_room, e->jump_count + 1, sizeof(*e->jumps))) { e->failed = true; break; }
-            e->jumps[e->jump_count++] = (Jump){pc, op->arg, serial, depth ? open[depth - 1].serial : 0, depth ? open[depth - 1].end : end};
+            settle(e);
+            if (!note_jump(e, pc, op->arg, serial, open, depth, end)) { e->failed = true; break; }
             branch(e, B, label_to(open, depth, end, done, op->arg));
+            apart = true;
             break;
         case PURE_OP_LOOP: case PURE_OP_EACH: {
             uint32_t ends = pc + 1 + (op->arg >> 16);
             if (depth == m->nesting) { e->failed = true; break; } /* (the room for them; one that ends past where it may leaves a label unbound) */
             Open *loop = &open[depth++];
             *loop = (Open){ends, ++e->loops, new_label(e), new_label(e), new_label(e)};
+            settle(e);
             put(e, MOV_X0_FRAME);
             put(e, movz_w(1, pc));
             call(e, op->op == PURE_OP_LOOP ? V_LOOP : V_EACH);
@@ -211,45 +647,56 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
             branch(e, B, e->leave);
             branch(e, B, loop->after); /* none to run: past its block */
             bind(e, loop->body);
+            apart = true; /* (its block, and what follows it, begin with the stack less the bounds it took) */
             break;
         }
         case PURE_OP_BREAK:
             if (!depth) { e->failed = true; break; }
+            settle(e);
             put(e, MOV_X0_FRAME);
             call(e, V_BREAK);
             branch(e, B, open[depth - 1].after);
+            apart = true;
             break;
         case PURE_OP_CALL: {
             if (op->arg >= m->functions || !m->function[op->arg].code.length) { e->failed = true; break; }
+            settle(e);
             put(e, MOV_X0_FRAME);
             put(e, movz_w(1, pc + 1));
             put(e, add_x_sp(2, TOP_AT));
             call(e, V_CALL);
             leave_unless_next(e);
             branch(e, B, m->function[op->arg].code.start);
-            e->sites[pc + 1] = label_to(open, depth, end, done, pc + 1) + 1; /* (+1: 0 is none) */
+            /* Where its RETURN comes back: the frame's stack and locals are the caller's again, then what follows. */
+            uint32_t site = new_label(e), on = label_to(open, depth, end, done, pc + 1);
+            bind(e, site);
+            read_frame(e, false);
+            if (on != pc + 1) branch(e, B, on);
+            e->sites[pc + 1] = site + 1; /* (+1: 0 is none) */
+            apart = true;
             break;
         }
         case PURE_OP_RETURN:
             if (!function) { e->failed = true; break; }
+            settle(e);
             put(e, MOV_X0_FRAME);
             put(e, add_x_sp(1, TOP_AT));
             call(e, V_RETURN);
             leave_unless_next(e);
             put(e, 0xD61F0020); /* br x1 */
+            apart = true;
             break;
-        default: /* a step (a fold's block, and an ITEM_GET joined to its FIND, are within it: next is past them) */
-            put(e, MOV_X0_FRAME);
-            put(e, movz_w(1, pc));
-            call(e, V_STEP);
-            leave_unless_next(e);
+        default: /* its own code, or a step (a fold's block, and an ITEM_GET joined to its FIND, are within it: next is past them) */
+            if (!emit_own(e, pc)) emit_step(e, pc, next, below);
             break;
         }
         pc = next;
     }
+    if (!apart) settle(e);
     bind(e, done);
     put(e, movz_w(0, STEP_NEXT));
     branch(e, B, e->leave);
+    put_exits(e, false);
     /* Each branch stays where it is: to where its own loop's block ends (the block's, in no loop), or to an instruction
      * of that block that is in no loop within it. */
     for (size_t i = first_jump; i < e->jump_count && !e->failed; ++i) {
@@ -261,24 +708,31 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
 
 /* A block's code as run_compiled calls it: the machine's frame, then the block. */
 static void emit_entry(Emit *e, PureBlock block) {
-    put(e, 0xA9BD7BFD); /* stp x29, x30, [sp, #-48]! */
+    put(e, 0xA9B97BFD); /* stp x29, x30, [sp, #-112]! */
     put(e, 0x910003FD); /* mov x29, sp */
     put(e, 0xA90153F3); /* stp x19, x20, [sp, #16] */
-    put(e, 0xF90013FF); /* str xzr, [sp, #32]: no call open */
+    put(e, 0xA9025BF5); /* stp x21, x22, [sp, #32] */
+    put(e, 0xA90363F7); /* stp x23, x24, [sp, #48] */
+    put(e, 0xA9046BF9); /* stp x25, x26, [sp, #64] */
+    put(e, 0xF90033FF); /* str xzr, [sp, #96]: no call open */
     put(e, 0xAA0003F3); /* mov x19, x0 */
     if (e->m->nesting > PURE_MODULE_NESTING) { /* its loops in the app's room, as the executor that calls keeps them */
         put(e, MOV_X0_FRAME);
         call(e, V_OPEN);
         leave_unless_next(e);
     }
+    read_frame(e, true);
     emit_block(e, block, false);
 }
 
 struct PureJit *pure_emit_make(const PureModule *m) {
     if (!m->height || !m->code_count) return NULL;
-    _Static_assert(TOP_AT == 32 && FRAME_BYTES == 48, "the words of the entry and the way out are written for this frame");
-    _Static_assert(sizeof(Slot) < 65536 && offsetof(Frame, sp) % 8 == 0 && offsetof(Frame, stack) % 8 == 0 &&
-                   offsetof(Frame, sp) < 32768 && offsetof(Frame, stack) < 32768, "JZ's code reads the frame so");
+    _Static_assert(TOP_AT == 96 && FRAME_BYTES == 112, "the words of the entry and the way out are written for this frame");
+    _Static_assert(sizeof(Slot) % 8 == 0 && offsetof(Slot, num) == 0 && offsetof(Frame, sp) % 8 == 0 && offsetof(Frame, stack) % 8 == 0 &&
+                   offsetof(Frame, values) % 8 == 0 && offsetof(Frame, ev) % 8 == 0 && offsetof(Event, locals) % 8 == 0 &&
+                   sizeof(PureValue) == 8 && PURE_MODULE_STACK * sizeof(Slot) / 8 <= 4096 && sizeof(((Frame *)0)->sp) == 8 &&
+                   offsetof(Frame, kind) % 4 == 0 && offsetof(Frame, fault_pc) % 4 == 0 && sizeof(((Frame *)0)->kind) == 4,
+                   "the frame is read and written by 8 bytes at places a stencil's constant holds");
     static const uintptr_t helpers[VENEERS] = {
         [V_STEP] = (uintptr_t)pure_run_step, [V_LOOP] = (uintptr_t)pure_run_loop, [V_EACH] = (uintptr_t)pure_run_each,
         [V_ITERATE] = (uintptr_t)pure_run_iterate, [V_BREAK] = (uintptr_t)pure_run_break, [V_OPEN] = (uintptr_t)pure_emit_open,
@@ -287,79 +741,98 @@ struct PureJit *pure_emit_make(const PureModule *m) {
         [V_NOTED] = (uintptr_t)pure_emit_noted,
 #endif
     };
-    Emit e = {.m = m};
+    Emit *e = calloc(1, sizeof(*e));
     struct PureJit *jit = calloc(1, sizeof(*jit));
     struct { uint32_t word, length; } *entries = calloc((size_t)m->code_count + 1, sizeof(*entries)); /* a block's entry by its start (length 0: none) */
-    e.open = malloc(((size_t)m->nesting + 1) * sizeof(*e.open));
-    e.where = calloc(m->code_count, sizeof(*e.where));
-    e.sites = calloc((size_t)m->code_count + 2, sizeof(*e.sites));
-    e.label_count = e.label_room = (size_t)m->code_count + 1;
-    e.labels = malloc(e.label_room * sizeof(*e.labels));
-    bool ok = jit && entries && e.open && e.where && e.sites && e.labels;
+    bool ok = e && jit && entries;
     if (ok) {
-        for (size_t i = 0; i < e.label_count; ++i) e.labels[i] = -1;
-        e.leave = new_label(&e);
-        for (unsigned v = 0; v < VENEERS; ++v) e.veneer[v] = new_label(&e);
+        e->m = m;
+        e->open = malloc(((size_t)m->nesting + 1) * sizeof(*e->open));
+        e->where = calloc(m->code_count, sizeof(*e->where));
+        e->sites = calloc((size_t)m->code_count + 2, sizeof(*e->sites));
+        e->joins = calloc((size_t)m->code_count + 1, 1);
+        e->label_count = e->label_room = (size_t)m->code_count + 1;
+        e->labels = malloc(e->label_room * sizeof(*e->labels));
+        ok = e->open && e->where && e->sites && e->joins && e->labels;
+    }
+    if (ok) {
+        for (size_t i = 0; i < e->label_count; ++i) e->labels[i] = -1;
+        for (uint32_t pc = 0; pc < m->code_count; ++pc) /* where two ways meet: a branch's target */
+            if ((m->code[pc].op == PURE_OP_JZ || m->code[pc].op == PURE_OP_JMP) && m->code[pc].arg <= m->code_count) e->joins[m->code[pc].arg] = 1;
+        e->leave = new_label(e), e->lost = new_label(e);
+        for (unsigned v = 0; v < VENEERS; ++v) e->veneer[v] = new_label(e);
         /* The handlers' blocks, the views', the folds' (wherever a FOLD is), each entered by run; then the functions'. */
         for (uint32_t k = 0; k < m->handlers + m->views; ++k) {
             PureBlock block = k < m->handlers ? m->handler[k].code : m->view_code[k - m->handlers];
             if (!block.length) continue;
-            entries[block.start].word = (uint32_t)e.count, entries[block.start].length = block.length;
-            emit_entry(&e, block);
+            entries[block.start].word = (uint32_t)e->count, entries[block.start].length = block.length;
+            emit_entry(e, block);
         }
         for (uint32_t pc = 0; pc < m->code_count; ++pc) {
             if (m->code[pc].op != PURE_OP_FOLD || !(m->code[pc].arg >> 16)) continue;
             PureBlock block = {pc + 1, m->code[pc].arg >> 16};
-            if (block.length > m->code_count - block.start) e.failed = true;
-            if (e.failed) break;
-            entries[block.start].word = (uint32_t)e.count, entries[block.start].length = block.length;
-            emit_entry(&e, block);
+            if (block.length > m->code_count - block.start) e->failed = true;
+            if (e->failed) break;
+            entries[block.start].word = (uint32_t)e->count, entries[block.start].length = block.length;
+            emit_entry(e, block);
         }
-        for (uint32_t f = 0; f < m->functions; ++f) emit_block(&e, m->function[f].code, true);
-        /* The way out: w0 how it went. The calls still open are closed first. */
-        bind(&e, e.leave);
+        for (uint32_t f = 0; f < m->functions; ++f) emit_block(e, m->function[f].code, true);
+        /* A fault's exits come here, the instruction in w1 and the fault in w2: written into the frame as the
+         * executor's step writes them. Then the way out: w0 how it went; the calls still open are closed first. */
+        bind(e, e->lost);
+        put(e, str_w(2, X_FRAME, offsetof(Frame, kind)));
+        put(e, str_w(1, X_FRAME, offsetof(Frame, fault_pc)));
+        put(e, movz_w(0, STEP_FAULT));
+        bind(e, e->leave);
         if (m->functions) {
-            put(&e, ldr_x(9, 31, TOP_AT));
-            put(&e, 0xB40000C9); /* cbz x9, .+24 */
-            put(&e, 0x2A0003F4); /* mov w20, w0 */
-            put(&e, MOV_X0_FRAME);
-            put(&e, add_x_sp(1, TOP_AT));
-            call(&e, V_UNWIND);
-            put(&e, 0x2A1403E0); /* mov w0, w20 */
+            put(e, ldr_x(9, 31, TOP_AT));
+            put(e, 0xB40000C9); /* cbz x9, .+24 */
+            put(e, 0x2A0003F4); /* mov w20, w0 */
+            put(e, MOV_X0_FRAME);
+            put(e, add_x_sp(1, TOP_AT));
+            call(e, V_UNWIND);
+            put(e, 0x2A1403E0); /* mov w0, w20 */
         }
-        put(&e, 0xA94153F3); /* ldp x19, x20, [sp, #16] */
-        put(&e, 0xA8C37BFD); /* ldp x29, x30, [sp], #48 */
-        put(&e, 0xD65F03C0); /* ret */
+        put(e, 0xA94153F3); /* ldp x19, x20, [sp, #16] */
+        put(e, 0xA9425BF5); /* ldp x21, x22, [sp, #32] */
+        put(e, 0xA94363F7); /* ldp x23, x24, [sp, #48] */
+        put(e, 0xA9446BF9); /* ldp x25, x26, [sp, #64] */
+        put(e, 0xA8C77BFD); /* ldp x29, x30, [sp], #112 */
+        put(e, 0xD65F03C0); /* ret */
         /* The runtime's functions, each through its address here: the code may lie anywhere from them. */
         for (unsigned v = 0; v < VENEERS; ++v) {
-            bind(&e, e.veneer[v]);
-            put(&e, 0x58000050); /* ldr x16, .+8 */
-            put(&e, 0xD61F0200); /* br x16 */
-            put(&e, (uint32_t)helpers[v]);
-            put(&e, (uint32_t)((uint64_t)helpers[v] >> 32));
+            bind(e, e->veneer[v]);
+            put(e, 0x58000050); /* ldr x16, .+8 */
+            put(e, 0xD61F0200); /* br x16 */
+            put(e, (uint32_t)helpers[v]);
+            put(e, (uint32_t)((uint64_t)helpers[v] >> 32));
         }
-        for (size_t i = 0; i < e.fix_count && !e.failed; ++i) {
-            int64_t to = e.labels[e.fixes[i].label], offset = to - (int64_t)e.fixes[i].at;
-            if (to < 0 || offset < -(1 << 25) || offset >= (1 << 25)) e.failed = true;
-            else e.words[e.fixes[i].at] |= (uint32_t)offset & 0x3FFFFFF;
+        for (size_t i = 0; i < e->fix_count && !e->failed; ++i) { /* each branch's field: its distance in words */
+            const Fix *f = &e->fixes[i];
+            int64_t to = e->labels[f->label], offset = to - (int64_t)f->at;
+            int64_t reach = f->kind == STENCIL_B19 ? 1 << 18 : f->kind == STENCIL_B14 ? 1 << 13 : 1 << 25;
+            if (to < 0 || offset < -reach || offset >= reach) e->failed = true;
+            else if (f->kind == STENCIL_B19) e->words[f->at] |= ((uint32_t)offset & 0x7FFFF) << 5;
+            else if (f->kind == STENCIL_B14) e->words[f->at] |= ((uint32_t)offset & 0x3FFF) << 5;
+            else e->words[f->at] |= (uint32_t)offset & 0x3FFFFFF;
         }
-        for (uint32_t pc = 0; pc <= m->code_count + 1 && !e.failed; ++pc) /* a label's word, in the sites' place */
-            if (e.sites[pc]) {
-                if (e.labels[e.sites[pc] - 1] < 0) e.failed = true;
-                else e.sites[pc] = (uint32_t)e.labels[e.sites[pc] - 1];
+        for (uint32_t pc = 0; pc <= m->code_count + 1 && !e->failed; ++pc) /* a label's word, in the sites' place */
+            if (e->sites[pc]) {
+                if (e->labels[e->sites[pc] - 1] < 0) e->failed = true;
+                else e->sites[pc] = (uint32_t)e->labels[e->sites[pc] - 1];
             }
-        ok = !e.failed;
+        ok = !e->failed;
     }
     /* The code, then the sites, in one mapping: written, then to be run and read only. */
-    size_t code_bytes = e.count * sizeof(uint32_t), site_bytes = ((size_t)m->code_count + 2) * sizeof(uint32_t);
+    size_t code_bytes = ok ? e->count * sizeof(uint32_t) : 0, site_bytes = ((size_t)m->code_count + 2) * sizeof(uint32_t);
     if (ok && (jit->by_start = calloc((size_t)m->code_count + 1, sizeof(*jit->by_start)))) {
         jit->size = (code_bytes + site_bytes + 4095) & ~(size_t)4095;
         jit->code_count = m->code_count;
         void *memory = mmap(NULL, jit->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (memory != MAP_FAILED) {
             jit->memory = memory;
-            memcpy(memory, e.words, code_bytes);
-            memcpy((unsigned char *)memory + code_bytes, e.sites, site_bytes);
+            memcpy(memory, e->words, code_bytes);
+            memcpy((unsigned char *)memory + code_bytes, e->sites, site_bytes);
             jit->sites = (const uint32_t *)((unsigned char *)memory + code_bytes);
             __builtin___clear_cache((char *)memory, (char *)memory + code_bytes);
             if (mprotect(memory, jit->size, PROT_READ | PROT_EXEC)) ok = false;
@@ -371,7 +844,8 @@ struct PureJit *pure_emit_make(const PureModule *m) {
             ok = false;
     } else
         ok = false;
-    free(e.words), free(e.labels), free(e.fixes), free(e.jumps), free(e.open), free(e.where), free(e.sites), free(entries);
+    if (e) free(e->words), free(e->labels), free(e->fixes), free(e->jumps), free(e->exits), free(e->open), free(e->where), free(e->sites), free(e->joins);
+    free(e), free(entries);
     if (!ok) {
         pure_jit_free(jit);
         return NULL;

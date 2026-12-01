@@ -8727,6 +8727,152 @@ static void emitted_flow(void) {
     puts("{\"emitted\":\"flow-calls-budgets\"}");
 }
 
+/* The instructions the emitter has code of its own for (core/module-emit.c: a stencil, its operands in registers),
+ * each against the executor: one handler an instruction and a pair of operands, read from locals (so they are in
+ * registers) or the right one a constant (so the stencil with a place for it is used), at the values where it fails and
+ * where it does not. The module loaded both ways gives each handler the same result, fault, place of the fault, work
+ * and states. */
+static void emitted_values(void) {
+    static const S nums[] = {{"n", 0}};
+    enum { IV = 1, FLAG, LS_ = PURE_OP_LOCAL_STORE, LL_ = PURE_OP_LOCAL_LOAD, NUM_LOCAL = 0, CASES = 128 };
+    static const T others[] = {{"i", PURE_STATE_I64, 0}, {"b", PURE_STATE_BOOL, 0}};
+    static const int64_t least = INT64_MIN, most = INT64_MAX;
+    /* An i64's instruction of two operands: with both in locals, and with the right one a constant. */
+    const struct { uint8_t op; uint32_t arg; int64_t a, b; } twos[] = {
+        {IADD, 0, 1, 2}, {IADD, 0, most, 1}, {IADD, 0, 5, 4095}, {IADD, 0, 5, 4096}, {IADD, 0, least, -1}, {ISUB, 0, 5, 3}, {ISUB, 0, least, 1},
+        {ISUB, 0, 0, 4095}, {IMUL, 0, 6, 7}, {IMUL, 0, most, 2}, {IMUL, 0, -3, 5},
+        {BITS, PURE_BITS_AND, 0x123456789ABCDEF, 0xFF}, {BITS, PURE_BITS_AND, 0x123456789ABCDEF, 0xFFFF},
+        {BITS, PURE_BITS_AND, 0x123456789ABCDEF, 0xFFFFFFFF}, {BITS, PURE_BITS_AND, 0x123456789ABCDEF, 0x0F0F},
+        {BITS, PURE_BITS_OR, 0x1200, 0x34}, {BITS, PURE_BITS_XOR, 0x1234, -1}, {BITS, PURE_BITS_XOR, 0x1234, 0xFF},
+        {BITS, PURE_BITS_LEFT, 5, 3}, {BITS, PURE_BITS_LEFT, 5, 64}, {BITS, PURE_BITS_LEFT, most, 1}, {BITS, PURE_BITS_LEFT, 1, 63},
+        {BITS, PURE_BITS_LEFT, 5, -1}, {BITS, PURE_BITS_LEFT, 5, 0}, {BITS, PURE_BITS_RIGHT, -80, 3}, {BITS, PURE_BITS_RIGHT, 80, 64},
+        {BITS, PURE_BITS_RIGHT, 80, -1}, {BITS, PURE_BITS_RIGHT, least, 63}, {IDIV, 0, 7, 2}, {IDIV, 0, -7, 2}, {IDIV, 0, 7, 0},
+        {IDIV, 0, least, -1}, {IMOD, 0, -7, 2}, {IMOD, 0, 7, 0}, {IMOD, 0, least, -1}, {IMIN, 0, 3, -4}, {IMAX, 0, 3, -4},
+    };
+    const double huge = 1.7e308;
+    const struct { uint8_t op; double a, b; } numbers[] = {
+        {ADD, 1.5, 2.25}, {ADD, huge, huge}, {PURE_OP_SUB, 1.5, 2.25}, {PURE_OP_SUB, -huge, huge}, {MUL, 3, -0.5}, {MUL, huge, 10},
+        {DIV, 7, 2}, {DIV, 7, 0}, {DIV, huge, 1e-10}, {MIN, 0.0, -0.0}, {MAX, 0.0, -0.0}, {MIN, 3, 4}, {MAX, 3, 4},
+    };
+    static O code[4096];
+    static H handlers[CASES];
+    static I inputs[CASES];
+    static char names[CASES][8], keys[CASES][8];
+    unsigned count = 0, cases = 0;
+#define BEGIN() (handlers[cases] = (H){2 * (cases % 48) + 1, count, 0}) /* (48 a module: a key an input, and there are 50 keys) */
+#define END() (handlers[cases].length = count - handlers[cases].start, ++cases)
+    for (size_t k = 0; k < LEN(twos); ++k)
+        for (int constant = 0; constant < 2; ++constant) { /* i = a op b */
+            BEGIN();
+            code[count++] = IC(twos[k].a), code[count++] = (O){LS_, I64_LOCAL(0), 0};
+            if (!constant) code[count++] = IC(twos[k].b), code[count++] = (O){LS_, I64_LOCAL(1), 0};
+            code[count++] = (O){LL_, I64_LOCAL(0), 0};
+            code[count++] = constant ? IC(twos[k].b) : (O){LL_, I64_LOCAL(1), 0};
+            code[count++] = (O){twos[k].op, twos[k].arg, 0}, code[count++] = (O){ST, IV, 0};
+            END();
+        }
+    for (int64_t v = -1; v < 2; ++v) { /* i = -v, and of the least i64 */
+        BEGIN();
+        code[count++] = IC(v < 1 ? v : least), code[count++] = (O){LS_, I64_LOCAL(0), 0}, code[count++] = (O){LL_, I64_LOCAL(0), 0};
+        code[count++] = (O){INEG, 0, 0}, code[count++] = (O){ST, IV, 0};
+        END();
+    }
+    for (uint32_t relation = PURE_LESS; relation <= PURE_NOT_EQUAL; ++relation) { /* b = 3 ? 4; then i by a branch on 4 ? 4 with a value under it */
+        BEGIN();
+        code[count++] = IC(3), code[count++] = (O){LS_, I64_LOCAL(0), 0}, code[count++] = IC(4), code[count++] = (O){LS_, I64_LOCAL(1), 0};
+        code[count++] = (O){LL_, I64_LOCAL(0), 0}, code[count++] = (O){LL_, I64_LOCAL(1), 0}, code[count++] = (O){ICMP, relation, 0};
+        code[count++] = (O){ST, FLAG, 0};
+        code[count++] = IC(100), code[count++] = (O){LL_, I64_LOCAL(1), 0}, code[count++] = (O){LL_, I64_LOCAL(1), 0};
+        code[count++] = (O){ICMP, relation, 0}, code[count] = (O){JZ, count + 4, 0}, ++count;
+        code[count++] = IC(1), code[count++] = (O){IADD, 0, 0}, code[count] = (O){JMP, count + 3, 0}, ++count;
+        code[count++] = IC(2), code[count++] = (O){ISUB, 0, 0}, code[count++] = (O){ST, IV, 0};
+        END();
+    }
+    for (size_t k = 0; k < LEN(numbers); ++k) { /* n = a op b */
+        BEGIN();
+        code[count++] = (O){C, 0, numbers[k].a}, code[count++] = (O){LS_, NUM_LOCAL | 2, 0};
+        code[count++] = (O){C, 0, numbers[k].b}, code[count++] = (O){LS_, NUM_LOCAL | 3, 0};
+        code[count++] = (O){LL_, NUM_LOCAL | 2, 0}, code[count++] = (O){LL_, NUM_LOCAL | 3, 0};
+        code[count++] = (O){numbers[k].op, 0, 0}, code[count++] = (O){ST, 0, 0};
+        END();
+    }
+    static const uint8_t compares[] = {LT, LE, GT, PURE_OP_GE, EQ, PURE_OP_NE};
+    for (size_t k = 0; k < LEN(compares); ++k) /* b = (1 ? 2) and not (2 ? 2), or (2 ? 1) */
+        for (int how = 0; how < 2; ++how) {
+            BEGIN();
+            code[count++] = (O){C, 0, 1}, code[count++] = (O){LS_, NUM_LOCAL | 2, 0}, code[count++] = (O){C, 0, 2}, code[count++] = (O){LS_, NUM_LOCAL | 3, 0};
+            code[count++] = (O){LL_, NUM_LOCAL | 2, 0}, code[count++] = (O){LL_, NUM_LOCAL | 3, 0}, code[count++] = (O){compares[k], 0, 0};
+            code[count++] = (O){LL_, NUM_LOCAL | 3, 0}, code[count++] = (O){LL_, NUM_LOCAL | 3, 0}, code[count++] = (O){compares[k], 0, 0};
+            code[count++] = (O){PURE_OP_NOT, 0, 0}, code[count++] = (O){how ? PURE_OP_OR : PURE_OP_AND, 0, 0};
+            code[count++] = (O){LL_, NUM_LOCAL | 3, 0}, code[count++] = (O){LL_, NUM_LOCAL | 2, 0}, code[count++] = (O){compares[k], 0, 0};
+            code[count++] = (O){how ? PURE_OP_AND : PURE_OP_OR, 0, 0}, code[count++] = (O){ST, FLAG, 0};
+            END();
+        }
+    const double ones[] = {2.5, -2.5, 3, -0.0, 9.3e18, -9.3e18, 0x1p63, -0x1p63};
+    for (size_t k = 0; k < LEN(ones); ++k) { /* n = floor(-v); i = the i64 of v (a whole number in range) */
+        BEGIN();
+        code[count++] = (O){C, 0, ones[k]}, code[count++] = (O){LS_, NUM_LOCAL | 2, 0}, code[count++] = (O){LL_, NUM_LOCAL | 2, 0};
+        code[count++] = (O){NEG, 0, 0}, code[count++] = (O){PURE_OP_FLOOR, 0, 0}, code[count++] = (O){ST, 0, 0};
+        code[count++] = (O){LL_, NUM_LOCAL | 2, 0}, code[count++] = (O){IFROM, 0, 0}, code[count++] = (O){ST, IV, 0};
+        END();
+    }
+    const int64_t wholes[] = {5, -5, INT64_C(9007199254740992), INT64_C(9007199254740993), -INT64_C(9007199254740993), 0x123456789ABCDEF0};
+    for (size_t k = 0; k < LEN(wholes); ++k) { /* n = the number of v (an i64 within 2^53), by way of PICK and SLIDE */
+        BEGIN();
+        code[count++] = IC(wholes[k]), code[count++] = (O){LS_, I64_LOCAL(0), 0}, code[count++] = IC(7), code[count++] = (O){LL_, I64_LOCAL(0), 0};
+        code[count++] = (O){PICK, 0, 0}, code[count++] = (O){SLIDE, 2, 0}, code[count++] = (O){NFROM, 0, 0}, code[count++] = (O){ST, 0, 0};
+        END();
+    }
+#undef BEGIN
+#undef END
+    CHECK(cases <= CASES && count <= LEN(code));
+    for (unsigned k = 0; k < 48; ++k) {
+        static const char *const named[] = {"Space", "Enter", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Backspace", "Delete",
+                                            "Home", "End", "Tab", "Escape"};
+        snprintf(names[k], sizeof(names[k]), "c%u", k);
+        if (k < 26) snprintf(keys[k], sizeof(keys[k]), "Key%c", 'A' + (int)k);
+        else if (k < 36) snprintf(keys[k], sizeof(keys[k]), "Digit%c", '0' + (int)(k - 26));
+        inputs[k] = (I){names[k], k < 36 ? keys[k] : named[k - 36], 0, NULL, 0};
+    }
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    unsigned faults[PURE_FAULT_COUNT] = {0}, passed = 0;
+    for (unsigned from = 0; from < cases; from += 48) {
+        unsigned many = cases - from < 48 ? cases - from : 48;
+        Spec spec = {nums, 1, inputs, many, NULL, 0, handlers + from, many, code, count, NULL, 0, others, LEN(others), NULL, 0, NULL, 0, NULL, 0, NULL, 0};
+        setenv("PURE_EMIT", "1", 1);
+        unsetenv("PURE_JIT");
+        if (load(spec, &module_a) != PURE_OK) { fprintf(stderr, "emitted values: %s\n", error); abort(); }
+        setenv("PURE_JIT", "0", 1);
+        CHECK(load(spec, &module_b) == PURE_OK && !module_b.jit);
+        PureApp a, b;
+        CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+        for (unsigned k = 0; k < many; ++k) {
+            PureResult ra = press(&a, k), rb = press(&b, k);
+            if (ra != rb || a.fault != b.fault || a.fault_pc != b.fault_pc || a.work != b.work || a.values[IV].i64 != b.values[IV].i64 ||
+                memcmp(&a.values[0], &b.values[0], sizeof(a.values[0])) || a.values[FLAG].num != b.values[FLAG].num) {
+                fprintf(stderr, "emitted values: case %u (instruction %u): result %d and %d, fault %d at %u and %d at %u, i %lld and %lld, n %g and %g\n",
+                        from + k, (unsigned)handlers[from + k].start, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc,
+                        (long long)a.values[IV].i64, (long long)b.values[IV].i64, a.values[0].num, b.values[0].num);
+                abort();
+            }
+            ++faults[rb == PURE_OK ? PURE_FAULT_NONE : b.fault], passed += rb == PURE_OK;
+        }
+        pure_app_stop(&a);
+        pure_app_stop(&b);
+        pure_module_release(&module_a);
+        pure_module_release(&module_b);
+    }
+    /* (the cases are what they were written to be: each kind of fault these instructions have is met, and two in three pass) */
+    CHECK(cases == 122 && faults[PURE_FAULT_OVERFLOW] == 15 && faults[PURE_FAULT_LIMIT] == 16 && faults[PURE_FAULT_DIVIDE] == 5 &&
+          faults[PURE_FAULT_NON_FINITE] == 4 && passed == 82);
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"emitted_values\":{\"cases\":%u,\"passed\":%u}}\n", cases, passed);
+}
+
 int main(void) {
 
     number_texts();
@@ -8764,6 +8910,7 @@ int main(void) {
     scalar_ops();
     stack_notes();
     emitted_flow();
+    emitted_values();
     view_bodies();
     ranges();
     keyed();
