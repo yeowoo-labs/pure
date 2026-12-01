@@ -8873,6 +8873,74 @@ static void emitted_values(void) {
     printf("{\"emitted_values\":{\"cases\":%u,\"passed\":%u}}\n", cases, passed);
 }
 
+/* An index the emitted code holds in a register is of its list where the executor reads that (an index's move: it is
+ * held within its list's count): one made by INDEX_AT, and one read from a local. Two lists, so that another list's
+ * count gives another answer; both ways the same, and the answer the one written here. */
+static void emitted_lists(void) {
+    enum { N, XS, YS, LS_ = PURE_OP_LOCAL_STORE, LL_ = PURE_OP_LOCAL_LOAD, AT_ = PURE_OP_INDEX_AT };
+    static const S nums[] = {{"n", 0}};
+    static const T states[] = {{"let.xs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}, {"let.ys", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}};
+    static const RF fields[] = {{"v", 0, 0}};
+    static const R records[] = {{"One", fields, 1}};
+    static const I inputs[] = {KEY("made", "KeyM"), KEY("kept", "KeyK"), KEY("slow", "KeyS"), KEY("sets", "KeyT")};
+#define FILL {C, 0, 1}, {LA, XS, 0}, {C, 0, 2}, {LA, XS, 0}, {C, 0, 3}, {LA, XS, 0}, {C, 0, 4}, {LA, XS, 0}, {C, 0, 5}, {LA, XS, 0}, \
+             {C, 0, 6}, {LA, YS, 0}, {C, 0, 7}, {LA, YS, 0}
+    const O code[] = {
+        /* made at 0: xs = [1 .. 5]; ys = [6, 7]; n = the position of xs's item 1 moved on by 3 (20) */
+        FILL, {C, 0, 1}, {AT_, XS, 0}, {C, 0, 3}, {XM, XS, 0}, {XN, XS, 0}, {ST, N, 0},
+        /* kept at 20: the same, the index kept in a local between (22) */
+        FILL, {C, 0, 1}, {AT_, XS, 0}, {LS_, 0 | 1u << 8 | (uint32_t)XS << 16, 0}, {LL_, 0 | 1u << 8 | (uint32_t)XS << 16, 0},
+        {C, 0, 3}, {XM, XS, 0}, {XN, XS, 0}, {ST, N, 0},
+        /* slow at 42: x = 10 (an i64); n = x + xs[1]; n = n + the position of xs's last item (29): with xs not held as
+         * a buffer the read is the executor's step, x in a register across it (one a call does not keep) and the
+         * stack's height what it was after it */
+        FILL, IC(10), {LS_, I64_LOCAL(1), 0}, {LL_, I64_LOCAL(1), 0}, {C, 0, 1}, {AT_, XS, 0}, {IG, ITEM(XS, 0), 0}, {IFROM, 0, 0},
+        {IADD, 0, 0}, {NFROM, 0, 0}, {ST, N, 0}, {XE, XS, 0}, {XN, XS, 0}, {L, N, 0}, {ADD, 0, 0}, {ST, N, 0},
+        /* sets at 71: xs[1] = 9, three times; n = xs[1] (30): each moves the list's version on */
+        FILL, {C, 0, 1}, {AT_, XS, 0}, {C, 0, 7}, {IS, ITEM(XS, 0), 0}, {C, 0, 1}, {AT_, XS, 0}, {C, 0, 8}, {IS, ITEM(XS, 0), 0},
+        {C, 0, 1}, {AT_, XS, 0}, {C, 0, 9}, {IS, ITEM(XS, 0), 0}, {C, 0, 1}, {AT_, XS, 0}, {IG, ITEM(XS, 0), 0}, {ST, N, 0},
+    };
+#undef FILL
+    static const H handlers[] = {{1, 0, 20}, {3, 20, 22}, {5, 42, 29}, {7, 71, 30}};
+    CHECK(LEN(code) == 101);
+    Spec spec = {nums, 1, inputs, LEN(inputs), NULL, 0, handlers, LEN(handlers), code, LEN(code), NULL, 0, states, 2,
+                 NULL, 0, NULL, 0, records, 1, NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load(spec, &module_a) != PURE_OK) { fprintf(stderr, "emitted lists: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load(spec, &module_b) == PURE_OK && !module_b.jit);
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    for (uint32_t input = 0; input < 2; ++input) {
+        a.values[N].num = b.values[N].num = 0;
+        PureResult ra = press(&a, input), rb = press(&b, input);
+        CHECK(ra == PURE_OK && rb == PURE_OK && a.work == b.work && a.values[N].num == 4 && b.values[N].num == 4);
+    }
+    CHECK(module_a.list_buffer[XS] && a.lists[XS]->pinned && b.lists[XS]->pinned);
+    for (int held = 1; held >= 0; --held) { /* held as a buffer (the stencil reads the item), then not (it leaves the read to the step) */
+        a.lists[XS]->pinned = b.lists[XS]->pinned = held;
+        CHECK(press(&a, 2) == PURE_OK && press(&b, 2) == PURE_OK && a.work == b.work && a.values[N].num == 16 && b.values[N].num == 16);
+    }
+    a.lists[XS]->pinned = b.lists[XS]->pinned = true, a.buffers_missed = b.buffers_missed = 0;
+    uint64_t id, before[2], after[2];
+    pure_list_stamp(a.lists[XS], &id, &before[0]), pure_list_stamp(b.lists[XS], &id, &before[1]);
+    CHECK(press(&a, 3) == PURE_OK && press(&b, 3) == PURE_OK && a.work == b.work && a.values[N].num == 9 && b.values[N].num == 9);
+    pure_list_stamp(a.lists[XS], &id, &after[0]), pure_list_stamp(b.lists[XS], &id, &after[1]);
+    CHECK(after[0] - before[0] == after[1] - before[1] && after[0] - before[0] >= 8); /* (five items put, three written; and what empties it) */
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_a);
+    pure_module_release(&module_b);
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    puts("{\"emitted_lists\":\"an index's list\"}");
+}
+
 int main(void) {
 
     number_texts();
@@ -8911,6 +8979,7 @@ int main(void) {
     stack_notes();
     emitted_flow();
     emitted_values();
+    emitted_lists();
     view_bodies();
     ranges();
     keyed();

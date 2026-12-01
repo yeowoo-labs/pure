@@ -6,7 +6,8 @@ example module for its spec and the same data every time, and run whole under 04
 cycles of the process: its C references and Pure; the C's are the same on every build, so a difference is Pure's). Each
 tool checks Pure's answers before it times them and stops otherwise: a run that ends wrong is reported as such.
 
-  specs.py ROOT OUT [SPEC ...]     appends a JSON line a spec to OUT (PURE_JIT=0: the executor, as the slow specs run)"""
+  specs.py ROOT OUT [SPEC ...]     appends a JSON line a spec to OUT (PURE_JIT=0: the executor, as the slow specs run;
+                                   with SPECS_EMIT set, PURE_EMIT=1 in its place: the emitter's code)"""
 import json
 import os
 import subprocess
@@ -77,7 +78,7 @@ def main():
             line['error'] = built.stderr[-400:]
         else:
             run = subprocess.run([str(icount), str(binary), str(module), *arguments(work)], capture_output=True, text=True,
-                                 env=dict(os.environ, PURE_JIT='0'), timeout=1800)
+                                 env=dict(os.environ, **({'PURE_EMIT': '1'} if os.environ.get('SPECS_EMIT') else {'PURE_JIT': '0'})), timeout=1800)
             counted = [json.loads(l) for l in run.stderr.splitlines() if l.startswith('{"instructions"')]
             said = [l for l in run.stdout.splitlines() if l.startswith('{')]
             # icount answers 0 whatever its command did: a tool that measured printed its JSON line (it stops otherwise)

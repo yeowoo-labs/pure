@@ -45,6 +45,8 @@ enum { STENCIL_SHIFT = 1, STENCIL_SMALL, STENCIL_SLOT, STENCIL_SET };
 enum { STENCIL_B26, STENCIL_B19, STENCIL_B14, STENCIL_CALL };              /* a relocation's type: the branch's field */
 enum { STENCIL_NEXT, STENCIL_HEAD, STENCIL_FAIL, STENCIL_CALLEE, STENCIL_LOSE = 16 }; /* and what it goes to */
 enum { STENCIL_ITSELF = 0xFFFE, STENCIL_NONE = 0xFFFF };
+/* An exit that is no fault (in the place of a fault's kind): what the stencil leaves to the executor's step. */
+enum { STENCIL_OTHER = 15 };
 /* An operand of a stencil of operations, as stencil_trees is read: a register, a constant of a class, a constant
  * written in (0xFFFFFFFF, 0xFFFF, 0xFF, -1), or (STENCIL_LEAVES + n) the n-th stencil of one operation. The operations,
  * in the table's order: + - * & | ^ << >> on i64s, as I64_ADD, I64_SUB, I64_MUL and I64_BITS mean them. */

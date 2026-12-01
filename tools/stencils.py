@@ -45,7 +45,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 KEPT = ROOT / 'core' / 'stencils-aarch64.inc'
 CC = os.environ.get('STENCIL_CC', 'gcc')
-FIXED = [8, 9, 10, 11, 12, 13, 14, 15, 18]  # not the compiler's to use: a stencil's own are x16 and x17
+FIXED = [9, 10, 11, 12, 13, 14, 15, 18]  # not the compiler's to use: a stencil's own are x8, x16 and x17
 # (Of the registers of numbers none is fixed: with any fixed, gcc 14 copies an operand to d31 before it compares or
 # stores it. A stencil's own are then d16 to d31, which a call does not keep; values live in d0 to d15.)
 FLAGS = ['-O2', '-std=c17', '-fno-asynchronous-unwind-tables', '-ffunction-sections', '-w', '-fno-ipa-icf',
@@ -73,6 +73,7 @@ CHUNK = 2000
 
 # ---- What an instruction means: the function of core/module-ops.h, and the faults it may give (core/module.h's PureFault)
 FAULT = {'DIVIDE': 1, 'NON_FINITE': 2, 'CLAMP': 3, 'LIMIT': 4, 'NOT_FOUND': 5, 'OVERFLOW': 9, 'WORK': 10}
+OTHER = 15  # no fault: the exit of what a stencil leaves to the executor's step (the emitter writes the step's code there)
 OPS = ('+', '-', '*', '&', '|', '^', '<<', '>>')
 MEANS = {'+': ('pure_op_i64(PURE_OP_I64_ADD, {a}, {b}, &{r})', ('OVERFLOW',)),
          '-': ('pure_op_i64(PURE_OP_I64_SUB, {a}, {b}, &{r})', ('OVERFLOW',)),
@@ -160,6 +161,14 @@ def code_of(tree, roles, consts, body, site=2):
         body.append(f'{"i64" if tree[1] == "i64" else "double"} {r}; if (__builtin_expect(pure_op_{tree[1]}_from({a}, &{r}) != PURE_FAULT_NONE, 0)) '
                     f'{{ lose{site}_{FAULT["LIMIT"]}(); return; }}')
         return r
+    if t == 'raw':  # C as it is: the expression, its roles' kinds (p0.. in it), its constants' classes (kC0..), statements before it
+        base = len(roles)
+        renumber = lambda text: re.sub(r'\bp(\d+)\b', lambda m: f'p{base + int(m.group(1))}', text)
+        roles.extend(tree[2])
+        consts.extend(tree[3] if len(tree) > 3 else ())
+        if len(tree) > 4:
+            body.append(renumber(tree[4]))
+        return renumber(tree[1])
     if t == 'place':  # 16 bits at a place of 64, the rest 0
         return f'(i64)((uint64_t)({code_of(tree[2], roles, consts, body)}) << {tree[1]})'
     if t == 'keep':  # 16 bits put at a place of a value, the rest of it kept
@@ -231,6 +240,7 @@ def function(name, s, alias, placement, values):
     name_of = lambda role: f'{regs[role][0]}{regs[role][1]}'
     sub = lambda t: re.sub(r'\bk[SIOU](\d+)\b', lambda m: lit(values[int(m.group(1))]), re.sub(r'\bp(\d+)\b', lambda m: name_of(int(m.group(1))), t))
     text, body, call = sub(s['text']), sub(' '.join(s['body'])), ', '.join(ARGS)
+    body = body.replace('@head@', f'{{ TAIL return head({call}); }}')  # the stencil's other way: what it does not do itself
     if kind == 'ret':
         return f'void {name}(void) {{ }}'
     if kind == 'jump':   # to head
@@ -325,16 +335,26 @@ class Compiler:
     def one(self, at, bodies):
         source, text, obj = (self.work / f'stencils-{os.getpid()}-{at}.{e}' for e in 'cso')
         exits = sorted({m for b in bodies for m in re.findall(r'\blose\d_\d+\b', b)})
-        head = ['#include "module-ops.h"', '#include <string.h>', 'typedef int64_t i64;', '#define TAIL',
+        head = ['#include "module-ops.h"', '#include "module-list-shape.h"', '#include <string.h>', 'typedef int64_t i64;', '#define TAIL',
                 f'extern void next({PARAMS}); extern void head({PARAMS}); extern void fail({PARAMS}); extern void callee(void);',
                 'static inline double number_of(i64 bits) { double d; memcpy(&d, &bits, 8); return d; }',
                 'static inline i64 bits_of(double d) { i64 bits; memcpy(&bits, &d, 8); return bits; }',
                 *[f'extern void {e}(void);' for e in exits]]
         source.write_text('\n'.join(head + bodies) + '\n')
         subprocess.run([CC, *FLAGS, f'-I{ROOT / "core"}', '-S', str(source), '-o', str(text)], check=True)
-        text.write_text(threaded(text.read_text()))
+        asm = threaded(text.read_text())
+        text.write_text(asm)
         subprocess.run([CC, '-c', str(text), '-o', str(obj)], check=True)
         funcs = read_elf(obj)
+        # A stencil keeps nothing on the machine's stack: where the compiler ran out of registers (it has three of its
+        # own) and made a frame, there is no stencil.
+        name = None
+        for line in asm.split('\n'):
+            m = re.match(r'^(f\d+):', line)
+            if m:
+                name = m.group(1)
+            elif name in funcs and re.search(r'\b(sp|x29|x30)\b', line.split('//')[0]) and not line.lstrip().startswith('.'):
+                funcs[name]['framed'] = True
         for e in (source, text, obj):
             e.unlink()
         return funcs
@@ -420,6 +440,8 @@ def derive(s, alias, base, variants, cross):
         if not at:
             return None, 'no call'
         return {'words': [a['words'][at[0]]], 'relocs': [[0, CALL26, 'callee']], 'holes': [], 'consts': [], 'n': 0}, None
+    if any(f.get('framed') for f in base):
+        return None, 'the compiler gave it a frame'
     same = lambda f, g: len(f['words']) == len(g['words']) and f['relocs'] == g['relocs']
     if not (same(a, b) and same(a, c)):
         return None, 'the placements differ in shape'
@@ -539,6 +561,10 @@ def treat(cc, specs, exhaustive, extra):
 
 # ---- The shapes: from rules, none picked for a module
 
+BUFFER_READ = ('const PureList *list = (const PureList *)p0; const int64_t *cells = pure_buffer_cells(list); '
+               f'if (__builtin_expect(!cells, 0)) {{ lose2_{OTHER}(); return; }} uint64_t at = (uint64_t)p1; '
+               f'if (__builtin_expect(at >= list->count, 0)) {{ lose2_{FAULT["NOT_FOUND"]}(); return; }}')
+
 def leaves_of(op):
     return [R] + [('c', cls) for cls in RIGHT.get(op, ())] + [('n', v) for v in NAMED.get(op, ())]
 
@@ -569,6 +595,25 @@ def shapes():
         'I64_FROM': spec('set', ('from', 'i64', D)), 'NUM_FROM': spec('set', ('from', 'num', R), out='d'),
         'WHOLE': spec('check', ('whole', D), fault=FAULT['LIMIT']), 'OUTSIDE': spec('check', ('outside', D, R), fault=FAULT['NOT_FOUND']),
         'IF_ZERO_NUM': spec('branch', ('zero', D)),
+        # lists (the list a register's: its address): its count as a number; a position held to it (INDEX_AT's two checks);
+        # an index's list written beside its number in a slot
+        'COUNT_NUM': spec('set', ('raw', '(double)((const PureList *)p0)->count', ('x',)), out='d'),
+        'INDEX_AT': spec('store', ('raw', '(void)0', ('x', 'd'), (),
+                                   f'if (__builtin_expect(pure_op_whole(p1) != PURE_FAULT_NONE, 0)) {{ lose2_{FAULT["LIMIT"]}(); return; }} '
+                                   f'if (__builtin_expect(pure_op_within(p1, (double)((const PureList *)p0)->count) != PURE_FAULT_NONE, 0)) {{ lose2_{FAULT["NOT_FOUND"]}(); return; }}')),
+        'STORE16_AT': spec('store', ('raw', '((uint16_t *)p0)[kO0] = (uint16_t)p1', ('x', 'x'), ('O',))),
+        # a typed buffer's item where it lies (core/module-list-shape.h): read (an i64's, a number's) at a position
+        # within it, the other way out where the list is not held as a buffer; and written in three steps (in one, and
+        # with an i64 to store, gcc 14 makes a frame): its cells (the other way out where it is not held as one), the
+        # 8 bytes from a number's register at a position (the other way out where that is outside), the list's
+        # version moved on
+        'BUFFER_GET': spec('set', ('raw', 'cells[at]', ('x', 'd'), (), BUFFER_READ)),
+        'BUFFER_GET_NUM': spec('set', ('raw', '((const double *)cells)[at]', ('x', 'd'), (), BUFFER_READ), out='d'),
+        'BUFFER_CELLS': spec('set', ('raw', '(i64)cells', ('x',), (),
+                                     f'const int64_t *cells = pure_buffer_cells((const PureList *)p0); if (__builtin_expect(!cells, 0)) {{ lose2_{OTHER}(); return; }}')),
+        'CELL_SET_NUM': spec('store', ('raw', '((double *)p1)[at] = p3', ('x', 'x', 'd', 'd'), (),
+                                       f'uint64_t at = (uint64_t)p2; if (__builtin_expect(at >= ((const PureList *)p0)->count, 0)) {{ lose2_{OTHER}(); return; }}')),
+        'LIST_CHANGED': spec('store', ('raw', '++((PureList *)p0)->version', ('x',))),
     }
     for name, sym in (('ADD', '+'), ('SUB', '-'), ('MUL', '*'), ('DIV', '/'), ('MIN', 'min'), ('MAX', 'max'), ('LT', '<'), ('LE', '<='),
                       ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!='), ('AND', 'and'), ('OR', 'or')):
@@ -600,10 +645,14 @@ def build(work):
     # 1: the stencils of one operation and the named ones, each constant hole checked on every value of its class
     whole = singles + list(named.values())
     lib = {}
+    lost = []
     for s, (st, why) in zip(whole, treat(cc, [(s, None) for s in whole], True, {})):
         if st is None:
-            raise SystemExit(f'{s["kind"]} {s["text"]}: {why}')
-        lib[key_of(s)] = st
+            lost.append(f'{s["kind"]} {" ".join(s["body"])[:80]} {s["text"]}: {why}')
+        else:
+            lib[key_of(s)] = st
+    if lost:
+        raise SystemExit('\n'.join(lost))
     # a value a hole fails on (the compiler treats it apart): a stencil of its own, the constant written in
     apart = []
     for s in whole:
@@ -675,7 +724,13 @@ def fill(tree, values, at=None):
     if tree[0] == 'c':
         at[0] += 1
         return ('n', values[at[0] - 1])
-    return tree if tree[0] in ('r', 'n') else tuple(fill(x, values, at) if isinstance(x, tuple) else x for x in tree)
+    if tree[0] == 'raw':  # C as it is: its constants' names written as their values
+        consts = tree[3] if len(tree) > 3 else ()
+        mine = values[at[0]:at[0] + len(consts)]
+        at[0] += len(consts)
+        write = lambda text: re.sub(r'\bk[SIOU](\d+)\b', lambda m: lit(mine[int(m.group(1))]), text)
+        return ('raw', write(tree[1]), tree[2], (), *([write(tree[4])] if len(tree) > 4 else []))
+    return tree if tree[0] in ('r', 'd', 'n') else tuple(fill(x, values, at) if isinstance(x, tuple) else x for x in tree)
 
 
 # ---- The file
