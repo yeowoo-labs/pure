@@ -46,16 +46,29 @@ ROOT = Path(__file__).resolve().parent.parent
 KEPT = ROOT / 'core' / 'stencils-aarch64.inc'
 CC = os.environ.get('STENCIL_CC', 'gcc')
 FIXED = [8, 9, 10, 11, 12, 13, 14, 15, 18]  # not the compiler's to use: a stencil's own are x16 and x17
+# (Of the registers of numbers none is fixed: with any fixed, gcc 14 copies an operand to d31 before it compares or
+# stores it. A stencil's own are then d16 to d31, which a call does not keep; values live in d0 to d15.)
 FLAGS = ['-O2', '-std=c17', '-fno-asynchronous-unwind-tables', '-ffunction-sections', '-w', '-fno-ipa-icf',
          *[f'-ffixed-x{r}' for r in FIXED]]
 # (-fno-ipa-icf: gcc folds a function into another that computes the same with its operands in another order, and the
 # body is then the other's: a stencil's code would depend on what was compiled beside it)
-PARAMS = ', '.join(f'i64 x{i}' for i in range(8))
-# three placements of a stencil's registers, each keeping their order (a compiler may order a commutative instruction's
-# operands by register: the placements must agree on it)
-PERMS = [lambda j: j, lambda j: j + 1, lambda j: j + 2]
+PARAMS = ', '.join([f'i64 x{i}' for i in range(8)] + [f'double d{i}' for i in range(8)])
+ARGS = [f'x{i}' for i in range(8)] + [f'd{i}' for i in range(8)]
+# Three placements of a stencil's registers, each keeping their order (a compiler may order a commutative instruction's
+# operands by register: the placements must agree on it). A role is an i64's register (x) or a number's (d), and the
+# two are placed apart: a field of five bits that follows one role through the three placements follows no other.
+PLACE = {'x': (lambda j: j, lambda j: j + 1, lambda j: j + 2), 'd': (lambda k: k + 1, lambda k: k + 3, lambda k: k + 2)}
 JUMP26, CONDBR19, TSTBR14, CALL26 = 282, 280, 279, 283
 RELOCS = {JUMP26: 0, CONDBR19: 1, TSTBR14: 2, CALL26: 3}
+
+
+def places(kinds, placement):
+    """Each role's register in a placement: (x or d, its number)."""
+    out, seen = [], {'x': 0, 'd': 0}
+    for kind in kinds:
+        out.append((kind, PLACE[kind][placement](seen[kind])))
+        seen[kind] += 1
+    return out
 CHUNK = 2000
 
 # ---- What an instruction means: the function of core/module-ops.h, and the faults it may give (core/module.h's PureFault)
@@ -75,6 +88,11 @@ ALONE = {'neg': ('pure_op_i64_neg({a}, &{r})', ('OVERFLOW',)),
          'mod': ('pure_op_i64_divide(PURE_OP_I64_MOD, {a}, {b}, &{r})', ('DIVIDE', 'OVERFLOW')),
          'min': ('(({r} = pure_op_i64_least(PURE_OP_I64_MIN, {a}, {b})), PURE_FAULT_NONE)', ()),
          'max': ('(({r} = pure_op_i64_least(PURE_OP_I64_MAX, {a}, {b})), PURE_FAULT_NONE)', ())}
+# A number's instructions (binary64): pure_op_number's, each with the faults it may give.
+NUMBER = {'+': ('PURE_OP_ADD', ('NON_FINITE',)), '-': ('PURE_OP_SUB', ('NON_FINITE',)), '*': ('PURE_OP_MUL', ('NON_FINITE',)),
+          '/': ('PURE_OP_DIV', ('DIVIDE', 'NON_FINITE')), 'min': ('PURE_OP_MIN', ('NON_FINITE',)), 'max': ('PURE_OP_MAX', ('NON_FINITE',)),
+          '<': ('PURE_OP_LT', ()), '<=': ('PURE_OP_LE', ()), '>': ('PURE_OP_GT', ()), '>=': ('PURE_OP_GE', ()), '==': ('PURE_OP_EQ', ()),
+          '!=': ('PURE_OP_NE', ()), 'and': ('PURE_OP_AND', ()), 'or': ('PURE_OP_OR', ())}
 RELATIONS = {'<': 'PURE_LESS', '<=': 'PURE_LESS_EQUAL', '>': 'PURE_GREATER', '>=': 'PURE_GREATER_EQUAL', '==': 'PURE_EQUAL',
              '!=': 'PURE_NOT_EQUAL'}
 
@@ -84,6 +102,7 @@ RIGHT = {'+': ('I',), '-': ('I',), '<<': ('S',), '>>': ('S',)}    # the classes 
 NAMED = {'&': (0xFFFFFFFF, 0xFFFF, 0xFF), '^': (-1,)}             # constants written into a shape as they are
 BASE = {'S': (7, 13), 'I': (21, 37), 'O': (5, 9), 'U': (0x1234, 0x2345)}
 R = ('r',)
+D = ('d',)  # a number's register
 # A leaf's number in the table an operand is looked up by (core/module-stencil.h): a register, a class, a named constant.
 LEAVES = [R, ('c', 'S'), ('c', 'I'), ('c', 'O'), ('c', 'U'), ('n', 0xFFFFFFFF), ('n', 0xFFFF), ('n', 0xFF), ('n', -1)]
 
@@ -98,8 +117,8 @@ def code_of(tree, roles, consts, body, site=2):
     """A tree's C: the expression of its value, its operations' statements added to body (each calls its meaning and
     leaves by its fault's exit). roles: its register leaves, in order; consts: the classes of its constant holes."""
     t = tree[0]
-    if t == 'r':
-        roles.append(None)
+    if t in ('r', 'd'):
+        roles.append('x' if t == 'r' else 'd')
         return f'p{len(roles) - 1}'
     if t == 'c':
         consts.append(tree[1])
@@ -121,7 +140,56 @@ def code_of(tree, roles, consts, body, site=2):
             text += f'(void)f{r};'
         body.append(text)
         return r
-    kids = [code_of(k, roles, consts, body, n) for n, k in enumerate(tree[1:])] if t not in ('if', 'if2') else []
+    if t == 'num':  # a number's instruction of two numbers
+        a, b = code_of(tree[2], roles, consts, body, 0), code_of(tree[3], roles, consts, body, 1)
+        op, kinds = NUMBER[tree[1]]
+        r = f't{len(body)}'
+        text = f'double {r}; PureFault f{r} = pure_op_number({op}, {a}, {b}, &{r}); '
+        if kinds:
+            text += f'if (__builtin_expect(f{r} != PURE_FAULT_NONE, 0)) {{ '
+            for kind in kinds[:-1]:
+                text += f'if (f{r} == PURE_FAULT_{kind}) {{ lose{site}_{FAULT[kind]}(); return; }} '
+            text += f'lose{site}_{FAULT[kinds[-1]]}(); return; }}'
+        else:
+            text += f'(void)f{r};'
+        body.append(text)
+        return r
+    if t == 'from':  # I64_FROM (a number an i64) and NUM_FROM (an i64 a number)
+        a = code_of(tree[2], roles, consts, body, 0)
+        r = f't{len(body)}'
+        body.append(f'{"i64" if tree[1] == "i64" else "double"} {r}; if (__builtin_expect(pure_op_{tree[1]}_from({a}, &{r}) != PURE_FAULT_NONE, 0)) '
+                    f'{{ lose{site}_{FAULT["LIMIT"]}(); return; }}')
+        return r
+    if t == 'place':  # 16 bits at a place of 64, the rest 0
+        return f'(i64)((uint64_t)({code_of(tree[2], roles, consts, body)}) << {tree[1]})'
+    if t == 'keep':  # 16 bits put at a place of a value, the rest of it kept
+        a, k = code_of(tree[2], roles, consts, body), code_of(tree[3], roles, consts, body)
+        return f'(i64)(((uint64_t)({a}) & ~(UINT64_C(0xFFFF) << {tree[1]})) | (uint64_t)({k}) << {tree[1]})'
+    kids = [code_of(k, roles, consts, body, n) for n, k in enumerate(tree[1:])] if t not in ('if', 'if2', 'un', 'rel', 'ifnum') else []
+    if t == 'un':  # NEG, NOT, FLOOR
+        return f'pure_op_{tree[1]}({code_of(tree[2], roles, consts, body, 0)})'
+    if t == 'rel':  # I64_COMPARE's value: a bool, which is a number
+        a, b = code_of(tree[2], roles, consts, body, 0), code_of(tree[3], roles, consts, body, 1)
+        return f'(double)pure_op_i64_related({RELATIONS[tree[1]]}, {a}, {b})'
+    if t == 'ifnum':  # a number's relation as a branch's condition
+        a, b = code_of(tree[2], roles, consts, body, 0), code_of(tree[3], roles, consts, body, 1)
+        r = f't{len(body)}'
+        body.append(f'double {r}; (void)pure_op_number({NUMBER[tree[1]][0]}, {a}, {b}, &{r});')
+        return f'{r} != 0'
+    if t == 'zero':  # what JZ branches on: a number that is 0
+        return f'({kids[0]}) == 0'
+    if t == 'whole':  # a position that is no whole number
+        return f'pure_op_whole({kids[0]}) != PURE_FAULT_NONE'
+    if t == 'outside':  # a position outside a count
+        return f'pure_op_within({kids[0]}, (double)(uint64_t)({kids[1]})) != PURE_FAULT_NONE'
+    if t == 'bits':  # a number of its bits, and back
+        return f'number_of({kids[0]})'
+    if t == 'bits_of':
+        return f'bits_of({kids[0]})'
+    if t == 'loadd':
+        return f'((const double *){kids[0]})[{kids[1]}]'
+    if t == 'stored':
+        return f'((double *){kids[0]})[{kids[1]}] = {kids[2]}'
     if t == 'load':
         return f'((const i64 *){kids[0]})[{kids[1]}]'
     if t == 'byte':
@@ -143,20 +211,26 @@ def spec(kind, tree, **more):
     roles, consts, body = [], [], []
     text = tree if isinstance(tree, str) else code_of(tree, roles, consts, body)
     if kind == 'charge' and isinstance(tree, str):
-        roles, consts = [None] * more.pop('n', 1), list(more.pop('classes', ['I']))
-    return dict(kind=kind, text=text, body=body, n=len(roles), classes=consts, tree=tree, **more)
+        roles, consts = ['x'] * more.pop('n', 1), list(more.pop('classes', ['I']))
+    return dict(kind=kind, text=text, body=body, n=len(roles), kinds=roles, classes=consts, tree=tree, **more)
+
+
+def kinds_of(s, alias):
+    """A spec's roles: its operands', then its result's (out: x, or d for a number's) where that is not an operand's."""
+    return list(s['kinds']) + ([s.get('out', 'x')] if s['kind'] == 'set' and alias is None else [])
 
 
 def key_of(s, alias=None):
-    return f'{s["kind"]}|{"" if alias is None else alias}|{" ".join(s["body"])} {s["text"]}|{s.get("fault", "")}'
+    return f'{s["kind"]}|{"" if alias is None else alias}|{" ".join(s["body"])} {s["text"]}|{s.get("fault", "")}|{"".join(s["kinds"])}{s.get("out", "")}'
 
 
-def function(name, s, alias, perm, values):
-    """The C function of a spec: its registers placed by perm, its constant holes given values."""
+def function(name, s, alias, placement, values):
+    """The C function of a spec: its registers in a placement, its constant holes given values."""
     kind, n = s['kind'], s['n']
-    args = [f'x{i}' for i in range(8)]
-    sub = lambda t: re.sub(r'\bk[SIOU](\d+)\b', lambda m: lit(values[int(m.group(1))]), re.sub(r'\bp(\d+)\b', lambda m: f'x{perm(int(m.group(1)))}', t))
-    text, body, call = sub(s['text']), sub(' '.join(s['body'])), ', '.join(args)
+    regs = places(kinds_of(s, alias), placement)
+    name_of = lambda role: f'{regs[role][0]}{regs[role][1]}'
+    sub = lambda t: re.sub(r'\bk[SIOU](\d+)\b', lambda m: lit(values[int(m.group(1))]), re.sub(r'\bp(\d+)\b', lambda m: name_of(int(m.group(1))), t))
+    text, body, call = sub(s['text']), sub(' '.join(s['body'])), ', '.join(ARGS)
     if kind == 'ret':
         return f'void {name}(void) {{ }}'
     if kind == 'jump':   # to head
@@ -167,15 +241,15 @@ def function(name, s, alias, perm, values):
         return f'void {name}({PARAMS}) {{ {body} if (__builtin_expect({text}, 0)) {{ lose2_{s["fault"]}(); return; }} TAIL return next({call}); }}'
     if kind == 'branch':  # to head when the text holds
         return f'void {name}({PARAMS}) {{ {body} if (__builtin_expect({text}, 0)) {{ TAIL return head({call}); }} TAIL return next({call}); }}'
-    out = list(args)
+    out = list(ARGS)
     if kind == 'charge':  # role 0 is the work left: to fail below the amount (the registers as they are), else less the amount
-        out[perm(0)] = f'x{perm(0)} - {text}'
-        return (f'void {name}({PARAMS}) {{ if (__builtin_expect((uint64_t)x{perm(0)} < (uint64_t){text}, 0)) {{ TAIL return fail({call}); }} '
+        out[ARGS.index(name_of(0))] = f'{name_of(0)} - {text}'
+        return (f'void {name}({PARAMS}) {{ if (__builtin_expect((uint64_t){name_of(0)} < (uint64_t){text}, 0)) {{ TAIL return fail({call}); }} '
                 f'TAIL return next({", ".join(out)}); }}')
     if kind == 'store':
         return f'void {name}({PARAMS}) {{ {body} {text}; TAIL return next({call}); }}'
     assert kind == 'set', kind
-    out[perm(alias if alias is not None else n)] = text
+    out[ARGS.index(name_of(alias if alias is not None else n))] = text
     return f'void {name}({PARAMS}) {{ {body} TAIL return next({", ".join(out)}); }}'
 
 
@@ -251,8 +325,10 @@ class Compiler:
     def one(self, at, bodies):
         source, text, obj = (self.work / f'stencils-{os.getpid()}-{at}.{e}' for e in 'cso')
         exits = sorted({m for b in bodies for m in re.findall(r'\blose\d_\d+\b', b)})
-        head = ['#include "module-ops.h"', 'typedef int64_t i64;', '#define TAIL',
+        head = ['#include "module-ops.h"', '#include <string.h>', 'typedef int64_t i64;', '#define TAIL',
                 f'extern void next({PARAMS}); extern void head({PARAMS}); extern void fail({PARAMS}); extern void callee(void);',
+                'static inline double number_of(i64 bits) { double d; memcpy(&d, &bits, 8); return d; }',
+                'static inline i64 bits_of(double d) { i64 bits; memcpy(&bits, &d, 8); return bits; }',
                 *[f'extern void {e}(void);' for e in exits]]
         source.write_text('\n'.join(head + bodies) + '\n')
         subprocess.run([CC, *FLAGS, f'-I{ROOT / "core"}', '-S', str(source), '-o', str(text)], check=True)
@@ -264,7 +340,7 @@ class Compiler:
         return funcs
 
     def run(self, jobs):
-        """jobs: (spec, alias, perm, values) -> each one's words and relocations, in order."""
+        """jobs: (spec, alias, placement, values) -> each one's words and relocations, in order."""
         chunks = [jobs[i:i + CHUNK] for i in range(0, len(jobs), CHUNK)]
         bodies = [[function(f'f{i}', *job) for i, job in enumerate(chunk)] for chunk in chunks]
         out = []
@@ -335,8 +411,9 @@ def derive(s, alias, base, variants, cross):
     """The holes of one stencil from its compilations: base (three placements of its registers), variants (for each
     constant hole, (value, compiled) at the first placement), cross ((values, compiled) at the third)."""
     kind, n = s['kind'], s['n']
-    roles = 0 if kind == 'ret' else n + (1 if kind == 'set' and alias is None else 0)
-    regs = [[perm(j) for j in range(roles)] for perm in PERMS]
+    kinds = [] if kind in ('ret', 'call', 'jump') else kinds_of(s, alias)
+    roles = len(kinds)
+    regs = [[number for _, number in places(kinds, placement)] for placement in range(3)]
     a, b, c = base
     if kind == 'call':  # the word with the call's relocation, nothing of the frame around it
         at = [w for w, typ, sym in a['relocs'] if typ == CALL26 and sym == 'callee']
@@ -420,9 +497,10 @@ def derive(s, alias, base, variants, cross):
             st['relocs'].pop()
         elif not any(sym == 'next' for _, _, sym in st['relocs']):
             return None, 'no tail call of next'
-    if kind == 'set' and alias is None:  # may the result be an operand's register: no hole of the result before the operand's last
+    if kind == 'set' and alias is None:  # may the result be an operand's register (one of its kind): no hole of the result before the operand's last
         first = min((w for w, _, role in holes if role == n), default=0)
-        st['safe'] = [first >= max((w for w, _, role in holes if role == j), default=0) for j in range(n)]
+        st['safe'] = [kinds[j] == kinds[n] and first >= max((w for w, _, role in holes if role == j), default=0) for j in range(n)]
+        st['alike'] = [kinds[j] == kinds[n] for j in range(n)]
     return st, None
 
 
@@ -433,12 +511,12 @@ def treat(cc, specs, exhaustive, extra):
     for s, alias in specs:
         base = base_values(s)
         at = {'base': len(jobs)}
-        jobs += [(s, alias, perm, base) for perm in PERMS]
+        jobs += [(s, alias, placement, base) for placement in range(3)]
         at['variants'] = []
         for h, cls in enumerate(s['classes']):
             values = samples(cls, exhaustive, extra.get(cls, ()))
             at['variants'].append((len(jobs), values))
-            jobs += [(s, alias, PERMS[0], base[:h] + [v] + base[h + 1:]) for v in values]
+            jobs += [(s, alias, 0, base[:h] + [v] + base[h + 1:]) for v in values]
         at['cross'] = []
         both = []
         if len(s['classes']) == 2:  # two constants: also where they are equal, where they sum to a word's width, each at its ends
@@ -448,7 +526,7 @@ def treat(cc, specs, exhaustive, extra):
             both = [v for v in both if lo0 <= v[0] <= hi0 and lo1 <= v[1] <= hi1]
         for values in both + [[rnd.randint(*CLASSES[cls]) for cls in s['classes']] for _ in range(1 if len(s['classes']) < 2 else 24)]:
             at['cross'].append((len(jobs), values))
-            jobs.append((s, alias, PERMS[2], values))
+            jobs.append((s, alias, 2, values))
         plan.append(at)
     done = cc.run(jobs)
     out = []
@@ -478,7 +556,26 @@ def shapes():
         'RETURN': spec('ret', ''), 'JUMP': spec('jump', ''), 'CALL': spec('call', ''),
         'NEG': spec('set', ('alone', 'neg', R)), 'DIV': spec('set', ('alone', 'div', R, R)), 'MOD': spec('set', ('alone', 'mod', R, R)),
         'MIN': spec('set', ('alone', 'min', R, R)), 'MAX': spec('set', ('alone', 'max', R, R)),
+        # numbers: a move, its bits to and from an i64's register, loads and stores, a constant from beside the code
+        'MOVE_NUM': spec('set', D, out='d'), 'BITS_NUM': spec('set', ('bits', R), out='d'), 'NUM_BITS': spec('set', ('bits_of', D)),
+        'LOAD_NUM': spec('set', ('loadd', R, R), out='d'), 'LOAD_NUM_AT': spec('set', ('loadd', R, ('c', 'O')), out='d'),
+        'STORE_NUM': spec('store', ('stored', R, R, D)), 'STORE_NUM_AT': spec('store', ('stored', R, ('c', 'O'), D)),
+        # a constant of 64 bits, 16 at a time: the first set (SET, or at a place above), the others kept in beside it
+        'SET_16': spec('set', ('place', 16, ('c', 'U'))), 'SET_32': spec('set', ('place', 32, ('c', 'U'))), 'SET_48': spec('set', ('place', 48, ('c', 'U'))),
+        'KEEP_0': spec('set', ('keep', 0, R, ('c', 'U'))), 'KEEP_16': spec('set', ('keep', 16, R, ('c', 'U'))),
+        'KEEP_32': spec('set', ('keep', 32, R, ('c', 'U'))), 'KEEP_48': spec('set', ('keep', 48, R, ('c', 'U'))),
+        'NUM_NEG': spec('set', ('un', 'neg', D), out='d'), 'NUM_NOT': spec('set', ('un', 'not', D), out='d'),
+        'NUM_FLOOR': spec('set', ('un', 'floor', D), out='d'),
+        'I64_FROM': spec('set', ('from', 'i64', D)), 'NUM_FROM': spec('set', ('from', 'num', R), out='d'),
+        'WHOLE': spec('check', ('whole', D), fault=FAULT['LIMIT']), 'OUTSIDE': spec('check', ('outside', D, R), fault=FAULT['NOT_FOUND']),
+        'IF_ZERO_NUM': spec('branch', ('zero', D)),
     }
+    for name, sym in (('ADD', '+'), ('SUB', '-'), ('MUL', '*'), ('DIV', '/'), ('MIN', 'min'), ('MAX', 'max'), ('LT', '<'), ('LE', '<='),
+                      ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!='), ('AND', 'and'), ('OR', 'or')):
+        named[f'NUM_{name}'] = spec('set', ('num', sym, D, D), out='d')  # a number's instruction; a relation's value is 0 or 1
+    for name, sym in (('LT', '<'), ('LE', '<='), ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!=')):
+        named[f'IF_NUM_{name}'] = spec('branch', ('ifnum', sym, D, D))       # a branch on two numbers' relation
+        named[f'REL_{name}'] = spec('set', ('rel', sym, R, R), out='d')      # I64_COMPARE's value
     column = ('load', R, ('c', 'O'))  # a list's column: its array's address in a slot of a block
     named.update({'COLUMN_LOAD': spec('set', ('load', column, R)), 'COLUMN_STORE': spec('store', ('store', column, R, R))})
     for name, sym in (('LT', '<'), ('LE', '<='), ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!=')):  # a branch on I64_COMPARE
@@ -517,7 +614,7 @@ def build(work):
             continue
         for v in k['except']:
             tree = fill(s['tree'], [v]) if not isinstance(s['tree'], str) else s['tree'].replace(f'k{k["cls"]}0', lit(v))
-            more = {key: s[key] for key in ('fault',) if key in s}
+            more = {key: s[key] for key in ('fault', 'out') if key in s}
             apart.append((s, v, dict(spec(s['kind'], tree, **more) if not isinstance(tree, str) else dict(s, text=tree, classes=[], tree=tree), apart=True)))
     for (s, v, t), (st, why) in zip(apart, treat(cc, [(t, None) for _, _, t in apart], True, {})):
         if st is None:
@@ -532,7 +629,7 @@ def build(work):
     # 2: the pairs and the stores of a result: one compilation each, kept where shorter than the parts
     t1 = time.time()
     cands = pairs + stores
-    once = cc.run([(s, None, PERMS[0], base_values(s)) for s in cands])
+    once = cc.run([(s, None, 0, base_values(s)) for s in cands])
     part = lambda t: key_of(spec('set' if t[0] == 'op' else 'store', t))
     kept = []
     for s, f in zip(cands, once):
@@ -551,7 +648,7 @@ def build(work):
     # 3: a second body where the result may not be an operand's register
     t3 = time.time()
     by_key = {key_of(s): s for s in whole + [t for _, _, t in apart] + kept}
-    again = [(by_key[k], j) for k, st in lib.items() if 'safe' in st for j, ok in enumerate(st['safe']) if not ok]
+    again = [(by_key[k], j) for k, st in lib.items() if 'safe' in st for j, ok in enumerate(st['safe']) if not ok and st['alike'][j]]
     aliases = 0
     for (s, j), (st, why) in zip(again, treat(cc, again, False, extra)):
         if st is None:
@@ -700,24 +797,26 @@ def probe(binary):
             raise SystemExit('stencils: the file kept is not what this compiler makes (make stencils, and look at what moved)')
         rnd, order = random.Random(23), list(lib)
         asks, direct = [], []
-        pool = [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+        pool = {'x': [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+                'd': list(range(16))}
         for n, key in enumerate(order):
             st = lib[key]
             s, alias = st.get('spec'), None
             if s is None:  # a second body: its spec is the first's, the result in an operand's register
                 first = next(k for k in order if key in lib[k].get('alias', {}).values())
                 s, alias = lib[first]['spec'], next(j for j, k in lib[first]['alias'].items() if k == key)
-            roles = 0 if s['kind'] in ('ret', 'call', 'jump') else s['n'] + (1 if s['kind'] == 'set' and alias is None else 0)
+            kinds = [] if s['kind'] in ('ret', 'call', 'jump') else kinds_of(s, alias)
             for _ in range(4):
                 values = []
                 for k in st['consts']:
                     lo, hi = CLASSES[k['cls']]
                     ok = [v for v in (rnd.randint(lo, hi) for _ in range(64)) if v not in k['except'] and ('table' not in k or v in k['table'])]
                     values.append(ok[0])
-                regs = sorted(rnd.sample(pool, roles)) if roles else []
+                drawn = {k: sorted(rnd.sample(pool[k], kinds.count(k))) for k in 'xd'}  # each kind's in their order
+                regs = [drawn[k].pop(0) for k in kinds]
                 asks.append((n, regs, values))
                 tree = s['tree'] if isinstance(s['tree'], str) else fill(s['tree'], values)
-                more = {k: s[k] for k in ('fault',) if k in s}
+                more = {k: s[k] for k in ('fault', 'out') if k in s}
                 direct.append((spec(s['kind'], tree, **more) if not isinstance(tree, str)
                                else dict(s, text=re.sub(r'\bk[SIOU](\d+)\b', lambda m: lit(values[int(m.group(1))]), s['text']), classes=[]), alias))
         made = treat(Compiler(work), direct, False, {})
@@ -744,10 +843,11 @@ def probe(binary):
                      else [[rnd.randint(lo0, hi0), rnd.randint(lo1, hi1)] for _ in range(2000)])
             pairs = [v for v in pairs if all(ok(k, x) for k, x in zip(st['consts'], v))]
             plan.append((key, st, len(jobs), pairs))
-            jobs += [(st['spec'], None, PERMS[0], v) for v in pairs]
+            jobs += [(st['spec'], None, 0, v) for v in pairs]
         done = Compiler(work).run(jobs)
-        regs, two, apart = [PERMS[0](j) for j in range(8)], 0, 0
+        two, apart = 0, 0
         for key, st, at, pairs in plan:
+            regs = [number for _, number in places(kinds_of(st['spec'], None), 0)]
             differ = [v for k, v in enumerate(pairs)
                       if done[at + k]['words'][:len(st['words'])] != instance(st, regs, v) or len(done[at + k]['words']) - len(st['words']) > 1]
             two += len(pairs)

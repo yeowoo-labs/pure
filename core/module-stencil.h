@@ -6,7 +6,8 @@
  * knows no instruction's encoding. Not a public interface. AArch64.
  *
  * A stencil's operands and its result are roles (0.. its operands in the order its C reads them, then its result): a
- * hole is a field of five bits of a word that holds a role's register. Its constants, in the order its C names them,
+ * hole is a field of five bits of a word that holds a role's register (an i64's, x, or a number's, d: which is the
+ * stencil's to say, and the emitter's to know of each stencil it asks for). Its constants, in the order its C names them,
  * are each of a class (STENCIL_SHIFT: 1..63; STENCIL_SMALL: 1..4095; STENCIL_SLOT: 0..4095; STENCIL_SET: 0..65535):
  * runs of a word's bits that are the lowest bits of sign * v + add, or, for a shift's amount with no such run, the
  * words' change for each amount. A constant a hole does not take (the compiler treats it apart) is among its exceptions: the
