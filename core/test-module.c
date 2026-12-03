@@ -8221,8 +8221,10 @@ static void typed_buffers(void) {
         op->op = (uint8_t)(op->op == LA ? PURE_OP_BUFFER_APPEND : op->op == LR ? PURE_OP_BUFFER_DROP : op->op == IG ? PURE_OP_BUFFER_GET : op->op);
     }
     if (emitting()) { /* (the emitted code is of the instructions as they were when it was made: made again of these) */
+        bool made = module_a.jit != NULL; /* (none where the emitter makes no code for the machine: then none again) */
         pure_jit_free(module_a.jit);
-        CHECK((module_a.jit = code_again(&module_a)) != NULL);
+        module_a.jit = code_again(&module_a);
+        CHECK(made == (module_a.jit != NULL));
     }
     CHECK(press(&app, 0) == PURE_OK && app.values[N].num == 300 + 2 + 7 + 2 + 307 && app.buffers_missed == 3);
     app.buffers_missed = 0;
