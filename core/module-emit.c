@@ -4,8 +4,9 @@
 
 /* ---- Emitted code: a module's blocks as machine code made in one walk of its verified code when it loads. An
  * instruction's code is a stencil (core/module-stencil.h: what the C compiler made of the instruction's meaning, its
- * registers and constants filled in), or, where there is none for it, a call of the executor's step (module.c): what
- * a block answers, where it fails and what it counts are the executor's either way.
+ * registers and constants filled in), or, where there is none for it, a call of the executor's step (module.c: the
+ * step of the instruction's kind, which is step with no choosing among the kinds left in it): what a block answers,
+ * where it fails and what it counts are the executor's either way.
  *
  * Made only where PURE_EMIT=1 is in the environment as the module loads (then the tier of module-jit.c makes nothing):
  * AArch64 Linux; elsewhere none, and the executor runs the module.
@@ -62,7 +63,7 @@ enum { X_FRAME = 19, X_HOW = 20, X_STACK = 21, X_LOCALS = 22, X_VALUES = 23, X_L
 enum { FRAME_BYTES = 112, TOP_AT = 96 };
 static const uint16_t X_POOL = 0x7EFF, D_POOL = 0x00FF; /* x0-x7, x9-x14; d0-d7 */
 
-enum { V_STEP, V_LOOP, V_EACH, V_ITERATE, V_BREAK, V_OPEN, V_CALL, V_RETURN, V_UNWIND, V_NOTED, VENEERS };
+enum { V_LOOP, V_EACH, V_ITERATE, V_BREAK, V_OPEN, V_CALL, V_RETURN, V_UNWIND, V_NOTED, VENEERS };
 
 typedef struct { uint32_t at, label; uint8_t kind; } Fix; /* a branch at a word, to a label: STENCIL_B26, B19 or B14 */
 typedef struct { uint32_t pc, to, block, loop, limit; } Jump; /* a branch seen: where it is and goes, the block and loop it is in, where that ends */
@@ -105,6 +106,7 @@ typedef struct {
     uint8_t *joins;       /* the instructions a branch goes to */
     uint32_t blocks, loops; /* serials */
     uint32_t leave, lost, veneer[VENEERS];
+    uint32_t stepped[PURE_OP_STEPS]; /* the step of each kind of instruction a step is called for: its label + 1 (0: none) */
     Value stack[PURE_MODULE_STACK];
     unsigned height;       /* how many values the stack holds here, from where the run began */
     int synced;            /* what frame->sp is here (-1: not known) */
@@ -414,6 +416,17 @@ static uint32_t label_to(const Open *open, unsigned depth, uint32_t end, uint32_
     return depth && to == open[depth - 1].end ? open[depth - 1].iterate : to == end ? done : to;
 }
 
+/* The call of the step of the instruction at pc: the executor's step for instructions of its kind (pure_step_as), reached
+ * through its address at the code's end, as the runtime's other functions are. */
+static void call_step(Emit *e, uint32_t pc) {
+    unsigned op = e->m->code[pc].op;
+    if (!e->stepped[op]) e->stepped[op] = new_label(e) + 1; /* (+1: 0 is none) */
+    put(e, MOV_X0_FRAME);
+    put(e, movz_w(1, pc));
+    branch(e, BL, e->stepped[op] - 1);
+    leave_unless_next(e);
+}
+
 /* A step: the instruction at pc run by the executor on the frame (every value in its slot first), then the stack as
  * the verifier noted the step leaves it (next: the instruction after; one joined to it is within the step). */
 static void emit_step(Emit *e, uint32_t pc, uint32_t next, uint32_t below) {
@@ -427,10 +440,7 @@ static void emit_step(Emit *e, uint32_t pc, uint32_t next, uint32_t below) {
 #else
     (void)below;
 #endif
-    put(e, MOV_X0_FRAME);
-    put(e, movz_w(1, pc));
-    call(e, V_STEP);
-    leave_unless_next(e);
+    call_step(e, pc);
     for (uint32_t at = pc; at < next && at <= pc + 1; ++at) { /* (a fold's block is not the step's own instructions) */
         if (m->pops[at] > e->height) { e->failed = true; return; }
         e->height -= m->pops[at];
@@ -472,10 +482,7 @@ static void put_slows(Emit *e) {
         put(e, movz_w(2, s->below));
         call(e, V_NOTED);
 #endif
-        put(e, MOV_X0_FRAME);
-        put(e, movz_w(1, s->pc));
-        call(e, V_STEP);
-        leave_unless_next(e);
+        call_step(e, s->pc);
         for (unsigned slot = 0; slot + s->pops < s->height; ++slot) {
             const Value *v = &s->stack[slot];
             if (v->where != IN_X && v->where != IN_D) continue;
@@ -913,7 +920,7 @@ struct PureJit *pure_emit_make(const PureModule *m) {
                    (offsetof(Slot, bytes) + offsetof(PureBytes, owner)) % 2 == 0 && sizeof(((PureBytes *)0)->owner) == 2,
                    "the frame is read and written by 8 bytes at places a stencil's constant holds");
     static const uintptr_t helpers[VENEERS] = {
-        [V_STEP] = (uintptr_t)pure_run_step, [V_LOOP] = (uintptr_t)pure_run_loop, [V_EACH] = (uintptr_t)pure_run_each,
+        [V_LOOP] = (uintptr_t)pure_run_loop, [V_EACH] = (uintptr_t)pure_run_each,
         [V_ITERATE] = (uintptr_t)pure_run_iterate, [V_BREAK] = (uintptr_t)pure_run_break, [V_OPEN] = (uintptr_t)pure_emit_open,
         [V_CALL] = (uintptr_t)pure_emit_call, [V_RETURN] = (uintptr_t)pure_emit_return, [V_UNWIND] = (uintptr_t)pure_emit_unwind,
 #ifdef PURE_STACK_TEST
@@ -979,12 +986,15 @@ struct PureJit *pure_emit_make(const PureModule *m) {
         put(e, 0xA8C77BFD); /* ldp x29, x30, [sp], #112 */
         put(e, 0xD65F03C0); /* ret */
         /* The runtime's functions, each through its address here: the code may lie anywhere from them. */
-        for (unsigned v = 0; v < VENEERS; ++v) {
-            bind(e, e->veneer[v]);
+        for (unsigned v = 0; v < VENEERS + PURE_OP_STEPS; ++v) { /* (the helpers, then the step of each kind of instruction called for) */
+            bool helper = v < VENEERS;
+            if (!helper && !e->stepped[v - VENEERS]) continue;
+            uintptr_t to = helper ? helpers[v] : (uintptr_t)pure_step_as(v - VENEERS);
+            bind(e, helper ? e->veneer[v] : e->stepped[v - VENEERS] - 1);
             put(e, 0x58000050); /* ldr x16, .+8 */
             put(e, 0xD61F0200); /* br x16 */
-            put(e, (uint32_t)helpers[v]);
-            put(e, (uint32_t)((uint64_t)helpers[v] >> 32));
+            put(e, (uint32_t)to);
+            put(e, (uint32_t)((uint64_t)to >> 32));
         }
         for (size_t i = 0; i < e->fix_count && !e->failed; ++i) { /* each branch's field: its distance in words */
             const Fix *f = &e->fixes[i];

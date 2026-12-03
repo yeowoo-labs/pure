@@ -7459,3 +7459,52 @@ void pure_emit_unwind(Frame *frame, Call **top) {
 #ifdef PURE_STACK_TEST
 void pure_emit_noted(Frame *frame, uint32_t pc, uint32_t below) { stack_as_noted(frame, pc, below); }
 #endif
+
+/* A step of one kind of instruction: the executor's step, with the instruction's kind known as the emitted code is
+ * made (module-emit.c calls the step of the kind of the instruction it stands at), so the compiler leaves of step what
+ * that kind does: no choosing among the kinds, and of the frame what that one reads. The instruction at pc is of that
+ * kind because the code was made from the module's own, which nothing writes once it is loaded: the builds that check
+ * (PURE_STACK_TEST) stop where it is not, and then take the executor's step whole (a step of its own for each kind is
+ * 112 copies of step, which the sanitizers' builds took nine minutes to make: what those builds hold is that a kind's
+ * step is called for its kind alone); the others are told it is. Where no code is emitted (module-emit.c: not AArch64
+ * Linux) nothing calls them, and they are as the checking builds'. */
+#if defined(PURE_STACK_TEST) || !(defined(__aarch64__) && defined(__linux__))
+static int step_of_kind(Frame *frame, uint32_t pc, unsigned kind) {
+    unsigned op = frame->m->code[pc].op;
+    if (op != kind) {
+        fprintf(stderr, "pure: the step of instructions of kind %u was called for instruction %u, which is of kind %u\n", kind,
+                (unsigned)pc, op);
+        abort();
+    }
+    return pure_run_step(frame, pc);
+}
+#define STEP_AS(NAME) \
+    static int step_as_##NAME(Frame *frame, uint32_t pc) { return step_of_kind(frame, pc, PURE_OP_##NAME); }
+#else
+/* (In a section of their own: the executor's functions lie in theirs where they lay before these were.) */
+#define STEP_AS(NAME) \
+    __attribute__((section(".text.pure_steps"))) static int step_as_##NAME(Frame *frame, uint32_t pc) { \
+        const PureOp *op = &frame->m->code[pc]; \
+        uint32_t next; \
+        if (op->op != PURE_OP_##NAME) __builtin_unreachable(); \
+        return step(frame, op, pc, &next, false); \
+    }
+#endif
+#define STEPS_AS(X) X(CONST) X(LOAD) X(ADD) X(SUB) X(MUL) X(DIV) X(NEG) X(LT) X(LE) X(GT) X(GE) X(EQ) X(NE) X(AND) X(OR) \
+    X(NOT) X(MIN) X(MAX) X(CLAMP) X(STORE) X(FIELD) X(LEN) X(REPLY) X(REQUIRE) X(TEXT_CONST) X(TEXT_LOAD) X(NUM_TEXT) \
+    X(CONCAT) X(CHARS) X(LINES) X(TEXT_BYTES) X(ANCHOR_LOAD) X(ANCHOR_START) X(ANCHOR_END) X(ANCHOR_MOVE) X(ANCHOR_STORE) \
+    X(TEXT_INSERT) X(TEXT_REMOVE) X(TEXT_LINE) X(TEXT_SET) X(TEXT_FROM) X(BYTES_FROM) X(ANCHOR_COUNT) X(LIST_COUNT) \
+    X(LIST_APPEND) X(LIST_INSERT) X(LIST_REMOVE) X(ITEM_GET) X(ITEM_SET) X(ROW) X(PICK) X(SLIDE) X(FOLD) X(TEXT_COMPARE) \
+    X(LIST_FIND) X(LIST_HAS) X(NOW) X(FLOOR) X(MOD) X(SEND) X(OUTER_ROW) X(LOCAL_LOAD) X(LOCAL_STORE) X(I64_ADD) X(I64_SUB) \
+    X(I64_MUL) X(I64_DIV) X(I64_MOD) X(I64_NEG) X(I64_COMPARE) X(I64_MIN) X(I64_MAX) X(I64_FROM) X(NUM_FROM) X(I64_BITS) \
+    X(BYTE_AT) X(BYTES_OF) X(ANCHOR_AT) X(BYTES_SLICE) X(BYTE) X(BYTES_LOAD) X(BYTES_STORE) X(LIST_VALUE) X(LIST_BIND) \
+    X(APPEND_IN) X(NUM_PARSE) X(CHAR_AT) X(CHAR) X(FLOORDIV) X(CUR_LOAD) X(CUR_START) X(CUR_END) X(CUR_MOVE) X(CUR_STORE) \
+    X(CUR_COUNT) X(CUR_AT) X(INDEX_LOAD) X(INDEX_STORE) X(INDEX_MOVE) X(INDEX_FIRST) X(INDEX_LAST) X(INDEX_NUM) X(INDEX_AT) \
+    X(KEPT_GET) X(KEPT_SET) X(KEPT_APPEND) X(KEPT_INSERT) X(KEPT_APPEND_IN) X(BUFFER_GET) X(BUFFER_SET) X(BUFFER_APPEND) \
+    X(BUFFER_DROP)
+STEPS_AS(STEP_AS)
+#define STEP_ENTRY(NAME) [PURE_OP_##NAME] = step_as_##NAME,
+__attribute__((section(".text.pure_steps"))) PureStepped pure_step_as(unsigned op) {
+    static const PureStepped as[PURE_OP_STEPS] = {STEPS_AS(STEP_ENTRY)};
+    return op < PURE_OP_STEPS && as[op] ? as[op] : pure_run_step;
+}

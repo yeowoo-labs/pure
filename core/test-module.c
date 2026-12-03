@@ -8220,6 +8220,10 @@ static void typed_buffers(void) {
         if ((op->arg & 0xFFFF) != ZS) continue;
         op->op = (uint8_t)(op->op == LA ? PURE_OP_BUFFER_APPEND : op->op == LR ? PURE_OP_BUFFER_DROP : op->op == IG ? PURE_OP_BUFFER_GET : op->op);
     }
+    if (emitting()) { /* (the emitted code is of the instructions as they were when it was made: made again of these) */
+        pure_jit_free(module_a.jit);
+        CHECK((module_a.jit = code_again(&module_a)) != NULL);
+    }
     CHECK(press(&app, 0) == PURE_OK && app.values[N].num == 300 + 2 + 7 + 2 + 307 && app.buffers_missed == 3);
     app.buffers_missed = 0;
     pure_app_stop(&app);
@@ -8764,6 +8768,21 @@ static void emitted_flow(void) {
     puts("{\"emitted\":\"flow-calls-budgets\"}");
 }
 
+/* The step of each kind of instruction (pure_step_as: what the emitted code calls where an instruction has no code of its
+ * own): every kind has its own but the flow's, which the emitted code does itself and never calls a step for. (That a
+ * kind's step is called for instructions of that kind alone is held where the code runs: the test builds stop there.) */
+static void step_kinds(void) {
+    for (unsigned op = 0; op < PURE_OP_STEPS; ++op) {
+        bool flow = op == JZ || op == JMP || op == PURE_OP_LOOP || op == PURE_OP_EACH || op == PURE_OP_BREAK || op == CALL || op == RET;
+        if ((pure_step_as(op) == pure_run_step) != flow) {
+            fprintf(stderr, "kind %u: %s step of its own\n", op, flow ? "a" : "no");
+            abort();
+        }
+    }
+    CHECK(pure_step_as(PURE_OP_STEPS) == pure_run_step && pure_step_as(100000) == pure_run_step);
+    puts("{\"emitted\":\"step-kinds\"}");
+}
+
 /* The instructions the emitter has code of its own for (core/module-emit.c: a stencil, its operands in registers),
  * each against the executor: one handler an instruction and a pair of operands, read from locals (so they are in
  * registers) or the right one a constant (so the stencil with a place for it is used), at the values where it fails and
@@ -9049,6 +9068,7 @@ int main(void) {
     blocks_apart();
     scalar_ops();
     stack_notes();
+    step_kinds();
     emitted_flow();
     emitted_values();
     emitted_lists();

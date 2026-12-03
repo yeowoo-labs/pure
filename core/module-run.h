@@ -190,6 +190,9 @@ enum { STEP_SKIP = 4, STEP_DONE = 5, STEP_BATCH = 6 };
 /* STEP_CALL: step leaves a CALL to its caller (module.c's run_calls), and STEP_BACK a RETURN (027's 2c). */
 enum { STEP_CALL = 7, STEP_BACK = 8 };
 int pure_run_step(Frame *, uint32_t pc);
+/* The step of the instructions of one kind (op: as pure_run_step, for an instruction of that kind alone). */
+typedef int (*PureStepped)(Frame *, uint32_t pc);
+PureStepped pure_step_as(unsigned op);
 int pure_run_each(Frame *, uint32_t pc);
 int pure_run_loop(Frame *, uint32_t pc);
 void pure_run_break(Frame *);
