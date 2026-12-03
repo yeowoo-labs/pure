@@ -157,11 +157,13 @@ enum { PURE_MODULE_FUNCTIONS = 64, PURE_MODULE_SIGNATURES = 1024 };
  * frame, a value of its stack's height, a local, a loop it nests, a list of its own, a held value and a register. */
 enum { PURE_CALL_BYTES = 256, PURE_CALL_VALUE = 64, PURE_CALL_LOCAL = 8, PURE_CALL_LOOP = 128, PURE_CALL_LIST = 1024,
        PURE_CALL_HELD = 128, PURE_CALL_REGISTER = 16 };
-/* A local: one of an event's PURE_MODULE_LOCALS slots, 0 when the event
- * begins and never saved. LOCAL_LOAD and LOCAL_STORE name the slot (bits
+/* A local: one of a handler's PURE_MODULE_LOCALS slots, 0 when the handler
+ * begins (each handler of an event so, whatever one before it left there)
+ * and never saved. LOCAL_LOAD and LOCAL_STORE name the slot (bits
  * 0-7), what it holds (bits 8-15: 0 a number, 1 an index, 2 a bool, 3 an i64,
  * 4 a list value, 027's 2c) and an index's list or a list's record (bits
- * 16-31); a handler uses a slot for one of them. A handler, the
+ * 16-31); a handler uses a slot for one of them, so what it reads of a slot
+ * is 0 or what it stored there as that. A handler, the
  * walks in it and the folds in those read locals; the handler and its walks
  * store them. */
 enum { PURE_MODULE_LOCALS = 64 };

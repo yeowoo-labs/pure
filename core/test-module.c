@@ -7056,6 +7056,43 @@ static void moved_values(void) {
     printf("{\"moved_values\":{\"rounds\":3,\"moved\":2,\"copied\":3}}\n");
 }
 
+/* A handler's locals are its own: 0 as it begins, whatever an earlier handler of the same event left in the slots
+ * (PSA-2026-022). The verifier holds a slot to one thing within a handler (locals_agree), so what a handler reads of a
+ * slot is 0 or what that handler stored there as that thing. Three handlers of one event: the first stores a number in
+ * slot 0 and an i64 in slot 1, and reads its own number back; the second reads both slots as numbers; the third reads
+ * slot 1 as a list value, gives it to a register and counts it (no list: the register's own, empty). Before, the second
+ * read 7 and the i64's bits, and the third's list was whatever number the first had left. */
+static void handlers_own_locals(void) {
+    enum { N, M, K, P, RK, LL_ = PURE_OP_LOCAL_LOAD, LS_ = PURE_OP_LOCAL_STORE, LEAF = 0 };
+    static const S nums[] = {{"n", 0}, {"m", 0}, {"k", 0}, {"p", 0}};
+    static const RF leaf_fields[] = {{"v", 0, 0}};
+    static const R records[] = {{"Leaf", leaf_fields, 1}};
+    static const T others[] = {{"let.rk", 3 | (uint32_t)(PURE_LIST_ROWS | PURE_LIST_BOUND) << 8, LEAF}};
+    static const I inputs[] = {KEY("go", "KeyG")};
+    const O code[] = {
+        /* 0 */ {C, 0, 7}, {LS_, 0, 0}, IC(5), {LS_, I64_LOCAL(1), 0}, {LL_, 0, 0}, {ST, P, 0},
+        /* 6 */ {LL_, 0, 0}, {ST, N, 0}, {LL_, 1, 0}, {ST, M, 0},
+        /* 10 */ {LL_, LIST_LOCAL(1, LEAF), 0}, {BIND, RK, 0}, {LC, RK, 0}, {C, 0, 10}, {ADD, 0, 0}, {ST, K, 0},
+    };
+    static const H handlers[] = {{1, 0, 6}, {1, 6, 4}, {1, 10, 6}};
+    Spec spec = {nums, LEN(nums), inputs, 1, NULL, 0, handlers, LEN(handlers), code, LEN(code), NULL, 0, others, LEN(others),
+                 NULL, 0, NULL, 0, records, 1, NULL, 0};
+    if (load(spec, &module_b) != PURE_OK) { fprintf(stderr, "handlers' locals: %s\n", error); abort(); }
+    PureApp app;
+    CHECK(pure_app_start(&app, &module_b, (PureData){0}) == PURE_OK);
+    for (int round = 0; round < 3; ++round) {
+        CHECK(press(&app, 0) == PURE_OK);
+        if (app.values[P].num != 7 || app.values[N].num != 0 || app.values[M].i64 != 0 || app.values[K].num != 10) {
+            fprintf(stderr, "handlers' locals: p %g, n %g, m's bits %lld, k %g\n", app.values[P].num, app.values[N].num,
+                    (long long)app.values[M].i64, app.values[K].num);
+            abort();
+        }
+    }
+    pure_app_stop(&app);
+    pure_module_release(&module_b);
+    printf("{\"handlers_own_locals\":{\"handlers\":3,\"rounds\":3}}\n");
+}
+
 /* 027's stage 3: an event changes a number and the list in a stored list's item's field (APPEND_IN: read in, appended,
  * written back); the process dies at each commit stage, or the commit fails. Starting again finds both as before or
  * both as after. */
@@ -9033,6 +9070,7 @@ int main(void) {
     lists_in_records();
     functions_and_characters();
     moved_values();
+    handlers_own_locals();
     nested_crashes();
     nested_replace();
     nested_rows();

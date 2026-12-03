@@ -1553,7 +1553,7 @@ PURE_COLD static void shape_fold(PureModule *m, uint32_t pc) {
 }
 
 /* A handler (its walks and folds within) uses each local for one thing: a
- * number, or an index of one list. */
+ * number, or an index of one list. (And its locals are 0 as it begins, as a function's and a view's are: dispatch.) */
 PURE_COLD static bool locals_agree(const PureModule *m, PureBlock block) {
     uint32_t used[PURE_MODULE_LOCALS] = {0}; /* what a slot holds + 1 */
     for (uint32_t pc = block.start; pc < block.start + block.length; ++pc) {
@@ -6105,10 +6105,14 @@ static PureResult dispatch(PureApp *app, uint32_t event, Event *ev) {
     app->fault_pc = UINT32_MAX;
     app->work = 0;
     PureResult result = PURE_OK;
+    bool ran = false; /* a handler's locals are its own, 0 as it begins: what a slot holds is held to one thing a handler */
     for (uint32_t i = 0; i < m->handlers && result == PURE_OK; ++i)
-        if (m->handler[i].event == event)
+        if (m->handler[i].event == event) {
+            if (ran) memset(locals, 0, sizeof(locals));
+            ran = true;
             result = charge(app, m->handler[i].code.length) ? run(m, pending, m->handler[i].code, ev, NULL)
                                                             : fault(app, PURE_FAULT_WORK, m->handler[i].code.start);
+        }
     /* Releasing texts may reclaim earlier text versions: keep a text's reply by copying it first. */
     if (result == PURE_OK && app->has_reply && app->reply.source == FROM_TEXT) result = keep_reply(app);
     /* A delivery's number is heard with its changes, and an answer's sends go with it. */
