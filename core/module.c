@@ -650,7 +650,9 @@ static bool walking(const uint32_t *walked, unsigned walks, uint32_t list) {
 /* nest: the loops (LOOP, EACH) the block runs in; walked: the lists the walks among them walk, walks of them (its room
  * the module's code: a walk's list goes after them for the walk's block). */
 /* fn: the function whose code the block is (its own block, FUNCTION, or a loop's in it), or -1. */
-PURE_COLD static const char *verify_code(const PureModule *m, PureBlock block, int view, int row, int outer,
+/* (It begins on a 64-byte line. Built for size it has no alignment of its own, so it began wherever the functions
+ * written before it in this file ended, and a load's cycles moved by up to 1.9% with that alone.) */
+PURE_COLD __attribute__((aligned(64))) static const char *verify_code(const PureModule *m, PureBlock block, int view, int row, int outer,
                                          uint32_t event, bool locals, unsigned nest, uint32_t *walked, unsigned walks, int fn,
                                          uint32_t *at, unsigned char *target) {
 #define REFUSE(why) do { *at = pc; return why; } while (0)
