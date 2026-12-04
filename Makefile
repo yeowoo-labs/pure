@@ -168,10 +168,11 @@ $(BUILD)/two-ways: tests/two-ways.c tests/two-ways.h cli/pure-run.c $(BUILD)/lib
 
 # The emitter's stencils (core/stencils-aarch64.inc, read by core/module-stencil.h): machine code gcc made of what the
 # instructions mean (core/module-ops.h), kept in the repository so that a build needs no more than a C compiler.
-# stencils makes the file again (gcc 14, about two minutes); stencils-verify makes it again and holds the file kept to
-# the same bytes, then holds each stencil, filled by the C the emitter fills it with for registers and constants drawn,
-# to the compiler's own code for the same function with those constants written in (tools/stencils.py). Not part of
-# check: they take the compiler the file was made with.
+# stencils makes the file again (gcc 14, nine minutes on a Pi 5); stencils-verify makes it again and holds the file kept
+# to the same bytes, then holds each stencil, filled by the C the emitter fills it with for registers and constants
+# drawn, to the compiler's own code for the same function with those constants written in, and that C to the holes it
+# was written from on every value a hole takes (tools/stencils.py). Not part of check: they take the compiler the file
+# was made with.
 .PHONY: stencils stencils-verify
 stencils:
 	python3 tools/stencils.py build

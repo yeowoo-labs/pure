@@ -27,13 +27,15 @@ last word, is left out: what follows comes next). Nothing here knows an instruct
 A fault leaves by a branch to lose<site>_<kind> (site: which of the stencil's operations, 0 and 1 its operands', 2 its
 own; kind: the PureFault), the work running out to fail, a loop's or a branch's other way to head.
 
-  tools/stencils.py build [OUT]     core/stencils-aarch64.inc (or OUT) made again: gcc 14, about two minutes
+  tools/stencils.py build [OUT]     core/stencils-aarch64.inc (or OUT) made again: gcc 14, nine minutes on a Pi 5
   tools/stencils.py same            made again and compared with the file kept: the same bytes, or it says what moved
   tools/stencils.py probe PROBE     the file kept is what the compiler makes now; each stencil filled by the C that the
                                     emitter fills it with (build/stencil-probe), for registers and constants drawn,
                                     is the compiler's own code for the same function with those constants written in;
                                     and each stencil of two constants is, on pairs of them (two shift amounts on
-                                    every pair, the others on 2,000 drawn)
+                                    every pair, the others on 2,000 drawn); and that C (a filler: code written here
+                                    of where a stencil's holes are) gives the words the holes give, on every value a
+                                    one-constant hole takes and on those pairs
 
 The compiler is pinned (gcc's major version is written in the file): another one makes other code, and then the file is
 made again and looked at.
@@ -394,6 +396,20 @@ def base_values(s):
         out.append(BASE[cls][seen.get(cls, 0)])
         seen[cls] = seen.get(cls, 0) + 1
     return out
+
+
+def next_field(typ, words):
+    """A branch's field (of a relocation's type) for a target so many words on."""
+    return words & 0x3FFFFFF if typ in (JUMP26, CALL26) else (words & 0x7FFFF) << 5 if typ == CONDBR19 else (words & 0x3FFF) << 5
+
+
+def kept_words(st, words):
+    """A stencil's words as the file keeps them and stencil_put gives them: each branch to what follows it filled in."""
+    words = list(words)
+    for w, typ, sym in st['relocs']:
+        if sym == 'next':
+            words[w] |= next_field(typ, len(words) - w)
+    return words
 
 
 def instance(st, regs, values):
@@ -786,45 +802,75 @@ def write(lib, singles, named, report, out):
     single_trees = [s['tree'] for s in singles]
     order = list(lib)  # the stencils' numbers: as they were made (the named ones among the first)
     number = {k: i for i, k in enumerate(order)}
-    words, holes, fields, tables, table_rows, excepts, relocs, consts, rows = [], [], [], [], [], [], [], [], []
-    form_of = lambda sign, c: (sign, c)
+    words, tables, table_rows, excepts, relocs, consts, rows, fillers = [], [], [], [], [], [], [], {}
     for key in order:
         st = lib[key]
-        first_hole, first_reloc, first_const = len(holes), len(relocs), len(consts)
-        holes += [(w, p, role) for w, p, role in st['holes']]
+        first_reloc, first_const = len(relocs), len(consts)
+        # A word as the file keeps it has 0 where a register's number or a constant's bits go; what fills them is the
+        # stencil's filler, a function made here of the holes: stencils whose holes are the same share one.
+        mine = list(st['words'])
+        puts = [[] for _ in mine]  # each word's: what is put into it, as C
+        amounts, plain = [], 0
+        for w, p, role in st['holes']:
+            mine[w] &= ~(31 << p)
+            puts[w].append(f'r[{role}]' if not p else f'(uint32_t)r[{role}] << {p}')
+        held = [sum(31 << p for hw, p, _ in st['holes'] if hw == w) for w in range(len(mine))]
         for w, typ, sym in st['relocs']:
-            target = {'next': 0, 'head': 1, 'fail': 2, 'callee': 3}.get(sym)
+            if sym == 'next':  # to what follows the stencil, which follows its last word: the field is filled here
+                mine[w] |= next_field(typ, len(mine) - w)
+                continue
+            target = {'head': 1, 'fail': 2, 'callee': 3}.get(sym)
             if target is None:
                 site, kind = re.fullmatch(r'lose(\d)_(\d+)', sym).groups()
                 target = 16 + int(site) * 16 + int(kind)
             relocs.append((w, RELOCS[typ], target))
+        all_runs = []  # each constant's runs of bits (none: its amounts are a table)
         for k in st['consts']:
+            runs = []
+            for w, i, j, sign, c in sorted(k.get('fields', ())):  # a word's bits i.. are the bits j.. of sign * v + c
+                if runs and runs[-1][0] == w and runs[-1][1] + runs[-1][3] == i and runs[-1][2] + runs[-1][3] == j and runs[-1][4:] == (sign, c):
+                    runs[-1] = (w, runs[-1][1], runs[-1][2], runs[-1][3] + 1, sign, c)
+                else:
+                    runs.append((w, i, j, 1, sign, c))
+            if any(j for _, _, j, _, _, _ in runs):  # (none does today, and a filler has no place for where a run begins in the value)
+                raise SystemExit(f'{key}: a run of a constant\'s bits does not begin at the value\'s lowest bit')
+            all_runs.append(runs)
+        for n, k in enumerate(st['consts']):
             first_except = len(excepts)
             excepts += sorted(k['except'])
             if 'table' in k:  # a shift's amount with no field: each value's words as differences
                 first = len(tables)
+                # (bits a register's number fills, or a later constant's field, are theirs: whatever an amount changes
+                # there is written over)
+                over = list(held)
+                for runs in all_runs[n + 1:]:
+                    for w, i, j, bits, sign, c in runs:
+                        over[w] |= ((1 << bits) - 1) << i
                 for v in range(1, 64):
                     row = k['table'].get(v)
+                    if row is not None:
+                        row = [(w, x & ~over[w]) for w, x in row if x & ~over[w]]
                     tables.append((len(table_rows), len(row) if row is not None else 255))
                     table_rows += row or []
                 consts.append((CLASS_NUMBER[k['cls']], 1, first, 63, first_except, len(k['except'])))
-            else:  # runs of bits: a word's bits i.. are the bits j.. of sign * v + c
-                first, runs = len(fields), []
-                for w, i, j, sign, c in sorted(k['fields']):
-                    if runs and runs[-1][0] == w and runs[-1][1] + runs[-1][3] == i and runs[-1][2] + runs[-1][3] == j and runs[-1][4:] == (sign, c):
-                        runs[-1] = (w, runs[-1][1], runs[-1][2], runs[-1][3] + 1, sign, c)
-                    else:
-                        runs.append((w, i, j, 1, sign, c))
-                if any(j for _, _, j, _, _, _ in runs):  # (none does today, and the file has no place for where a run begins in the value)
-                    raise SystemExit(f'{key}: a run of a constant\'s bits does not begin at the value\'s lowest bit')
-                fields += runs
-                consts.append((CLASS_NUMBER[k['cls']], 0, first, len(runs), first_except, len(k['except'])))
+                amounts.append(n)
+            else:
+                for w, i, j, bits, sign, c in all_runs[n]:
+                    mine[w] &= ~(((1 << bits) - 1) << i)
+                    value = f'k[{n}]' if (sign, c) == (1, 0) else f'({sign} * k[{n}] + {c})'
+                    mask = '' if bits == 32 else f' & 0x{(1 << bits) - 1:x}u'
+                    puts[w].append(f'((uint32_t)(uint64_t){value}{mask}) << {i}' if i else f'((uint32_t)(uint64_t){value}{mask})')
+                consts.append((CLASS_NUMBER[k['cls']], 0, 0, 0, first_except, len(k['except'])))
+            if not n and 'table' not in k and not k['except']:
+                plain = CLASS_NUMBER[k['cls']]  # (its first constant: any value of its class)
+        body = tuple(' | '.join([f'w[{w}]'] + p) for w, p in enumerate(puts)) + tuple(f'stencil_amount(o, s, {n}, k[{n}])' for n in amounts)
+        filler = fillers.setdefault(body, len(fillers))
         alias = [0xFFFF] * 4  # the body to use with the result in operand j's register: this one (0xFFFE), another, or none
         for j, ok in enumerate(st.get('safe', [])):
             alias[j] = 0xFFFE if ok else number.get(st.get('alias', {}).get(j), 0xFFFF)
-        rows.append((len(words), len(st['words']), first_hole, len(holes) - first_hole, first_reloc, len(relocs) - first_reloc,
-                     first_const, len(consts) - first_const, st['n'], alias))
-        words += st['words']
+        rows.append((len(words), len(st['words']), filler, first_reloc, len(relocs) - first_reloc,
+                     first_const, len(consts) - first_const, st['n'], plain, alias))
+        words += mine
     nx = len(LEAVES) + len(single_trees)
     tree_table = [0] * (len(OPS) * nx * nx)
     store_table = [0] * (2 * len(single_trees))
@@ -858,19 +904,29 @@ def write(lib, singles, named, report, out):
             L.append('    ' + ' '.join(f'{x},' for x in items[i:i + per]))
         L.append('};')
     table('uint32_t stencil_words[]', [f'0x{w:08x}' for w in words], 8)
-    table('StencilHole stencil_holes[]', [f'{{{w}, {p}, {role}}}' for w, p, role in holes] or ['{0, 0, 0}'])
-    table('StencilField stencil_fields[]', [f'{{{w}, {i}, {n}, {sign}, {c}}}' for w, i, j, n, sign, c in fields] or ['{0, 0, 0, 0, 0}'], 8)
     table('StencilShift stencil_shifts[]', [f'{{{at}, {n}}}' for at, n in tables] or ['{0, 0}'])
     table('StencilDelta stencil_deltas[]', [f'{{{w}, 0x{x:08x}}}' for w, x in table_rows] or ['{0, 0}'], 8)
     table('uint16_t stencil_excepts[]', excepts or [0], 16)
     table('StencilReloc stencil_relocs[]', [f'{{{w}, {typ}, {target}}}' for w, typ, target in relocs] or ['{0, 0, 0}'])
     table('StencilConst stencil_consts[]', [f'{{{cls}, {how}, {first}, {n}, {fe}, {ne}}}' for cls, how, first, n, fe, ne in consts] or ['{0, 0, 0, 0, 0, 0}'], 6)
-    table('Stencil stencils[]', [f'{{{at}, {n}, {fh}, {nh}, {fr}, {nr}, {fc}, {nc}, {roles}, {{{", ".join(str(a) for a in alias)}}}}}'
-                                 for at, n, fh, nh, fr, nr, fc, nc, roles, alias in rows], 2)
+    table('Stencil stencils[]', [f'{{{at}, {n}, {filler}, {fr}, {nr}, {fc}, {nc}, {operands}, {plain}, {{{", ".join(str(a) for a in alias)}}}}}'
+                                 for at, n, filler, fr, nr, fc, nc, operands, plain, alias in rows], 2)
     table('uint16_t stencil_trees[]', tree_table, 24)
     table('uint16_t stencil_stores[]', store_table, 24)
     table('StencilApart stencil_aparts[]', [f'{{{a}, {v}, {b}}}' for a, v, b in apart_rows] or ['{0, 0, 0}'], 8)
     L.append(f'enum {{ STENCIL_APARTS = {len(apart_rows)} }};')
+    # The fillers: a stencil's words at o, each with its registers' numbers (r: a role's each) and its constants' bits (k).
+    L.append('__attribute__((noinline)) static void stencil_amount(uint32_t *o, const Stencil *s, unsigned k, int64_t amount) { /* (one copy: few stencils have one) */')
+    L.append('    const StencilShift *rows = &stencil_shifts[stencil_consts[s->first_const + k].first + (unsigned)amount - 1];')
+    L.append('    for (unsigned d = 0; d < rows->count; ++d) o[stencil_deltas[rows->first + d].word] ^= stencil_deltas[rows->first + d].flip;')
+    L.append('}')
+    for body, n in fillers.items():
+        L.append(f'static void stencil_fill_{n}(uint32_t *o, const Stencil *s, const uint8_t *r, const int64_t *k) {{')
+        L.append('    const uint32_t *w = &stencil_words[s->at];')
+        L.append('    (void)r, (void)k;')
+        L += [f'    o[{i}] = {line};' if line.startswith('w[') else f'    {line};' for i, line in enumerate(body)]
+        L.append('}')
+    table('StencilFiller stencil_fillers[]', [f'stencil_fill_{n}' for n in fillers.values()], 8)
     Path(out).write_text('\n'.join(L) + '\n')
 
 
@@ -932,7 +988,7 @@ def probe(binary):
         for (n, regs, values), (d, why), line in zip(asks, made, told):
             if d is None:
                 raise SystemExit(f'stencil {n} with {values}: no code of its own to compare with ({why})')
-            want, got = instance(d, regs, []), [int(w, 16) for w in line.split()]
+            want, got = kept_words(d, instance(d, regs, [])), [int(w, 16) for w in line.split()]
             if want != got:
                 wrong += 1
                 print(f'stencil {n} ({order[n]}) regs {regs} consts {values}: the compiler {[f"{w:08x}" for w in want]}, the file {[f"{w:08x}" for w in got]}', file=sys.stderr)
@@ -960,8 +1016,33 @@ def probe(binary):
             apart += len(differ)
             if differ:
                 print(f'stencil {order.index(key)} ({key}): {len(differ)} of {len(pairs)} pairs of constants differ from the compiler, the first {differ[:4]}', file=sys.stderr)
-        print(json.dumps({'stencils': len(order), 'filled': len(asks), 'differ': wrong, 'of_two_constants': len(plan), 'pairs': two, 'pairs_differ': apart}))
-        return wrong + apart
+        # The fillers are code the generator writes (write): each is held to what it was written from. Every stencil with
+        # constants, filled by stencil_put: one constant on every value its hole takes, two on the pairs above.
+        held, lines = [], []
+        for n, key in enumerate(order):
+            st = lib[key]
+            if not st['consts']:
+                continue
+            kinds = [] if 'spec' not in st else kinds_of(st['spec'], None)
+            regs = [5 + 3 * j for j in range(max([role for _, _, role in st['holes']], default=-1) + 1)]
+            ok = lambda k, v: v in k['table'] if 'table' in k else v not in k['except']
+            if len(st['consts']) == 1:
+                lo, hi = CLASSES[st['consts'][0]['cls']]
+                sets = [[v] for v in range(lo, hi + 1) if ok(st['consts'][0], v)]
+            else:
+                sets = next((pairs for k, _, _, pairs in plan if k == key), [])
+            held += [(n, st, regs, v) for v in sets]
+            lines += [f'{n} {len(regs)} {" ".join(map(str, regs))} {len(v)} {" ".join(map(str, v))}' for v in sets]
+        told = subprocess.run([binary], input='\n'.join(lines) + '\n', capture_output=True, text=True, check=True).stdout.split('\n')
+        unlike = 0
+        for (n, st, regs, v), line in zip(held, told):
+            if kept_words(st, instance(st, regs, v)) != [int(w, 16) for w in line.split()]:
+                unlike += 1
+                if unlike <= 8:
+                    print(f'stencil {n} ({order[n]}) regs {regs} consts {v}: its filler {line}, its holes {[f"{w:08x}" for w in kept_words(st, instance(st, regs, v))]}', file=sys.stderr)
+        print(json.dumps({'stencils': len(order), 'filled': len(asks), 'differ': wrong, 'of_two_constants': len(plan), 'pairs': two, 'pairs_differ': apart,
+                          'fillers_held': len(held), 'fillers_differ': unlike}))
+        return wrong + apart + unlike
 
 
 if __name__ == '__main__':

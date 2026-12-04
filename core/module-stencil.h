@@ -2,8 +2,8 @@
 #define PURE_MODULE_STENCIL_H
 /* The emitter's stencils (core/stencils-aarch64.inc, made by tools/stencils.py when Pure is built, kept in the
  * repository): machine code the C compiler made of what an instruction means (core/module-ops.h), with the places found
- * where a register's number or a constant's bits go. The emitter copies a stencil's words and fills its holes; it
- * knows no instruction's encoding. Not a public interface. AArch64.
+ * where a register's number or a constant's bits go. The emitter has a stencil's words written with its holes filled;
+ * it knows no instruction's encoding. Not a public interface. AArch64.
  *
  * A stencil's operands and its result are roles (0.. its operands in the order its C reads them, then its result): a
  * hole is a field of five bits of a word that holds a role's register (an i64's, x, or a number's, d: which is the
@@ -13,8 +13,13 @@
  * words' change for each amount. A constant a hole does not take (the compiler treats it apart) is among its exceptions: the
  * stencil for that very constant is in stencil_aparts, or there is none and the constant goes in a register.
  *
- * Its words end where what follows begins (the branch to it is left out). The other ways out are relocations: a word
- * that branches (B, B.cond or CBZ, TBZ) to the loop's or the branch's other way (STENCIL_HEAD), to where the work ran
+ * The words are kept with 0 in every hole, and what fills them is code too: a stencil's filler (stencil_fillers), a
+ * function the generator writes of where the stencil's holes are (stencils whose holes are the same share one). No
+ * table of holes is read as a stencil is placed. A filler is held to the holes it was written from on every value a
+ * one-constant hole takes (make stencils-verify).
+ *
+ * Its words end where what follows begins (the branch to it is left out; a branch to it from within is kept filled
+ * in: how far that is, is the stencil's own length). The other ways out are relocations: a word that branches (B, B.cond or CBZ, TBZ) to the loop's or the branch's other way (STENCIL_HEAD), to where the work ran
  * out (STENCIL_FAIL: the registers as they were), or to a fault's exit (STENCIL_LOSE + 16 * site + kind: site which of
  * the stencil's operations, 0 and 1 its operands', 2 its own; kind the PureFault; nothing kept).
  *
@@ -22,28 +27,27 @@
  * body, or STENCIL_NONE (the result goes to a register of its own and is moved). */
 #include <stdint.h>
 
-typedef struct { uint8_t word, shift, role; } StencilHole;
-typedef struct { uint8_t word, bit, count; int8_t sign, add; } StencilField;
 typedef struct { uint16_t first; uint8_t count; } StencilShift; /* an amount's rows of stencil_deltas (count 255: not this amount) */
 typedef struct { uint8_t word; uint32_t flip; } StencilDelta;
 typedef struct { uint8_t word, type, target; } StencilReloc;
-typedef struct { uint8_t cls, table; uint16_t first, count, first_except, excepts; } StencilConst;
+typedef struct { uint8_t cls, table; uint16_t first, count, first_except, excepts; } StencilConst; /* (first, count: its amounts' rows, where table) */
 typedef struct {
     uint32_t at;
     uint8_t words;
-    uint16_t first_hole;
-    uint8_t holes;
+    uint16_t filler;
     uint16_t first_reloc;
     uint8_t relocs;
     uint16_t first_const;
     uint8_t consts, operands;
+    uint8_t plain; /* its first constant's class where the hole takes every value of the class (0: ask stencil_takes) */
     uint16_t alias[4];
 } Stencil;
+typedef void (*StencilFiller)(uint32_t *out, const Stencil *s, const uint8_t *registers, const int64_t *constants);
 typedef struct { uint16_t stencil, value, apart; } StencilApart;
 
 enum { STENCIL_SHIFT = 1, STENCIL_SMALL, STENCIL_SLOT, STENCIL_SET };
 enum { STENCIL_B26, STENCIL_B19, STENCIL_B14, STENCIL_CALL };              /* a relocation's type: the branch's field */
-enum { STENCIL_NEXT, STENCIL_HEAD, STENCIL_FAIL, STENCIL_CALLEE, STENCIL_LOSE = 16 }; /* and what it goes to */
+enum { STENCIL_HEAD = 1, STENCIL_FAIL, STENCIL_CALLEE, STENCIL_LOSE = 16 }; /* and what it goes to */
 enum { STENCIL_ITSELF = 0xFFFE, STENCIL_NONE = 0xFFFF };
 /* An exit that is no fault (in the place of a fault's kind): what the stencil leaves to the executor's step. */
 enum { STENCIL_OTHER = 15 };
@@ -64,9 +68,10 @@ static inline unsigned stencil_of(unsigned op, unsigned left, unsigned right) {
 
 /* Whether a stencil's constant hole takes value. */
 static inline int stencil_takes(const Stencil *s, unsigned hole, int64_t value) {
-    static const int64_t most[] = {0, 63, 4095, 4095, 65535};
+    static const uint16_t least[] = {0, 1, 1, 0, 0}, span[] = {0, 62, 4094, 4095, 65535}; /* (a class's values: least .. least + span) */
+    if (!hole && s->plain) return (uint64_t)value - least[s->plain] <= span[s->plain];
     const StencilConst *c = &stencil_consts[s->first_const + hole];
-    if (value < (c->cls == STENCIL_SHIFT || c->cls == STENCIL_SMALL) || value > most[c->cls]) return 0;
+    if ((uint64_t)value - least[c->cls] > span[c->cls]) return 0;
     for (unsigned k = 0; k < c->excepts; ++k)
         if (stencil_excepts[c->first_except + k] == value) return 0;
     return !c->table || stencil_shifts[c->first + (unsigned)value - 1].count != 255;
@@ -75,25 +80,7 @@ static inline int stencil_takes(const Stencil *s, unsigned hole, int64_t value) 
 /* A stencil's words at out, its registers and constants filled in (each constant one its hole takes). How many words. */
 static inline unsigned stencil_put(uint32_t *out, unsigned stencil, const uint8_t *registers, const int64_t *constants) {
     const Stencil *s = &stencils[stencil];
-    for (unsigned w = 0; w < s->words; ++w) out[w] = stencil_words[s->at + w];
-    for (unsigned k = 0; k < s->consts; ++k) {
-        const StencilConst *c = &stencil_consts[s->first_const + k];
-        if (c->table) {
-            const StencilShift *rows = &stencil_shifts[c->first + (unsigned)constants[k] - 1];
-            for (unsigned d = 0; d < rows->count; ++d) out[stencil_deltas[rows->first + d].word] ^= stencil_deltas[rows->first + d].flip;
-            continue;
-        }
-        for (unsigned f = 0; f < c->count; ++f) {
-            const StencilField *field = &stencil_fields[c->first + f];
-            uint64_t v = (uint64_t)(field->sign * constants[k] + field->add);
-            uint32_t mask = (field->count == 32 ? 0 : (uint32_t)1 << field->count) - 1;
-            out[field->word] = (out[field->word] & ~(mask << field->bit)) | ((uint32_t)v & mask) << field->bit;
-        }
-    }
-    for (unsigned h = 0; h < s->holes; ++h) {
-        const StencilHole *hole = &stencil_holes[s->first_hole + h];
-        out[hole->word] = (out[hole->word] & ~((uint32_t)31 << hole->shift)) | (uint32_t)registers[hole->role] << hole->shift;
-    }
+    stencil_fillers[s->filler](out, s, registers, constants);
     return s->words;
 }
 #endif

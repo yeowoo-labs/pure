@@ -125,7 +125,7 @@ typedef struct {
     uint16_t lent_x, lent_d; /* its registers: not among those a value may take */
     Open *open;           /* the loops open in the walk: the module's nesting of them at most */
     uint32_t (*where)[2]; /* each instruction's block and loop as it was given code (0: none yet) */
-    uint32_t *sites;      /* where the code after a CALL is: the label, by the instruction after it (0: none) */
+    uint32_t *sites;      /* where the code after a CALL is: its word, by the instruction after it (0: none) */
     uint8_t *joins;       /* the instructions a branch goes to */
     uint32_t blocks, loops; /* serials */
     uint32_t leave, lost, veneer[VENEERS];
@@ -147,8 +147,8 @@ static bool room_for(void **array, size_t *room, size_t need, size_t size) {
     return true;
 }
 
-static void put(Emit *e, uint32_t word) {
-    if (e->failed || (e->count == e->room && !room_for((void **)&e->words, &e->room, e->count + 1, sizeof(*e->words)))) {
+static inline void put(Emit *e, uint32_t word) {
+    if (__builtin_expect(e->count == e->room, 0) && !room_for((void **)&e->words, &e->room, e->count + 1, sizeof(*e->words))) {
         e->failed = true;
         return;
     }
@@ -235,37 +235,46 @@ static void put_exits(Emit *e, bool over) {
     e->exit_count = 0;
 }
 
-/* A stencil's words with its registers and constants (one its hole takes each: whoever asks has looked, by taking), its
- * ways out fixed: head where its other way goes (a branch's), pc the instruction whose faults its exits are. */
-static void place(Emit *e, unsigned stencil, const uint8_t *registers, const int64_t *constants, uint32_t head, uint32_t pc) {
-    const Stencil *s = &stencils[stencil];
-    if (e->failed || (e->count + s->words > e->room && !room_for((void **)&e->words, &e->room, e->count + s->words, sizeof(*e->words)))) {
+/* A stencil placed that has ways out, or that the words have no room for yet: the room, then each way out fixed (head
+ * where its other way goes, a branch's; pc the instruction whose faults its exits are; its branches to what follows it
+ * are filled in the words the library keeps), then its words. Apart from place, which then keeps no register: most
+ * stencils placed have no way out. */
+__attribute__((noinline)) static void place_out(Emit *e, const Stencil *s, const uint8_t *registers, const int64_t *constants, uint32_t head, uint32_t pc) {
+    if (e->room - e->count < s->words && !room_for((void **)&e->words, &e->room, e->count + s->words, sizeof(*e->words))) {
         e->failed = true;
         return;
     }
     size_t at = e->count;
-    uint32_t next = 0;
-    e->count += stencil_put(e->words + at, stencil, registers, constants);
+    e->count += s->words;
     for (unsigned r = 0; r < s->relocs; ++r) {
         const StencilReloc *reloc = &stencil_relocs[s->first_reloc + r];
         uint32_t to;
-        if (reloc->target == STENCIL_NEXT) {
-            if (!next) next = new_label(e);
-            to = next;
-        } else if (reloc->target == STENCIL_HEAD) to = head;
+        if (reloc->target == STENCIL_HEAD) to = head;
         else if (reloc->target >= STENCIL_LOSE && (reloc->target - STENCIL_LOSE) >> 4 == 2)
             to = (reloc->target & 15) == STENCIL_OTHER ? head : exit_to(e, pc, reloc->target & 15); /* (what it leaves to a step: head) */
         else { e->failed = true; return; } /* (a call, the work's exit, an operand's fault: none is asked for yet) */
         fix(e, at + reloc->word, to, reloc->type);
     }
-    if (next) bind(e, next);
+    stencil_fillers[s->filler](e->words + at, s, registers, constants);
+}
+
+/* A stencil's words with its registers and constants (one its hole takes each: whoever asks has looked, by taking), its
+ * ways out fixed. */
+static void place(Emit *e, unsigned stencil, const uint8_t *registers, const int64_t *constants, uint32_t head, uint32_t pc) {
+    const Stencil *s = &stencils[stencil];
+    if (s->relocs || e->room - e->count < s->words) {
+        place_out(e, s, registers, constants, head, pc);
+        return;
+    }
+    e->count += s->words;
+    stencil_fillers[s->filler](e->words + e->count - s->words, s, registers, constants);
 }
 
 /* The stencil that takes value in its one constant hole: the stencil itself, the one made for that very constant, or
  * STENCIL_NONE. *written: the constant is written into it (it takes none). */
-static unsigned taking(unsigned stencil, int64_t value, bool *written) {
+static inline unsigned taking(unsigned stencil, int64_t value, bool *written) {
     *written = false;
-    if (stencil_takes(&stencils[stencil], 0, value)) return stencil;
+    if (__builtin_expect(stencil_takes(&stencils[stencil], 0, value), 1)) return stencil;
     for (unsigned k = 0; k < STENCIL_APARTS; ++k)
         if (stencil_aparts[k].stencil == stencil && stencil_aparts[k].value == value) {
             *written = true;
@@ -287,6 +296,10 @@ static void set_bits(Emit *e, unsigned reg, int64_t bits) {
     static const unsigned set[] = {ST_SET, ST_SET_16, ST_SET_32, ST_SET_48}, keep[] = {ST_KEEP_0, ST_KEEP_16, ST_KEEP_32, ST_KEEP_48};
     uint8_t registers[2] = {(uint8_t)reg, (uint8_t)reg};
     bool first = true;
+    if ((uint64_t)bits < 65536) { /* (what the loop below comes to for them, said at once) */
+        place_with(e, ST_SET, registers, bits, 0);
+        return;
+    }
     for (unsigned k = 0; k < 4; ++k) {
         int64_t part = (int64_t)((uint64_t)bits >> (16 * k) & 0xFFFF);
         if (!part && (k < 3 || !first)) continue; /* (all 0: the last place sets it) */
@@ -1203,11 +1216,10 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
             leave_unless_next(e);
             branch(e, B, m->function[op->arg].code.start);
             /* Where its RETURN comes back: the frame's stack and locals are the caller's again, then what follows. */
-            uint32_t site = new_label(e), on = label_to(open, depth, end, done, pc + 1);
-            bind(e, site);
+            uint32_t on = label_to(open, depth, end, done, pc + 1);
+            e->sites[pc + 1] = (uint32_t)e->count;
             read_frame(e, false);
             if (on != pc + 1) branch(e, B, on);
-            e->sites[pc + 1] = site + 1; /* (+1: 0 is none) */
             apart = true;
             break;
         }
@@ -1282,8 +1294,10 @@ struct PureJit *pure_emit_make(const PureModule *m) {
     };
     Emit *e = calloc(1, sizeof(*e));
     struct PureJit *jit = calloc(1, sizeof(*jit));
-    struct { uint32_t word, length; } *entries = calloc((size_t)m->code_count + 1, sizeof(*entries)); /* a block's entry by its start (length 0: none) */
-    bool ok = e && jit && entries;
+    struct { uint32_t start, word, length; } *entries = NULL; /* each block run enters: where it starts, its code, its length */
+    size_t entry_count = 0;
+    uint32_t folds = 0, first_fold = 0, last_fold = 0;
+    bool ok = e && jit;
     if (ok) {
         e->m = m;
         e->open = malloc(((size_t)m->nesting + 1) * sizeof(*e->open));
@@ -1296,23 +1310,30 @@ struct PureJit *pure_emit_make(const PureModule *m) {
     }
     if (ok) {
         for (size_t i = 0; i < e->label_count; ++i) e->labels[i] = -1;
-        for (uint32_t pc = 0; pc < m->code_count; ++pc) /* where two ways meet: a branch's target */
-            if ((m->code[pc].op == PURE_OP_JZ || m->code[pc].op == PURE_OP_JMP) && m->code[pc].arg <= m->code_count) e->joins[m->code[pc].arg] = 1;
+        for (uint32_t pc = 0; pc < m->code_count; ++pc) { /* where two ways meet: a branch's target; and the folds with a block */
+            unsigned op = m->code[pc].op;
+            if ((op == PURE_OP_JZ || op == PURE_OP_JMP) && m->code[pc].arg <= m->code_count) e->joins[m->code[pc].arg] = 1;
+            else if (op == PURE_OP_FOLD && m->code[pc].arg >> 16) first_fold = folds++ ? first_fold : pc, last_fold = pc;
+        }
+        entries = malloc(((size_t)m->handlers + m->views + folds + 1) * sizeof(*entries));
+        ok = entries != NULL;
+    }
+    if (ok) {
         e->leave = new_label(e), e->lost = new_label(e);
         for (unsigned v = 0; v < VENEERS; ++v) e->veneer[v] = new_label(e);
         /* The handlers' blocks, the views', the folds' (wherever a FOLD is), each entered by run; then the functions'. */
         for (uint32_t k = 0; k < m->handlers + m->views; ++k) {
             PureBlock block = k < m->handlers ? m->handler[k].code : m->view_code[k - m->handlers];
             if (!block.length) continue;
-            entries[block.start].word = (uint32_t)e->count, entries[block.start].length = block.length;
+            entries[entry_count].start = block.start, entries[entry_count].word = (uint32_t)e->count, entries[entry_count++].length = block.length;
             emit_entry(e, block);
         }
-        for (uint32_t pc = 0; pc < m->code_count; ++pc) {
+        for (uint32_t pc = first_fold; folds && pc <= last_fold; ++pc) {
             if (m->code[pc].op != PURE_OP_FOLD || !(m->code[pc].arg >> 16)) continue;
             PureBlock block = {pc + 1, m->code[pc].arg >> 16};
             if (block.length > m->code_count - block.start) e->failed = true;
             if (e->failed) break;
-            entries[block.start].word = (uint32_t)e->count, entries[block.start].length = block.length;
+            entries[entry_count].start = block.start, entries[entry_count].word = (uint32_t)e->count, entries[entry_count++].length = block.length;
             emit_entry(e, block);
         }
         for (uint32_t f = 0; f < m->functions; ++f) emit_block(e, m->function[f].code, true);
@@ -1358,11 +1379,6 @@ struct PureJit *pure_emit_make(const PureModule *m) {
             else if (f->kind == STENCIL_B14) e->words[f->at] |= ((uint32_t)offset & 0x3FFF) << 5;
             else e->words[f->at] |= (uint32_t)offset & 0x3FFFFFF;
         }
-        for (uint32_t pc = 0; pc <= m->code_count + 1 && !e->failed; ++pc) /* a label's word, in the sites' place */
-            if (e->sites[pc]) {
-                if (e->labels[e->sites[pc] - 1] < 0) e->failed = true;
-                else e->sites[pc] = (uint32_t)e->labels[e->sites[pc] - 1];
-            }
         ok = !e->failed;
     }
     /* The code, then the sites, in one mapping: written, then to be run and read only. */
@@ -1378,10 +1394,10 @@ struct PureJit *pure_emit_make(const PureModule *m) {
             jit->sites = (const uint32_t *)((unsigned char *)memory + code_bytes);
             __builtin___clear_cache((char *)memory, (char *)memory + code_bytes);
             if (mprotect(memory, jit->size, PROT_READ | PROT_EXEC)) ok = false;
-            for (uint32_t start = 0; ok && start < m->code_count; ++start)
-                if (entries[start].length)
-                    jit->by_start[start] = (struct PureEntry){entries[start].length,
-                                                              (PureCompiled)((uintptr_t)jit->memory + entries[start].word * sizeof(uint32_t))};
+            for (size_t k = 0; ok && k < entry_count; ++k)
+                if (entries[k].start < m->code_count)
+                    jit->by_start[entries[k].start] = (struct PureEntry){entries[k].length,
+                                                                         (PureCompiled)((uintptr_t)jit->memory + entries[k].word * sizeof(uint32_t))};
         } else
             ok = false;
     } else
