@@ -15,6 +15,15 @@
 #define PURE_COLD
 #endif
 
+/* Functions put in a section of their own, so that the functions before and after them lie where they lay without
+ * them. A section named so is an ELF object's: elsewhere (Mach-O names a segment too and refuses this name) they lie
+ * where the compiler puts them. */
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__ELF__)
+#define PURE_APART(name) __attribute__((section(name)))
+#else
+#define PURE_APART(name)
+#endif
+
 /* The secret the runtime's tables of keys hash with (the keys of a list,
  * a HASHED list's slots, a fold's distinct values and groups, a batch's
  * keys): random, drawn from the system once a process before anything runs,

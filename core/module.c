@@ -7483,7 +7483,7 @@ static int step_of_kind(Frame *frame, uint32_t pc, unsigned kind) {
 #else
 /* (In a section of their own: the executor's functions lie in theirs where they lay before these were.) */
 #define STEP_AS(NAME) \
-    __attribute__((section(".text.pure_steps"))) static int step_as_##NAME(Frame *frame, uint32_t pc) { \
+    PURE_APART(".text.pure_steps") static int step_as_##NAME(Frame *frame, uint32_t pc) { \
         const PureOp *op = &frame->m->code[pc]; \
         uint32_t next; \
         if (op->op != PURE_OP_##NAME) __builtin_unreachable(); \
@@ -7504,7 +7504,7 @@ static int step_of_kind(Frame *frame, uint32_t pc, unsigned kind) {
     X(BUFFER_DROP)
 STEPS_AS(STEP_AS)
 #define STEP_ENTRY(NAME) [PURE_OP_##NAME] = step_as_##NAME,
-__attribute__((section(".text.pure_steps"))) PureStepped pure_step_as(unsigned op) {
+PURE_APART(".text.pure_steps") PureStepped pure_step_as(unsigned op) {
     static const PureStepped as[PURE_OP_STEPS] = {STEPS_AS(STEP_ENTRY)};
     return op < PURE_OP_STEPS && as[op] ? as[op] : pure_run_step;
 }
