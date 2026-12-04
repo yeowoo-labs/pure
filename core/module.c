@@ -717,6 +717,7 @@ KNOWN_APART static void known_made(Knowing *know, const PureModule *m, uint32_t 
 KNOWN_APART static void known_step(Knowing *know, const PureModule *m, uint32_t pc, uint32_t run, int height) {
     const PureOp *op = &m->code[pc];
     unsigned kind = op->op, to = (unsigned)height - (m->pushed[pc] != 0); /* where its value lies if it left one: what it took lay from there up */
+    if (kind == PURE_OP_CALL) to = (unsigned)height - m->function[op->arg].results; /* (its results are noted as no one value: they lie where its arguments began) */
     uint64_t slots = know->run == run ? know->slots : 0; /* (held in another run: not here) */
     know->run = run;
     if (kind == PURE_OP_CONST) {

@@ -8934,11 +8934,45 @@ static void known_constants(void) {
         for (uint32_t pc = 0; pc < failing[k].at; ++pc) CHECK(pure_known_is(&module_b, pc)); /* (its operands are constants) */
         pure_module_release(&module_b);
     }
+    /* A call's results are no constants, whatever its arguments were: they lie where the arguments began, and what was
+     * held there is held no more. n = twice(1.5) + twice(2.5); i = 7 + less(10, 3) * 2 */
+    {
+        static const S nums[] = {{"n", 0}};
+        static const T others[] = {{"i", PURE_STATE_I64, 0}};
+        static const I inputs[] = {KEY("go", "KeyG")};
+        const KnownAt called[] = {
+            {{C, 0, 2}, NUMBER(2)}, {{MUL, 0, 0}, NOT_KNOWN}, {{PURE_OP_RETURN, 0, 0}, NOT_KNOWN}, /* 0 twice(x) = x * 2 */
+            {{ISUB, 0, 0}, NOT_KNOWN}, {{PURE_OP_RETURN, 1, 0}, NOT_KNOWN},                         /* 3 less(a, b) = a - b */
+            {{C, 0, 1.5}, NUMBER(1.5)}, {{PURE_OP_CALL, 0, 0}, NOT_KNOWN}, {{C, 0, 2.5}, NUMBER(2.5)}, {{PURE_OP_CALL, 0, 0}, NOT_KNOWN},
+            {{ADD, 0, 0}, NOT_KNOWN}, {{ST, N, 0}, NOT_KNOWN},
+            {IC(7), I64(7)}, {IC(10), I64(10)}, {IC(3), I64(3)}, {{PURE_OP_CALL, 1, 0}, NOT_KNOWN}, {IC(2), I64(2)}, {{IMUL, 0, 0}, NOT_KNOWN},
+            {{IADD, 0, 0}, NOT_KNOWN}, {{ST, IV, 0}, NOT_KNOWN},
+        };
+        static const FN fns[] = {{0, 3, 1, 1, {0, 0}, {0}}, {3, 2, 2, 1, {FN_I64, FN_I64, FN_I64}, {0}}};
+        static const H handlers[] = {{1, 5, 14}};
+        O call_code[LEN(called)];
+        for (size_t i = 0; i < LEN(called); ++i) call_code[i] = called[i].op;
+        Spec spec = {nums, 1, inputs, 1, NULL, 0, handlers, 1, call_code, LEN(call_code), NULL, 0, others, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0};
+        if (load_functions(spec, fns, LEN(fns), &module_b) != PURE_OK) { fprintf(stderr, "%s\n", error); abort(); }
+        for (uint32_t pc = 0; pc < LEN(called); ++pc) {
+            int64_t bits = called[pc].i64;
+            if (!called[pc].integer) memcpy(&bits, &called[pc].number, sizeof(bits));
+            if (pure_known_is(&module_b, pc) != WANTED(called[pc]) || (WANTED(called[pc]) && pure_known(&module_b, pc) != bits)) {
+                fprintf(stderr, "after a call, instruction %u: known %u, constant %lld\n", (unsigned)pc, (unsigned)pure_known_is(&module_b, pc),
+                        pure_known_is(&module_b, pc) ? (long long)pure_known(&module_b, pc) : 0LL);
+                abort();
+            }
+        }
+        PureApp app;
+        CHECK(pure_app_start(&app, &module_b, (PureData){0}) == PURE_OK && press(&app, 0) == PURE_OK && app.values[N].num == 8 && app.values[IV].i64 == 21);
+        pure_app_stop(&app);
+        pure_module_release(&module_b);
+    }
 #undef NUMBER
 #undef I64
 #undef NOT_KNOWN
 #undef WANTED
-    puts("{\"verifier\":\"known-constants-copies-meanings-straight-runs-loops-failing\"}");
+    puts("{\"verifier\":\"known-constants-copies-meanings-straight-runs-loops-failing-calls\"}");
 }
 
 /* The step of each kind of instruction (pure_step_as: what the emitted code calls where an instruction has no code of its
