@@ -651,6 +651,9 @@ def shapes():
         'ROUND_NUM': spec('store', ('raw', 'loop->slot->num = loop->low.num + (double)loop->k', ('x',), (), 'Loop *loop = (Loop *)p0;')),
         'ROUND_I64': spec('store', ('raw', 'loop->slot->i64 = (int64_t)((uint64_t)loop->low.i64 + loop->k)', ('x',), (), 'Loop *loop = (Loop *)p0;')),
         'LOOP_DONE': spec('store', ('raw', '(frame->end = loop->outer, --frame->depth)', ('x', 'x'), (), 'Frame *frame = (Frame *)p0; const Loop *loop = (const Loop *)p1;')),
+        # the loop's value where its local is a register's (the emitter keeps it there through the loop's block)
+        'ROUND_NUM_IN': spec('set', ('raw', '((const Loop *)p0)->low.num + (double)((const Loop *)p0)->k', ('x',)), out='d'),
+        'ROUND_I64_IN': spec('set', ('raw', '(i64)((uint64_t)((const Loop *)p0)->low.i64 + ((const Loop *)p0)->k)', ('x',))),
     }
     for name, sym in (('ADD', '+'), ('SUB', '-'), ('MUL', '*'), ('DIV', '/'), ('MIN', 'min'), ('MAX', 'max'), ('LT', '<'), ('LE', '<='),
                       ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!='), ('AND', 'and'), ('OR', 'or')):

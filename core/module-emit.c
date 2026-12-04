@@ -62,6 +62,9 @@
 enum { X_FRAME = 19, X_HOW = 20, X_STACK = 21, X_LOCALS = 22, X_VALUES = 23, X_LISTS = 24, X_APP = 25, X_BUDGET = 26, X_TEMP = 15 };
 enum { FRAME_BYTES = 112, TOP_AT = 96 };
 static const uint16_t X_POOL = 0x7EFF, D_POOL = 0x00FF; /* x0-x7, x9-x14; d0-d7 */
+/* How many of them a loop's block may keep locals in: the values have the rest, and an instruction holds at most four of
+ * a kind at once (the three registers a stencil of operations reads at most, and its result's). */
+enum { KEPT_X = 10, KEPT_D = 4 };
 
 enum { V_LOOP, V_EACH, V_ITERATE, V_BREAK, V_OPEN, V_CALL, V_RETURN, V_UNWIND, V_NOTED, VENEERS };
 
@@ -69,12 +72,27 @@ typedef struct { uint32_t at, label; uint8_t kind; } Fix; /* a branch at a word,
 typedef struct { uint32_t pc, to, block, loop, limit; } Jump; /* a branch seen: where it is and goes, the block and loop it is in, where that ends */
 /* A loop open in the walk: its block's end, its labels; its LOOP's place, what a round counts, and whether its rounds
  * are the code's own (a count's, of a kind the stencils take: an i64's or a number's). */
-typedef struct { uint32_t end, serial, body, iterate, after, pc, amount; bool own, integer; } Open;
+typedef struct { uint32_t end, serial, body, iterate, after, pc, amount, kept; bool own, integer; } Open; /* (kept: its Kept + 1, or 0) */
 typedef struct { uint32_t pc, label; uint8_t kind; } Exit; /* a fault's way out: the instruction, the fault */
-/* A value of the stack: in its slot, a constant (its bits), or a register. kind: what the verifier noted it is
- * (STACK_; 0: not known here, as past a place two ways meet). */
-typedef struct { uint8_t where, reg, kind; uint16_t owner; int64_t bits; } Value; /* (owner: an index's list) */
-enum { IN_SLOT, IN_CONST, IN_X, IN_D };
+/* A value of the stack: in its slot, a constant (its bits), a register, or an operation on i64s not yet made (IN_OP:
+ * op, a stencil of one operation that has no fault; its operands' registers reg and other, and of them those that are
+ * this value's own, own's bits 0 and 1: the others are kept locals'; its constant, bits). kind: what the verifier noted
+ * it is (STACK_; 0: not known here, as past a place two ways meet). */
+typedef struct {
+    uint8_t where, reg, kind, local;
+    union {
+        uint16_t owner; /* (an index's list) */
+        struct { uint8_t other, own; };
+    };
+    uint8_t op;
+    int64_t bits;
+} Value;
+enum { IN_SLOT, IN_CONST, IN_X, IN_D, IN_OP };
+/* The locals a loop's block keeps in registers while it runs (its LOOP's local among them): which, which of them in a
+ * d register (a number's, a bool's, an index's), which the block writes (those are written to memory where the block is
+ * left: memory is where a local is read outside it), and each one's register. A value of the stack may be such a
+ * local's as it is read there (Value.local: the local + 1): the register is the local's, not the value's. */
+typedef struct { uint64_t all, d, set; uint8_t reg[PURE_MODULE_LOCALS]; } Kept;
 /* What a stencil does not do itself and leaves to a step (a buffer's item where the list is not held as one): the
  * step's code, out of the way, written where the block's exits are. The stack as it was where the instruction began,
  * what the step takes off it, and the register its result is wanted in. */
@@ -85,6 +103,7 @@ typedef struct {
     int synced;
     bool result, result_d;
     uint8_t result_reg;
+    uint32_t kept; /* the locals kept in registers there (+ 1) */
 } Slow;
 typedef struct {
     const PureModule *m;
@@ -100,6 +119,10 @@ typedef struct {
     size_t exit_count, exit_room, exit_from; /* (exit_from: the word of the first branch to one of them) */
     Slow *slows; /* and the steps its stencils left to be written */
     size_t slow_count, slow_room;
+    Kept *kepts;  /* each loop's locals kept in registers, of the loops that keep any */
+    size_t kept_count, kept_room;
+    uint32_t keeping, kept_end; /* the one in force where the emitter stands (+ 1; 0: none), and where its block ends */
+    uint16_t lent_x, lent_d; /* its registers: not among those a value may take */
     Open *open;           /* the loops open in the walk: the module's nesting of them at most */
     uint32_t (*where)[2]; /* each instruction's block and loop as it was given code (0: none yet) */
     uint32_t *sites;      /* where the code after a CALL is: the label, by the instruction after it (0: none) */
@@ -284,14 +307,55 @@ static void set_bits(Emit *e, unsigned reg, int64_t bits) {
 static int64_t slot_at(unsigned slot) { return (int64_t)(slot * (sizeof(Slot) / 8)); }
 
 static void free_value(Emit *e, const Value *v) {
+    if (v->where == IN_OP) { /* (an operation not made: its operands' registers that are its own) */
+        if (v->own & 1) e->used_x &= (uint16_t)~(1u << v->reg);
+        if (v->own & 2) e->used_x &= (uint16_t)~(1u << v->other);
+        return;
+    }
+    if (v->local) return; /* (a local's register stays the local's) */
     if (v->where == IN_X) e->used_x &= (uint16_t)~(1u << v->reg);
     if (v->where == IN_D) e->used_d &= (uint16_t)~(1u << v->reg);
+}
+
+static unsigned take(Emit *e, bool d);
+
+/* Whether a stencil is an operation a value may be without being made: one operation, no fault (it may be made later,
+ * or within another's stencil, or never), and its result may be in any operand's register. */
+static bool waits(unsigned stencil) {
+    const Stencil *s = &stencils[stencil];
+    return stencil < STENCIL_SINGLES && !s->relocs && s->alias[0] == STENCIL_ITSELF && (s->operands < 2 || s->alias[1] == STENCIL_ITSELF);
+}
+
+/* An operation not yet made, made: its stencil placed, the result in the register `to`, or (to < 0) in an operand's
+ * register that is the value's own, or in one taken. */
+static void ripen(Emit *e, Value *v, int to) {
+    const Stencil *s = &stencils[v->op];
+    uint8_t registers[3] = {v->reg, v->other, 0};
+    unsigned own = v->own;
+    if (to < 0) {
+        if (own & 1) to = v->reg, own &= ~1u;
+        else if (own & 2) to = v->other, own &= ~2u;
+        else to = (int)take(e, false);
+    }
+    registers[s->operands] = (uint8_t)to;
+    place(e, v->op, registers, s->consts ? &v->bits : NULL, 0, 0);
+    if (own & 1) e->used_x &= (uint16_t)~(1u << v->reg);
+    if (own & 2) e->used_x &= (uint16_t)~(1u << v->other);
+    v->where = IN_X, v->reg = (uint8_t)to, v->owner = 0;
+}
+
+/* Every operation not yet made on the stack, made: before a stencil that leaves a step to be written (the step's code
+ * writes the values to their slots from registers, and reads them back). */
+static void ripen_all(Emit *e) {
+    for (unsigned slot = 0; slot < e->height; ++slot)
+        if (e->stack[slot].where == IN_OP) ripen(e, &e->stack[slot], -1);
 }
 
 /* A value's 8 bytes written to a slot (a number's as an i64's), and an index's list beside them, as the executor
  * keeps the two. */
 static void store_value(Emit *e, const Value *v, unsigned slot) {
     if (v->where == IN_SLOT) return;
+    if (v->where == IN_OP) { e->failed = true; return; } /* (made before it is stored: to_slot, ripen_all) */
     uint8_t registers[2] = {X_STACK, v->reg};
     if (v->where == IN_CONST) {
         set_bits(e, X_TEMP, v->bits);
@@ -308,15 +372,17 @@ static void store_value(Emit *e, const Value *v, unsigned slot) {
 /* A value written to its slot, its register free. */
 static void to_slot(Emit *e, unsigned slot) {
     Value *v = &e->stack[slot];
+    if (v->where == IN_OP) ripen(e, v, X_TEMP); /* (made in the emitter's register: it is stored at once) */
     store_value(e, v, slot);
     free_value(e, v);
-    v->where = IN_SLOT;
+    v->where = IN_SLOT, v->local = 0;
 }
 
 /* A register of a kind (x, or d) that holds no value: one of the pool, or the register of the lowest value that may be
  * given up, that value written to its slot. */
 static unsigned take(Emit *e, bool d) {
-    uint16_t *used = d ? &e->used_d : &e->used_x, pool = d ? D_POOL : X_POOL, held = d ? e->held_d : e->held_x;
+    uint16_t *used = d ? &e->used_d : &e->used_x, held = d ? e->held_d : e->held_x;
+    uint16_t pool = (uint16_t)((d ? D_POOL : X_POOL) & ~(d ? e->lent_d : e->lent_x));
     for (unsigned r = 0; r < 16; ++r)
         if (pool >> r & 1 && !(*used >> r & 1)) {
             *used |= (uint16_t)(1u << r);
@@ -324,12 +390,20 @@ static unsigned take(Emit *e, bool d) {
         }
     for (unsigned slot = 0; slot < e->height; ++slot) {
         Value *v = &e->stack[slot];
-        if (v->where == (d ? IN_D : IN_X) && !(held >> v->reg & 1)) {
+        if (v->where == (d ? IN_D : IN_X) && !v->local && !(held >> v->reg & 1)) {
             unsigned r = v->reg;
             to_slot(e, slot);
             *used |= (uint16_t)(1u << r);
             return r;
         }
+    }
+    for (unsigned slot = 0; slot < e->height && !d; ++slot) { /* (or an operation not made that holds registers: made, to its slot) */
+        Value *v = &e->stack[slot];
+        if (v->where != IN_OP || !v->own || (v->own & 1 && held >> v->reg & 1) || (v->own & 2 && held >> v->other & 1)) continue;
+        unsigned r = v->own & 1 ? v->reg : v->other;
+        to_slot(e, slot);
+        *used |= (uint16_t)(1u << r);
+        return r;
     }
     e->failed = true; /* (more values held at once than registers: no instruction asks for so many) */
     return 0;
@@ -339,8 +413,9 @@ static unsigned take(Emit *e, bool d) {
  * register is held until release. */
 static unsigned in_register(Emit *e, unsigned slot, bool d) {
     Value *v = &e->stack[slot];
+    if (v->where == IN_OP && !d) ripen(e, v, -1);
     if (v->where != (d ? IN_D : IN_X)) {
-        if (v->where == IN_X || v->where == IN_D) { e->failed = true; return 0; } /* (a value is of one kind) */
+        if (v->where == IN_X || v->where == IN_D || v->where == IN_OP) { e->failed = true; return 0; } /* (a value is of one kind) */
         unsigned r = take(e, d);
         uint8_t registers[2] = {X_STACK, (uint8_t)r};
         if (v->where == IN_SLOT) {
@@ -365,6 +440,12 @@ static void release(Emit *e) { e->held_x = e->held_d = 0; }
 /* A value put on the stack in a register just taken. */
 static void push(Emit *e, bool d, unsigned reg, unsigned kind) {
     e->stack[e->height++] = (Value){.where = d ? IN_D : IN_X, .reg = (uint8_t)reg, .kind = (uint8_t)kind};
+}
+
+/* And one made in the register result_in gave: a kept local's (local: it + 1), or one taken (0). */
+static void push_in(Emit *e, bool d, unsigned reg, unsigned kind, unsigned local) {
+    push(e, d, reg, kind);
+    e->stack[e->height - 1].local = (uint8_t)local;
 }
 
 /* The top n values taken off, their registers free. */
@@ -410,6 +491,151 @@ static void read_frame(Emit *e, bool whole) {
     place(e, ST_BUDGET, registers, NULL, 0, 0);
 }
 
+/* ---- A loop's locals in registers */
+
+/* The kept locals of a set read from memory into their registers, or written there from them. */
+static void move_kept(Emit *e, uint32_t kept, uint64_t which, bool write) {
+    for (unsigned slot = 0; slot < PURE_MODULE_LOCALS && which >> slot; ++slot) {
+        if (!(which >> slot & 1)) continue;
+        bool d = e->kepts[kept - 1].d >> slot & 1;
+        uint8_t registers[2] = {X_LOCALS, e->kepts[kept - 1].reg[slot]};
+        place_with(e, write ? d ? ST_STORE_NUM_AT : ST_STORE_AT : d ? ST_LOAD_NUM_AT : ST_LOAD_AT, registers, slot, 0);
+    }
+}
+
+/* Whether a local is kept in a register where the emitter stands, and which. */
+static bool kept_in(const Emit *e, unsigned slot, bool *d, unsigned *reg) {
+    if (!e->keeping || !(e->kepts[e->keeping - 1].all >> slot & 1)) return false;
+    *d = e->kepts[e->keeping - 1].d >> slot & 1, *reg = e->kepts[e->keeping - 1].reg[slot];
+    return true;
+}
+
+/* A kept local's register is about to be written: each value under `upto` of the stack that is that local as it was
+ * read gets a register of its own first, the local's value moved there, and each that is an operation on it is made. */
+static void part_from(Emit *e, unsigned slot, unsigned upto) {
+    const Kept *k = &e->kepts[e->keeping - 1];
+    for (unsigned at = 0; at < upto; ++at) {
+        Value *v = &e->stack[at];
+        if (v->where == IN_OP) { /* (an operation not yet made that reads the local: made now) */
+            if (!(k->d >> slot & 1) && ((!(v->own & 1) && v->reg == k->reg[slot]) ||
+                                        (stencils[v->op].operands > 1 && !(v->own & 2) && v->other == k->reg[slot])))
+                ripen(e, v, -1);
+            continue;
+        }
+        if (v->local != slot + 1) continue;
+        bool d = v->where == IN_D;
+        uint8_t registers[2] = {v->reg, (uint8_t)take(e, d)};
+        place(e, d ? ST_MOVE_NUM : ST_MOVE, registers, NULL, 0, 0);
+        v->reg = registers[1], v->local = 0;
+    }
+}
+
+/* The register the result of the instruction at pc is made in (d: a number's). Where the instruction after it is the
+ * store of that result to a kept local, the result is made in the local's register: the value is then the local as it
+ * is read, and its store no code (where another way comes to that store, the value goes through its slot as any does:
+ * the store writes the register again, the same). Else a register is taken. pops: how many values the instruction
+ * takes; under them, what the stack holds of that local is parted from it first. A stencil whose operand (those of
+ * `alike`, of the result's kind; operands: their registers) is that register must be one that may have its result there
+ * (alias): *stencil becomes its other body, or (none) the result is not made in place. *local: the local + 1, or 0. */
+static unsigned result_in(Emit *e, uint32_t pc, bool d, unsigned pops, unsigned *stencil, const uint8_t *operands, unsigned alike, unsigned *local) {
+    unsigned slot, reg, use = stencil ? *stencil : 0, same = 0;
+    bool kept;
+    *local = 0;
+    if (!e->keeping || pc + 1 >= e->kept_end || e->m->code[pc + 1].op != PURE_OP_LOCAL_STORE) return take(e, d);
+    slot = e->m->code[pc + 1].arg & 0xFF;
+    if (!kept_in(e, slot, &kept, &reg) || kept != d) return take(e, d);
+    for (unsigned j = 0; alike >> j; ++j) {
+        if (!(alike >> j & 1) || operands[j] != reg) continue;
+        unsigned other = stencils[*stencil].alias[j];
+        if (other == STENCIL_NONE || (same++ && (other != STENCIL_ITSELF || use != *stencil))) return take(e, d);
+        if (other != STENCIL_ITSELF) use = other;
+    }
+    part_from(e, slot, e->height - pops);
+    if (stencil) *stencil = use;
+    *local = slot + 1;
+    return reg;
+}
+
+/* The instructions the emitter has code of its own for, whatever their operands (emit_own; a LOAD's and a LOCAL_LOAD's
+ * by what they read): any other is a step, a call. */
+static const uint8_t owned[PURE_OP_STEPS] = {
+    [PURE_OP_CONST] = 1, [PURE_OP_PICK] = 1, [PURE_OP_SLIDE] = 1, [PURE_OP_STORE] = 1, [PURE_OP_LIST_COUNT] = 1, [PURE_OP_INDEX_AT] = 1,
+    [PURE_OP_BUFFER_GET] = 1, [PURE_OP_BUFFER_SET] = 1, [PURE_OP_I64_ADD] = 1, [PURE_OP_I64_SUB] = 1, [PURE_OP_I64_MUL] = 1,
+    [PURE_OP_I64_BITS] = 1, [PURE_OP_I64_NEG] = 1, [PURE_OP_I64_DIV] = 1, [PURE_OP_I64_MOD] = 1, [PURE_OP_I64_MIN] = 1, [PURE_OP_I64_MAX] = 1,
+    [PURE_OP_I64_COMPARE] = 1, [PURE_OP_ADD] = 1, [PURE_OP_SUB] = 1, [PURE_OP_MUL] = 1, [PURE_OP_DIV] = 1, [PURE_OP_MIN] = 1, [PURE_OP_MAX] = 1,
+    [PURE_OP_LT] = 1, [PURE_OP_LE] = 1, [PURE_OP_GT] = 1, [PURE_OP_GE] = 1, [PURE_OP_EQ] = 1, [PURE_OP_NE] = 1, [PURE_OP_AND] = 1, [PURE_OP_OR] = 1,
+    [PURE_OP_NEG] = 1, [PURE_OP_NOT] = 1, [PURE_OP_FLOOR] = 1, [PURE_OP_I64_FROM] = 1, [PURE_OP_NUM_FROM] = 1, [PURE_OP_JZ] = 1, [PURE_OP_JMP] = 1,
+    [PURE_OP_BREAK] = 1};
+
+static bool simple(unsigned kind, bool *d);
+
+/* The locals the block of the LOOP at pc keeps in registers, chosen by reading the block once before its code is made
+ * (its Kept + 1; 0: none). The block of an innermost loop alone (no loop, walk or call within it), its rounds the
+ * code's own. A local is kept where that saves: each read of it in the block is then no code, against a read as the
+ * block is entered, a write as it is left where the block writes it, and, the registers being ones a call does not keep,
+ * a write and a read around each step of the block. Not kept: a list's local (a step reads it). A local is of one kind
+ * in a block (the verifier holds it to that): an i64's register or a number's. What a fold's block reads of the locals
+ * around it is its step's reading of memory, which holds what the block wrote before every step: not counted. The
+ * loop's own local is written by its rounds: kept, a round leaves its value in the register and not in memory. */
+static uint32_t keep_locals(Emit *e, uint32_t pc) {
+    const PureModule *m = e->m;
+    const PureOp *loop = &m->code[pc];
+    uint32_t end = pc + 1 + (loop->arg >> 16), fold = 0;
+    uint16_t reads[PURE_MODULE_LOCALS] = {0};
+    uint64_t x = 0, d = 0, set = 0, no = 0;
+    unsigned calls = 0, own = loop->arg & 0xFF;
+    bool is_d;
+    if (own >= PURE_MODULE_LOCALS) return 0;
+    for (uint32_t at = pc + 1; at < end; ++at) {
+        const PureOp *op = &m->code[at];
+        unsigned slot = op->arg & 0xFF, kind = op->arg >> 8 & 0xFF;
+        switch (op->op) {
+        case PURE_OP_LOOP: case PURE_OP_EACH: case PURE_OP_CALL: return 0;
+        case PURE_OP_RETURN: break; /* (it leaves the registers as they are: its function's locals are no one's after it) */
+        case PURE_OP_FOLD: fold = at + 1 + (op->arg >> 16), ++calls; break;
+        case PURE_OP_LOCAL_LOAD: case PURE_OP_LOCAL_STORE:
+            if (slot >= PURE_MODULE_LOCALS) return 0;
+            if (at < fold) break;
+            if (kind > 3) { no |= UINT64_C(1) << slot, calls += op->op == PURE_OP_LOCAL_LOAD; break; }
+            if (kind == 3) x |= UINT64_C(1) << slot;
+            else d |= UINT64_C(1) << slot;
+            if (op->op == PURE_OP_LOCAL_STORE) set |= UINT64_C(1) << slot;
+            else if (reads[slot] < UINT16_MAX) ++reads[slot];
+            break;
+        case PURE_OP_LOAD: calls += at >= fold && !simple(m->pushed[at], &is_d); break;
+        default: calls += at >= fold && !owned[op->op]; break;
+        }
+    }
+    if (loop->arg & PURE_LOOP_INTEGER) x |= UINT64_C(1) << own;
+    else d |= UINT64_C(1) << own;
+    set |= UINT64_C(1) << own;
+    reads[own] = (uint16_t)(reads[own] < UINT16_MAX - 2 ? reads[own] + 2 : UINT16_MAX); /* (its round writes no memory: that much less) */
+    if (!room_for((void **)&e->kepts, &e->kept_room, e->kept_count + 1, sizeof(*e->kepts))) { e->failed = true; return 0; }
+    Kept *k = &e->kepts[e->kept_count];
+    *k = (Kept){.d = d};
+    /* The most read first, into the pool's registers from its end: of x's 14 at most KEPT_X, of d's 8 at most KEPT_D
+     * (the rest are the values'). */
+    unsigned left_x = KEPT_X, left_d = KEPT_D, next_x = 14, next_d = 7;
+    for (uint64_t open = (x | d) & ~no; open;) {
+        unsigned best = PURE_MODULE_LOCALS;
+        for (uint64_t rest = open; rest; rest &= rest - 1) {
+            unsigned slot = (unsigned)__builtin_ctzll(rest);
+            if (best == PURE_MODULE_LOCALS || reads[slot] > reads[best]) best = slot;
+        }
+        open &= ~(UINT64_C(1) << best);
+        if (!(d >> best & 1 ? left_d : left_x) || reads[best] <= calls * (1 + (unsigned)(set >> best & 1))) continue;
+        k->all |= UINT64_C(1) << best;
+        if (d >> best & 1) k->reg[best] = (uint8_t)next_d--, --left_d;
+        else {
+            if (next_x == 8) --next_x; /* (x8 is a stencil's own) */
+            k->reg[best] = (uint8_t)next_x--, --left_x;
+        }
+    }
+    if (!k->all) return 0;
+    k->set = set & k->all;
+    return (uint32_t)++e->kept_count;
+}
+
 /* The label of where the code goes on at an instruction's number, from within a loop (or none: depth 0) of a block
  * ending at end (done: its end's label): a loop's end is its iteration, the block's end its end. */
 static uint32_t label_to(const Open *open, unsigned depth, uint32_t end, uint32_t done, uint32_t to) {
@@ -418,12 +644,28 @@ static uint32_t label_to(const Open *open, unsigned depth, uint32_t end, uint32_
 
 /* The call of the step of the instruction at pc: the executor's step for instructions of its kind (pure_step_as), reached
  * through its address at the code's end, as the runtime's other functions are. */
+/* A call out of the code keeps none of the registers the values and a block's locals are in: the code reads none of
+ * them after one before it has written it. The test builds hold it to that: there the registers are overwritten after
+ * a step and after a loop's or a walk's helper (what the called C happens to leave in them is not what the code may
+ * count on). x0 and x1 are the call's answer. */
+static void forget(Emit *e) {
+#ifdef PURE_STACK_TEST
+    uint8_t number[2] = {2, 0};
+    for (unsigned r = 2; r < 15; ++r)
+        if (X_POOL >> r & 1) put(e, movz_w(r, 0xDEAD));
+    for (number[1] = 0; number[1] < 8; ++number[1]) place(e, ST_BITS_NUM, number, NULL, 0, 0);
+#else
+    (void)e;
+#endif
+}
+
 static void call_step(Emit *e, uint32_t pc) {
     unsigned op = e->m->code[pc].op;
     if (!e->stepped[op]) e->stepped[op] = new_label(e) + 1; /* (+1: 0 is none) */
     put(e, MOV_X0_FRAME);
     put(e, movz_w(1, pc));
     branch(e, BL, e->stepped[op] - 1);
+    forget(e);
     leave_unless_next(e);
 }
 
@@ -432,6 +674,7 @@ static void call_step(Emit *e, uint32_t pc) {
 static void emit_step(Emit *e, uint32_t pc, uint32_t next, uint32_t below) {
     const PureModule *m = e->m;
     settle(e);
+    if (e->keeping) move_kept(e, e->keeping, e->kepts[e->keeping - 1].set, true); /* (a call keeps none of their registers) */
 #ifdef PURE_STACK_TEST
     put(e, MOV_X0_FRAME); /* the test builds' check, as the executor's loops make it: the stack as high as the verifier noted */
     put(e, movz_w(1, pc));
@@ -441,6 +684,7 @@ static void emit_step(Emit *e, uint32_t pc, uint32_t next, uint32_t below) {
     (void)below;
 #endif
     call_step(e, pc);
+    if (e->keeping) move_kept(e, e->keeping, e->kepts[e->keeping - 1].all, false);
     for (uint32_t at = pc; at < next && at <= pc + 1; ++at) { /* (a fold's block is not the step's own instructions) */
         if (m->pops[at] > e->height) { e->failed = true; return; }
         e->height -= m->pops[at];
@@ -459,14 +703,15 @@ static uint32_t slow_step(Emit *e, uint32_t pc, uint32_t below, unsigned pops, b
     }
     Slow *s = &e->slows[e->slow_count++];
     *s = (Slow){.pc = pc, .label = new_label(e), .back = back, .below = below, .height = e->height, .pops = pops, .synced = e->synced,
-                .result = result, .result_d = result_d, .result_reg = (uint8_t)result_reg};
+                .result = result, .result_d = result_d, .result_reg = (uint8_t)result_reg, .kept = e->keeping};
     memcpy(s->stack, e->stack, e->height * sizeof(*s->stack));
     return s->label;
 }
 
 /* The steps left to be written, written: every value to its slot and frame->sp what the stack held, the step, then
- * the registers as the stencil's own way would have left them: each value under the operands read again, the result in
- * the register it was wanted in, frame->sp what it was. Then back to what follows the stencil. */
+ * the registers as the stencil's own way would have left them: the locals kept in registers and each value under the
+ * operands read again, the result in the register it was wanted in, frame->sp what it was. Then back to what follows
+ * the stencil. */
 static void put_slows(Emit *e) {
     for (size_t i = 0; i < e->slow_count && !e->failed; ++i) {
         const Slow *s = &e->slows[i];
@@ -476,6 +721,7 @@ static void put_slows(Emit *e) {
         for (unsigned slot = 0; slot < s->height; ++slot) store_value(e, &s->stack[slot], slot);
         set_bits(e, X_TEMP, s->height);
         place_with(e, ST_STORE_AT, registers, offsetof(Frame, sp) / 8, 0);
+        if (s->kept) move_kept(e, s->kept, e->kepts[s->kept - 1].set, true); /* the locals kept in registers: to memory, and back */
 #ifdef PURE_STACK_TEST
         put(e, MOV_X0_FRAME);
         put(e, movz_w(1, s->pc));
@@ -483,9 +729,10 @@ static void put_slows(Emit *e) {
         call(e, V_NOTED);
 #endif
         call_step(e, s->pc);
+        if (s->kept) move_kept(e, s->kept, e->kepts[s->kept - 1].all, false);
         for (unsigned slot = 0; slot + s->pops < s->height; ++slot) {
             const Value *v = &s->stack[slot];
-            if (v->where != IN_X && v->where != IN_D) continue;
+            if ((v->where != IN_X && v->where != IN_D) || v->local) continue; /* (a local's register is read with the locals) */
             registers[0] = X_STACK, registers[1] = v->reg;
             place_with(e, v->where == IN_D ? ST_LOAD_NUM_AT : ST_LOAD_AT, registers, slot_at(slot), 0);
         }
@@ -509,6 +756,17 @@ static bool simple(unsigned kind, bool *d) {
     return *d || kind == STACK_I64;
 }
 
+/* The stencil of an operation on two operands as given (a leaf; STENCIL_LEAVES + an operation not yet made), if the
+ * library has it and its holes, which are its operands' own, take the constants (the left operand's, then the right's);
+ * else STENCIL_NONE. Its ways out are the operation's own faults: an operation that waits has none. */
+static unsigned joined(unsigned how, unsigned left, unsigned right, const int64_t *constants, unsigned holes) {
+    unsigned stencil = stencil_of(how, left, right);
+    if (stencil == STENCIL_NONE) return STENCIL_NONE;
+    for (unsigned h = 0; h < holes; ++h)
+        if (!stencil_takes(&stencils[stencil], h, constants[h])) return STENCIL_NONE;
+    return stencil;
+}
+
 /* An instruction's own code, where it has a stencil and its operands are what a stencil takes: false leaves it to a
  * step. */
 static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
@@ -528,22 +786,31 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
     }
     switch (op->op) {
     case PURE_OP_LOCAL_LOAD: case PURE_OP_LOAD: { /* a local's or a state's 8 bytes: a number's, a bool's, an i64's; a local index's (its list the instruction's) */
-        bool local = op->op == PURE_OP_LOCAL_LOAD, index = local && m->pushed[pc] == STACK_INDEX;
+        bool local = op->op == PURE_OP_LOCAL_LOAD, index = local && m->pushed[pc] == STACK_INDEX, kept;
         int64_t at = local ? arg & 0xFF : arg;
+        unsigned reg;
+        if (local && kept_in(e, (unsigned)at, &kept, &reg)) { /* a local kept in a register: the value is that register, with no code */
+            if (h == PURE_MODULE_STACK) { e->failed = true; return true; }
+            e->stack[e->height++] = (Value){.where = kept ? IN_D : IN_X, .reg = (uint8_t)reg, .kind = m->pushed[pc], .local = (uint8_t)(at + 1),
+                                            .owner = index ? (uint16_t)(arg >> 16) : 0};
+            return true;
+        }
         if (!(simple(m->pushed[pc], &d) || index) || at > 4095 || h == PURE_MODULE_STACK) return false;
         d = d || index;
-        uint8_t registers[2] = {local ? X_LOCALS : X_VALUES, (uint8_t)take(e, d)};
+        unsigned to;
+        uint8_t registers[2] = {local ? X_LOCALS : X_VALUES, (uint8_t)result_in(e, pc, d, 0, NULL, NULL, 0, &to)};
         place_with(e, d ? ST_LOAD_NUM_AT : ST_LOAD_AT, registers, at, pc);
-        push(e, d, registers[1], m->pushed[pc]);
+        push_in(e, d, registers[1], m->pushed[pc], to);
         if (index) e->stack[e->height - 1].owner = (uint16_t)(arg >> 16);
         return true;
     }
     case PURE_OP_LIST_COUNT: { /* how many items a list has, as a number */
         if (arg > 4095 || h == PURE_MODULE_STACK) return false;
-        uint8_t list[2] = {X_LISTS, X_TEMP}, registers[2] = {X_TEMP, (uint8_t)take(e, true)}; /* (the register first: x15 is the list's from here) */
+        unsigned to;
+        uint8_t list[2] = {X_LISTS, X_TEMP}, registers[2] = {X_TEMP, (uint8_t)result_in(e, pc, true, 0, NULL, NULL, 0, &to)}; /* (the register first: x15 is the list's from here) */
         place_with(e, ST_LOAD_AT, list, arg, pc);
         place(e, ST_COUNT_NUM, registers, NULL, 0, pc);
-        push(e, true, registers[1], STACK_NUM);
+        push_in(e, true, registers[1], STACK_NUM, to);
         return true;
     }
     case PURE_OP_INDEX_AT: { /* a position held to its list: whole, and within its count; an index of that list from there */
@@ -558,8 +825,10 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
     case PURE_OP_BUFFER_GET: { /* a typed buffer's item at a position, where it lies; the step where the list is not held as one */
         bool number = simple(m->pushed[pc], &d) && d;
         if (!simple(m->pushed[pc], &d) || list_of(arg) > 4095 || !h) return false;
+        ripen_all(e);
+        unsigned to;
         uint8_t registers[3] = {X_TEMP, (uint8_t)in_register(e, h - 1, true), 0};
-        registers[2] = (uint8_t)take(e, number);
+        registers[2] = (uint8_t)result_in(e, pc, number, 1, NULL, NULL, 0, &to); /* (its position is an index's: no local is that and the result's) */
         uint32_t back = new_label(e), slow = slow_step(e, pc, below, 1, true, number, registers[2], back);
         uint8_t list[2] = {X_LISTS, X_TEMP};
         place_with(e, ST_LOAD_AT, list, list_of(arg), pc);
@@ -567,12 +836,13 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         bind(e, back);
         release(e);
         e->height = h - 1; /* (the position off; the result's register is taken already) */
-        e->used_d &= (uint16_t)~(1u << registers[1]);
-        push(e, number, registers[2], m->pushed[pc]);
+        free_value(e, &e->stack[h - 1]);
+        push_in(e, number, registers[2], m->pushed[pc], to);
         return true;
     }
     case PURE_OP_BUFFER_SET: { /* and one written there; the step where the list is not held as one or the position is outside it */
         if (list_of(arg) > 4095 || h < 2) return false;
+        ripen_all(e);
         Value *value = &e->stack[h - 1];
         bool number = value->where == IN_D;
         uint8_t position = (uint8_t)in_register(e, h - 2, true), bits = (uint8_t)in_register(e, h - 1, number);
@@ -595,10 +865,31 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         return true;
     }
     case PURE_OP_LOCAL_STORE: case PURE_OP_STORE: { /* the top's 8 bytes to a local or a state, whatever it is */
-        bool local = op->op == PURE_OP_LOCAL_STORE;
+        bool local = op->op == PURE_OP_LOCAL_STORE, kept;
         int64_t at = local ? arg & 0xFF : arg;
         Value *top = &e->stack[h - 1];
+        unsigned reg;
         if (at > 4095 || !h) return false;
+        if (local && kept_in(e, (unsigned)at, &kept, &reg)) { /* a local kept in a register: the top's 8 bytes there */
+            uint8_t to[2] = {X_STACK, (uint8_t)reg};
+            if (top->local != at + 1) {
+                part_from(e, (unsigned)at, h - 1); /* (what was read of it before, and is not used yet) */
+                if (top->where == IN_OP && !kept) { /* (an operation not yet made: made there) */
+                    ripen(e, top, (int)reg);
+                    top->local = (uint8_t)(at + 1);
+                } else if (top->where == (kept ? IN_X : IN_D) || top->where == IN_OP) to_slot(e, h - 1); /* (8 bytes of the other kind: through their slot) */
+                if (top->local == at + 1) { /* (made there) */
+                } else if (top->where == IN_SLOT) place_with(e, kept ? ST_LOAD_NUM_AT : ST_LOAD_AT, to, slot_at(h - 1), pc);
+                else if (top->where == IN_CONST && !kept) set_bits(e, reg, top->bits);
+                else {
+                    to[0] = top->where == IN_CONST ? X_TEMP : top->reg;
+                    if (top->where == IN_CONST) set_bits(e, X_TEMP, top->bits);
+                    place(e, top->where == IN_CONST ? ST_BITS_NUM : kept ? ST_MOVE_NUM : ST_MOVE, to, NULL, 0, pc);
+                }
+            }
+            pop(e, 1);
+            return true;
+        }
         uint8_t registers[2] = {local ? X_LOCALS : X_VALUES, X_TEMP};
         if (top->where == IN_CONST) set_bits(e, X_TEMP, top->bits);
         else registers[1] = (uint8_t)in_register(e, h - 1, top->where == IN_D);
@@ -611,13 +902,14 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         if (arg >= h || h == PURE_MODULE_STACK) return false;
         Value *from = &e->stack[h - 1 - arg];
         if (from->where == IN_SLOT && !simple(from->kind, &d)) return false;
-        if (from->where == IN_CONST) { e->stack[e->height++] = *from; return true; }
+        if (from->where == IN_CONST || from->local) { e->stack[e->height++] = *from; return true; } /* (a constant, a kept local: no code) */
         d = from->where == IN_D || (from->where == IN_SLOT && d);
+        unsigned to;
         uint8_t registers[2] = {(uint8_t)in_register(e, h - 1 - arg, d), 0}, kind = from->kind;
-        registers[1] = (uint8_t)take(e, d);
+        registers[1] = (uint8_t)result_in(e, pc, d, 0, NULL, NULL, 0, &to);
         place(e, d ? ST_MOVE_NUM : ST_MOVE, registers, NULL, 0, pc);
         release(e);
-        push(e, d, registers[1], kind);
+        push_in(e, d, registers[1], kind, to);
         return true;
     }
     case PURE_OP_SLIDE: { /* the top in the place of the values under it: of one a register holds, or a constant */
@@ -642,41 +934,75 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
                        op->op == PURE_OP_I64_MUL ? STENCIL_MUL : bits[arg];
         /* The right operand a constant the operation has a place for (a small amount, a shift's, a mask written in):
          * else it is in a register, as the left is. */
-        Value *right = &e->stack[h - 1];
-        int64_t k = right->bits;
-        unsigned leaf = STENCIL_REGISTER, stencil = STENCIL_NONE;
-        bool written = false;
-        if (right->where == IN_CONST) {
+        Value *left = &e->stack[h - 2], *right = &e->stack[h - 1];
+        int64_t k = right->bits, constants[2] = {0, 0};
+        unsigned leaf = STENCIL_REGISTER, stencil = STENCIL_NONE, holes = 0;
+        bool written = false, wait_left = left->where == IN_OP, wait_right = right->where == IN_OP, in_left = false, in_right = false;
+        if (right->where == IN_CONST)
             leaf = how == STENCIL_ADD || how == STENCIL_SUB ? STENCIL_C_SMALL : how == STENCIL_LEFT || how == STENCIL_RIGHT ? STENCIL_C_SHIFT :
                    how == STENCIL_AND && k == 0xFFFFFFFF ? STENCIL_N_32 : how == STENCIL_AND && k == 0xFFFF ? STENCIL_N_16 :
                    how == STENCIL_AND && k == 0xFF ? STENCIL_N_8 : how == STENCIL_XOR && k == -1 ? STENCIL_N_ONES : STENCIL_REGISTER;
-            if (leaf != STENCIL_REGISTER) {
+        /* An operand that is an operation not yet made: the stencil of this operation on that one (on both; else on the
+         * left's, the right made; else on the right's), where the library has it and its holes take the constants. */
+        for (unsigned form = 0; form < 3 && stencil == STENCIL_NONE && (wait_left || wait_right) &&
+                                (!form || (wait_left && wait_right)); ++form) {
+            in_left = wait_left && form != 2, in_right = wait_right && form != 1;
+            unsigned code = in_right ? (unsigned)STENCIL_LEAVES + right->op : wait_right ? (unsigned)STENCIL_REGISTER : leaf;
+            holes = 0;
+            if (in_left && stencils[left->op].consts) constants[holes++] = left->bits;
+            if (in_right ? stencils[right->op].consts : code == STENCIL_C_SMALL || code == STENCIL_C_SHIFT) constants[holes++] = k;
+            stencil = joined(how, in_left ? (unsigned)STENCIL_LEAVES + left->op : (unsigned)STENCIL_REGISTER, code, constants, holes);
+            if (stencil != STENCIL_NONE && !in_right && !wait_right) leaf = code;
+            else if (stencil != STENCIL_NONE && !in_right) leaf = STENCIL_REGISTER;
+        }
+        if (stencil == STENCIL_NONE) { /* the operation alone */
+            in_left = in_right = false, holes = 0;
+            if (leaf != STENCIL_REGISTER && !wait_right) {
                 stencil = stencil_of(how, STENCIL_REGISTER, leaf);
                 if (stencil != STENCIL_NONE && (leaf == STENCIL_C_SMALL || leaf == STENCIL_C_SHIFT)) stencil = taking(stencil, k, &written);
                 if (stencil == STENCIL_NONE) leaf = STENCIL_REGISTER;
-            }
+            } else leaf = STENCIL_REGISTER;
+            if (leaf == STENCIL_REGISTER) stencil = stencil_of(how, STENCIL_REGISTER, STENCIL_REGISTER);
+            if (stencil == STENCIL_NONE) return false;
+            if ((leaf == STENCIL_C_SMALL || leaf == STENCIL_C_SHIFT) && !written) constants[holes++] = k;
         }
-        if (leaf == STENCIL_REGISTER) stencil = stencil_of(how, STENCIL_REGISTER, STENCIL_REGISTER);
-        if (stencil == STENCIL_NONE) return false;
-        bool hole = (leaf == STENCIL_C_SMALL || leaf == STENCIL_C_SHIFT) && !written;
-        uint8_t registers[3] = {(uint8_t)in_register(e, h - 2, false), 0, 0};
-        unsigned n = 1;
-        if (leaf == STENCIL_REGISTER) registers[n++] = (uint8_t)in_register(e, h - 1, false);
-        registers[n] = (uint8_t)take(e, false);
-        place(e, stencil, registers, hole ? &k : NULL, 0, pc);
+        /* The registers, as the stencil reads them: the left's (an operation's operands, held as they are), the right's. */
+        uint8_t registers[5] = {0};
+        unsigned n = 0, to;
+        if (in_left) e->held_x |= (uint16_t)(1u << left->reg | (stencils[left->op].operands > 1 ? 1u << left->other : 0));
+        if (in_right) e->held_x |= (uint16_t)(1u << right->reg | (stencils[right->op].operands > 1 ? 1u << right->other : 0));
+        if (in_left) {
+            registers[n++] = left->reg;
+            if (stencils[left->op].operands > 1) registers[n++] = left->other;
+        } else registers[n++] = (uint8_t)in_register(e, h - 2, false);
+        if (in_right) {
+            registers[n++] = right->reg;
+            if (stencils[right->op].operands > 1) registers[n++] = right->other;
+        } else if (leaf == STENCIL_REGISTER) registers[n++] = (uint8_t)in_register(e, h - 1, false);
+        if (!in_left && !in_right && !written && waits(stencil)) { /* one that may wait: no code yet, its operands' registers its own */
+            Value made = {.where = IN_OP, .kind = STACK_I64, .op = (uint8_t)stencil, .reg = registers[0], .other = n > 1 ? registers[1] : 0,
+                          .own = (uint8_t)((left->local ? 0 : 1) | (n > 1 && !right->local ? 2 : 0)), .bits = k};
+            release(e);
+            e->height = h - 2;
+            e->stack[e->height++] = made;
+            return true;
+        }
+        registers[n] = (uint8_t)result_in(e, pc, false, 2, &stencil, registers, (1u << n) - 1, &to);
+        place(e, stencil, registers, holes ? constants : NULL, 0, pc);
         release(e);
         pop(e, 2);
-        push(e, false, registers[n], STACK_I64);
+        push_in(e, false, registers[n], STACK_I64, to);
         return true;
     }
     case PURE_OP_I64_NEG: {
         if (!h) return false;
+        unsigned stencil = ST_NEG, to;
         uint8_t registers[2] = {(uint8_t)in_register(e, h - 1, false), 0};
-        registers[1] = (uint8_t)take(e, false);
-        place(e, ST_NEG, registers, NULL, 0, pc);
+        registers[1] = (uint8_t)result_in(e, pc, false, 1, &stencil, registers, 1, &to);
+        place(e, stencil, registers, NULL, 0, pc);
         release(e);
         pop(e, 1);
-        push(e, false, registers[1], STACK_I64);
+        push_in(e, false, registers[1], STACK_I64, to);
         return true;
     }
     case PURE_OP_I64_DIV: case PURE_OP_I64_MOD: case PURE_OP_I64_MIN: case PURE_OP_I64_MAX: case PURE_OP_I64_COMPARE: {
@@ -685,14 +1011,14 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         bool compare = op->op == PURE_OP_I64_COMPARE; /* its value a bool: a number */
         if (h < 2 || (compare && arg > PURE_NOT_EQUAL)) return false;
         unsigned stencil = compare ? related[arg] : op->op == PURE_OP_I64_DIV ? ST_DIV : op->op == PURE_OP_I64_MOD ? ST_MOD :
-                           op->op == PURE_OP_I64_MIN ? ST_MIN : ST_MAX;
+                           op->op == PURE_OP_I64_MIN ? ST_MIN : ST_MAX, to;
         uint8_t registers[3] = {(uint8_t)in_register(e, h - 2, false), 0, 0};
         registers[1] = (uint8_t)in_register(e, h - 1, false);
-        registers[2] = (uint8_t)take(e, compare);
+        registers[2] = (uint8_t)result_in(e, pc, compare, 2, &stencil, registers, compare ? 0 : 3, &to);
         place(e, stencil, registers, NULL, 0, pc);
         release(e);
         pop(e, 2);
-        push(e, compare, registers[2], compare ? STACK_BOOL : STACK_I64);
+        push_in(e, compare, registers[2], compare ? STACK_BOOL : STACK_I64, to);
         return true;
     }
     case PURE_OP_ADD: case PURE_OP_SUB: case PURE_OP_MUL: case PURE_OP_DIV: case PURE_OP_MIN: case PURE_OP_MAX: case PURE_OP_LT:
@@ -703,25 +1029,27 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
             [PURE_OP_GT] = ST_NUM_GT, [PURE_OP_GE] = ST_NUM_GE, [PURE_OP_EQ] = ST_NUM_EQ, [PURE_OP_NE] = ST_NUM_NE,
             [PURE_OP_AND] = ST_NUM_AND, [PURE_OP_OR] = ST_NUM_OR};
         if (h < 2) return false;
+        unsigned stencil = numbers[op->op], to;
         uint8_t registers[3] = {(uint8_t)in_register(e, h - 2, true), 0, 0};
         registers[1] = (uint8_t)in_register(e, h - 1, true);
-        registers[2] = (uint8_t)take(e, true);
-        place(e, numbers[op->op], registers, NULL, 0, pc);
+        registers[2] = (uint8_t)result_in(e, pc, true, 2, &stencil, registers, 3, &to);
+        place(e, stencil, registers, NULL, 0, pc);
         release(e);
         pop(e, 2);
-        push(e, true, registers[2], m->pushed[pc]);
+        push_in(e, true, registers[2], m->pushed[pc], to);
         return true;
     }
     case PURE_OP_NEG: case PURE_OP_NOT: case PURE_OP_FLOOR: case PURE_OP_I64_FROM: case PURE_OP_NUM_FROM: {
         bool from = op->op == PURE_OP_NUM_FROM, to = op->op != PURE_OP_I64_FROM; /* the operand an i64; the result a number */
         if (!h) return false;
+        unsigned stencil = op->op == PURE_OP_NEG ? ST_NUM_NEG : op->op == PURE_OP_NOT ? ST_NUM_NOT : op->op == PURE_OP_FLOOR ? ST_NUM_FLOOR :
+                           from ? ST_NUM_FROM : ST_I64_FROM, in;
         uint8_t registers[2] = {(uint8_t)in_register(e, h - 1, !from), 0};
-        registers[1] = (uint8_t)take(e, to);
-        place(e, op->op == PURE_OP_NEG ? ST_NUM_NEG : op->op == PURE_OP_NOT ? ST_NUM_NOT : op->op == PURE_OP_FLOOR ? ST_NUM_FLOOR :
-                     from ? ST_NUM_FROM : ST_I64_FROM, registers, NULL, 0, pc);
+        registers[1] = (uint8_t)result_in(e, pc, to, 1, &stencil, registers, to == !from, &in);
+        place(e, stencil, registers, NULL, 0, pc);
         release(e);
         pop(e, 1);
-        push(e, to, registers[1], m->pushed[pc]);
+        push_in(e, to, registers[1], m->pushed[pc], in);
         return true;
     }
     default: return false;
@@ -763,14 +1091,24 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
                 place(e, ST_ROUND_ARENA, frame, NULL, 0, 0);
                 place(e, ST_ROUND_COUNT, &at, NULL, closed, 0);
                 place_with(e, ST_ROUND_WORK, work, loop->amount, loop->pc);
-                place(e, loop->integer ? ST_ROUND_I64 : ST_ROUND_NUM, &at, NULL, 0, 0);
+                unsigned own = m->code[loop->pc].arg & 0xFF, reg;
+                bool d;
+                if (loop->kept && kept_in(e, own, &d, &reg)) { /* (its local a register's: the round writes no memory) */
+                    uint8_t value[2] = {at, (uint8_t)reg};
+                    place(e, loop->integer ? ST_ROUND_I64_IN : ST_ROUND_NUM_IN, value, NULL, 0, 0);
+                } else place(e, loop->integer ? ST_ROUND_I64 : ST_ROUND_NUM, &at, NULL, 0, 0);
                 branch(e, B, loop->body);
                 bind(e, closed);
+                if (loop->kept) { /* the locals its block kept in registers are memory's again, for what follows */
+                    move_kept(e, loop->kept, e->kepts[loop->kept - 1].set, true);
+                    e->keeping = 0, e->lent_x = e->lent_d = 0;
+                }
                 place(e, ST_LOOP_DONE, frame, NULL, 0, 0);
                 e->used_x &= (uint16_t)~(1u << at);
             } else {
                 put(e, MOV_X0_FRAME);
                 call(e, V_ITERATE);
+                forget(e);
                 put(e, CBNZ_W0_OVER);
                 branch(e, B, loop->body);
                 put(e, cmp_w0(STEP_DONE));
@@ -819,20 +1157,29 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
             Open *loop = &open[depth];
             bool written;
             uint32_t amount = (op->arg >> 16) + 1;
-            *loop = (Open){ends, ++e->loops, new_label(e), new_label(e), new_label(e), pc, amount,
+            *loop = (Open){ends, ++e->loops, new_label(e), new_label(e), new_label(e), pc, amount, 0,
                            op->op == PURE_OP_LOOP && taking(ST_ROUND_WORK, amount, &written) != STENCIL_NONE &&
                                (!depth || taking(ST_OFFSET, (int64_t)(depth * sizeof(Loop)), &written) != STENCIL_NONE),
                            op->arg & PURE_LOOP_INTEGER};
+            if (loop->own) loop->kept = keep_locals(e, pc); /* (none where a loop is within it: no loop opens while one keeps) */
             ++depth;
             settle(e);
             put(e, MOV_X0_FRAME);
             put(e, movz_w(1, pc));
             call(e, op->op == PURE_OP_LOOP ? V_LOOP : V_EACH);
+            forget(e);
             put(e, 0x340000A0); /* cbz w0, .+20: its block */
             put(e, cmp_w0(STEP_SKIP));
             put(e, BEQ_OVER);
             branch(e, B, e->leave);
             branch(e, B, loop->after); /* none to run: past its block */
+            if (loop->kept) { /* its block's locals into their registers, which are no value's until the loop is closed */
+                const Kept *k = &e->kepts[loop->kept - 1];
+                e->keeping = loop->kept, e->kept_end = ends;
+                for (unsigned slot = 0; slot < PURE_MODULE_LOCALS; ++slot)
+                    if (k->all >> slot & 1) *(k->d >> slot & 1 ? &e->lent_d : &e->lent_x) |= (uint16_t)(1u << k->reg[slot]);
+                move_kept(e, loop->kept, k->all, false);
+            }
             bind(e, loop->body);
             apart = true; /* (its block, and what follows it, begin with the stack less the bounds it took) */
             break;
@@ -840,6 +1187,7 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
         case PURE_OP_BREAK:
             if (!depth) { e->failed = true; break; }
             settle(e);
+            if (e->keeping) move_kept(e, e->keeping, e->kepts[e->keeping - 1].set, true); /* (as where the loop is closed) */
             put(e, MOV_X0_FRAME);
             call(e, V_BREAK);
             branch(e, B, open[depth - 1].after);
@@ -1038,7 +1386,7 @@ struct PureJit *pure_emit_make(const PureModule *m) {
             ok = false;
     } else
         ok = false;
-    if (e) free(e->words), free(e->labels), free(e->fixes), free(e->jumps), free(e->exits), free(e->slows), free(e->open), free(e->where), free(e->sites), free(e->joins);
+    if (e) free(e->words), free(e->labels), free(e->fixes), free(e->jumps), free(e->exits), free(e->slows), free(e->open), free(e->where), free(e->sites), free(e->joins), free(e->kepts);
     free(e), free(entries);
     if (!ok) {
         pure_jit_free(jit);

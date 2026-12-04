@@ -9204,6 +9204,412 @@ static void emitted_rounds(void) {
     puts("{\"emitted_rounds\":\"the arena\"}");
 }
 
+/* What sha256-like work asks of the emitted code (core/module-emit.c), against the executor: a loop's locals kept in
+ * registers through its block (read with no code, written where the block is left, around a step and around a stencil's
+ * step; not a list's local; not in a block that walks, loops or calls), a result made in the
+ * register of the local it is stored to (not over a value the stack still holds of that local, nor by a stencil's body
+ * that writes its result before it has read that operand), and i64 operations that wait to be made within another's
+ * stencil (made first where a local they read is written, where a buffer's stencil may leave a step, and where there
+ * are more of them than registers). Each handler both ways: the same result, fault, place, work and states, under
+ * every work budget too; the answers are the ones computed here. And what it is for is counted: a read of a kept local,
+ * a store in place and the second of two operations are no words of code. */
+static int64_t waiting_ops(int64_t a, int64_t b, int64_t c, int64_t acc) {
+    acc ^= ((a >> 3) | b) & 0xFFFFFFFF;
+    acc ^= ~a & b;
+    acc ^= (a & 0xFFFFFFFF) ^ (b & 0xFFFFFFFF);
+    acc ^= (a >> 5) + 7;
+    acc ^= (a & 0xFF) * (b & 0xFFFF);
+    acc ^= (a | b) & (c >> 2);
+    acc ^= ~(a ^ b);
+    acc ^= (a >> 3) + 5000;
+    acc ^= (a & c) | (b ^ c);
+    acc ^= (c >> 9) - (a >> 4);
+    acc ^= (a & 0xFFFF) - 100;
+    return acc;
+}
+
+enum { LOCALS_N, LOCALS_I, LOCALS_LIST, LOCALS_CASES = 21 };
+#define LOCALS_A INT64_C(0x123456789A)
+#define LOCALS_B (-INT64_C(0x0FEDCBA987))
+#define LOCALS_C INT64_C(0x7777777777)
+static O locals_code[1280];
+static H locals_handlers[LOCALS_CASES];
+static I locals_inputs[LOCALS_CASES];
+static char locals_names[LOCALS_CASES][8], locals_keys[LOCALS_CASES][8];
+#define P(...) (code[count++] = (O){__VA_ARGS__})
+#define PI(v) (code[count++] = IC(v))
+#define LL(slot) P(PURE_OP_LOCAL_LOAD, I64_LOCAL(slot), 0)
+#define LS(slot) P(PURE_OP_LOCAL_STORE, I64_LOCAL(slot), 0)
+#define NL(slot) P(PURE_OP_LOCAL_LOAD, (slot), 0)
+#define NS(slot) P(PURE_OP_LOCAL_STORE, (slot), 0)
+#define BIT(how) P(BITS, (how), 0)
+#define BEGIN() (snprintf(locals_names[cases], 8, "c%u", cases), snprintf(locals_keys[cases], 8, "Key%c", 'A' + (int)cases), \
+                 locals_inputs[cases] = (I){locals_names[cases], locals_keys[cases], 0, NULL, 0}, locals_handlers[cases] = (H){2 * cases + 1, count, 0})
+#define END() (locals_handlers[cases].length = count - locals_handlers[cases].start, ++cases)
+#define LOOP(slot, flags) (opened[depth++] = count, P(PURE_OP_LOOP, (slot) | (flags), 0))
+#define WALK(list) (opened[depth++] = count, P(PURE_OP_EACH, WALKING(list, 0), 0))
+#define CLOSE() (--depth, code[opened[depth]].arg |= (count - opened[depth] - 1) << 16)
+#define FILL() (P(C, 0, 1), P(LA, XS_, 0), P(C, 0, 2), P(LA, XS_, 0), P(C, 0, 3), P(LA, XS_, 0), P(C, 0, 4), P(LA, XS_, 0))
+/* acc (local 4) ^= each of waiting_ops' expressions of a, b, c (locals 1 to 3) */
+#define WAITING_OPS() \
+    (LL(4), LL(1), PI(3), BIT(SHR), LL(2), BIT(OR_), PI(0xFFFFFFFF), BIT(AND_), BIT(XOR_), LS(4), \
+     LL(4), LL(1), PI(-1), BIT(XOR_), LL(2), BIT(AND_), BIT(XOR_), LS(4), \
+     LL(4), LL(1), PI(0xFFFFFFFF), BIT(AND_), LL(2), PI(0xFFFFFFFF), BIT(AND_), BIT(XOR_), BIT(XOR_), LS(4), \
+     LL(4), LL(1), PI(5), BIT(SHR), PI(7), P(IADD, 0, 0), BIT(XOR_), LS(4), \
+     LL(4), LL(1), PI(0xFF), BIT(AND_), LL(2), PI(0xFFFF), BIT(AND_), P(IMUL, 0, 0), BIT(XOR_), LS(4), \
+     LL(4), LL(1), LL(2), BIT(OR_), LL(3), PI(2), BIT(SHR), BIT(AND_), BIT(XOR_), LS(4), \
+     LL(4), LL(1), LL(2), BIT(XOR_), PI(-1), BIT(XOR_), BIT(XOR_), LS(4), \
+     LL(4), LL(1), PI(3), BIT(SHR), PI(5000), P(IADD, 0, 0), BIT(XOR_), LS(4), \
+     LL(4), LL(1), LL(3), BIT(AND_), LL(2), LL(3), BIT(XOR_), BIT(OR_), BIT(XOR_), LS(4), \
+     LL(4), LL(3), PI(9), BIT(SHR), LL(1), PI(4), BIT(SHR), P(ISUB, 0, 0), BIT(XOR_), LS(4), \
+     LL(4), LL(1), PI(0xFFFF), BIT(AND_), PI(100), P(ISUB, 0, 0), BIT(XOR_), LS(4))
+
+/* The handlers, and a function before them; how many instructions. */
+static unsigned locals_cases(FN *function) {
+    enum { N = LOCALS_N, IV = LOCALS_I, XS_ = LOCALS_LIST, INT = PURE_LOOP_INTEGER, AT_ = PURE_OP_INDEX_AT, BREAK_ = PURE_OP_BREAK,
+           AND_ = PURE_BITS_AND, OR_ = PURE_BITS_OR, XOR_ = PURE_BITS_XOR, SHL = PURE_BITS_LEFT, SHR = PURE_BITS_RIGHT };
+    O *code = locals_code;
+    unsigned count = 0, cases = 0, depth = 0, opened[4], at, other;
+    /* first(k): for i in 0 .. 100 { if !(i * i < k) { return i } }; return -1 (a RETURN in a block that keeps k and i) */
+    LS(0), PI(0), PI(100), LOOP(1, INT), LL(1), LL(1), P(IMUL, 0, 0), LL(0), P(ICMP, PURE_LESS, 0), at = count, P(JZ, 0, 0), other = count, P(JMP, 0, 0);
+    code[at].arg = count, LL(1), P(RET, 0, 0), code[other].arg = count, CLOSE();
+    PI(-1), P(RET, 0, 0);
+    *function = (FN){0, count, 1, 1, {FN_I64, FN_I64}, {0}};
+    /* 0 a block whose step is called as often as a local is read: s is left in memory and the loop's local is kept
+     * (written to memory before the step and read again after): s = 1; for k in 0 .. 5 { s = s mod 7 + k }; n = s + k */
+    BEGIN();
+    P(C, 0, 1), NS(1), P(C, 0, 0), P(C, 0, 5), LOOP(0, 0), NL(1), P(C, 0, 7), P(PURE_OP_MOD, 0, 0), NL(0), P(ADD, 0, 0), NS(1), CLOSE();
+    NL(1), NL(0), P(ADD, 0, 0), P(ST, N, 0);
+    END();
+    /* 1 sum: acc = 0; for i in 0 .. 10 { acc = acc + i }; i = acc * 100 + (the loop's local as it was left) */
+    BEGIN();
+    PI(0), LS(1), PI(0), PI(10), LOOP(0, INT), LL(1), LL(0), P(IADD, 0, 0), LS(1), CLOSE();
+    LL(1), PI(100), P(IMUL, 0, 0), LL(0), P(IADD, 0, 0), P(ST, IV, 0);
+    END();
+    /* 2 numbers: s = 0.5; for k in 0 .. 8 { s = s * 2 + k }; n = s + k */
+    BEGIN();
+    P(C, 0, 0.5), NS(1), P(C, 0, 0), P(C, 0, 8), LOOP(0, 0), NL(1), P(C, 0, 2), P(MUL, 0, 0), NL(0), P(ADD, 0, 0), NS(1), CLOSE();
+    NL(1), NL(0), P(ADD, 0, 0), P(ST, N, 0);
+    END();
+    /* 3 a loop of no round (its locals are memory's as they were: n = acc), then one left by a BREAK:
+     * for i in 0 .. 10 { if i == 5 { break }; acc = acc + i }; i = acc * 1000 + i */
+    BEGIN();
+    PI(10), LS(1), PI(7), PI(7), LOOP(2, INT), LL(1), PI(1), P(IADD, 0, 0), LS(1), CLOSE();
+    LL(1), P(NFROM, 0, 0), P(ST, N, 0);
+    PI(0), PI(10), LOOP(0, INT), LL(0), PI(5), P(ICMP, PURE_EQUAL, 0), at = count, P(JZ, 0, 0), P(BREAK_, 0, 0);
+    code[at].arg = count, LL(1), LL(0), P(IADD, 0, 0), LS(1), CLOSE();
+    LL(1), PI(1000), P(IMUL, 0, 0), LL(0), P(IADD, 0, 0), P(ST, IV, 0);
+    END();
+    /* 4 a step in the block (a number's MOD), a local the block only reads (c) kept across it too, and an operation
+     * waiting on the stack as the step is called: acc = c * acc + i; t = (acc & 0xFFFF) + acc mod 7;
+     * acc = acc + t + c - 2 */
+    BEGIN();
+    PI(1), LS(1), PI(3), LS(3), PI(0), PI(6), LOOP(0, INT);
+    LL(3), LL(1), P(IMUL, 0, 0), LL(0), P(IADD, 0, 0), LS(1);
+    LL(1), PI(0xFFFF), BIT(AND_), LL(1), P(NFROM, 0, 0), P(C, 0, 7), P(PURE_OP_MOD, 0, 0), P(IFROM, 0, 0), P(IADD, 0, 0), LS(2);
+    LL(1), LL(2), P(IADD, 0, 0), LL(3), P(IADD, 0, 0), PI(2), P(ISUB, 0, 0), LS(1), CLOSE();
+    LL(1), P(ST, IV, 0);
+    END();
+    /* 5 a fold in the block, which reads in memory the loop's local and one the block wrote just before, both kept:
+     * xs = [1, 2, 3, 4]; t = 2k; s = s + sum(x + t + k for x in xs) + t + t + t */
+    BEGIN();
+    FILL(), P(C, 0, 0), NS(2), P(C, 0, 0), P(C, 0, 4), LOOP(0, 0), NL(0), P(C, 0, 2), P(MUL, 0, 0), NS(1);
+    P(FOLD, FOLDING(PURE_FOLD_SUM, XS_, 7), 0), P(ROW, XS_, 0), P(IG, ITEM(XS_, 0), 0), NL(1), P(ADD, 0, 0), NL(0), P(ADD, 0, 0), P(C, 1, 1);
+    NL(2), P(ADD, 0, 0), NL(1), P(ADD, 0, 0), NL(1), P(ADD, 0, 0), NL(1), P(ADD, 0, 0), NS(2), CLOSE();
+    NL(2), P(ST, N, 0);
+    END();
+    /* 6 a local written while the stack holds it as it was: acc = acc + x; x = x + 5 (the sum made in x's register);
+     * acc = acc + x; x = y (another local's register moved there); y = y + i; and constants stored to kept locals:
+     * z = 7; acc = acc + z; q = 2.5; w = w + q; then i = acc + (x + y) * 1000000, n = w (to its last bit) */
+    BEGIN();
+    PI(3), LS(1), PI(10), LS(2), PI(0), LS(3), PI(0), PI(4), LOOP(0, INT);
+    LL(3), LL(1), LL(1), PI(5), P(IADD, 0, 0), LS(1), P(IADD, 0, 0), LS(3);
+    LL(3), LL(1), LL(2), LS(1), P(IADD, 0, 0), LS(3);
+    LL(2), LL(0), P(IADD, 0, 0), LS(2);
+    PI(7), LS(4), LL(3), LL(4), P(IADD, 0, 0), LS(3), P(C, 0, 2.5), NS(5), NL(6), NL(5), P(ADD, 0, 0), NS(6), CLOSE();
+    LL(3), LL(1), LL(2), P(IADD, 0, 0), PI(1000000), P(IMUL, 0, 0), P(IADD, 0, 0), P(ST, IV, 0), NL(6), P(ST, N, 0);
+    END();
+    /* 7 an operation that waits on a local written meanwhile: t = x & 0xFF; x = x + 3 (made in x's register);
+     * acc = acc ^ t; u = x | i; x = i (a move to x's register); acc = u + acc */
+    BEGIN();
+    PI(0x1234), LS(1), PI(0), LS(2), PI(0), PI(5), LOOP(0, INT);
+    LL(2), LL(1), PI(0xFF), BIT(AND_), LL(1), PI(3), P(IADD, 0, 0), LS(1), BIT(XOR_), LS(2);
+    LL(1), LL(0), BIT(OR_), LL(0), LS(1), LL(2), P(IADD, 0, 0), LS(2), CLOSE();
+    LL(2), P(ST, IV, 0), LL(1), P(NFROM, 0, 0), P(ST, N, 0);
+    END();
+    /* 8 operations within another's stencil, their operands read from memory; 9 the same in a loop, from kept locals */
+    for (int looped = 0; looped < 2; ++looped) {
+        BEGIN();
+        PI(LOCALS_A), LS(1), PI(LOCALS_B), LS(2), PI(LOCALS_C), LS(3), PI(0), LS(4);
+        if (looped) PI(0), PI(3), LOOP(0, INT), LL(1), LL(0), P(IADD, 0, 0), LS(1);
+        WAITING_OPS();
+        if (looped) CLOSE();
+        LL(4), P(ST, IV, 0);
+        END();
+    }
+    /* 10 more operations waiting, each on two registers of its own, than there are registers: i = the nine, ^ed */
+    BEGIN();
+    for (int k = 0; k < 10; ++k) PI(INT64_C(0x0101010101) * (k + 1) + k), LS(1 + k);
+    for (int k = 0; k < 9; ++k) LL(1 + k), LL(2 + k), BIT(k % 3 == 0 ? AND_ : k % 3 == 1 ? OR_ : XOR_);
+    for (int k = 0; k < 8; ++k) BIT(XOR_);
+    P(ST, IV, 0);
+    END();
+    /* 11 a buffer's item read (into a kept local's register) and written, operations waiting under both, and a kept
+     * local that is an index (p, xs's third): v = xs[k]; s = s + v * v + xs[p]; x = (x & 0xFF) + x; xs[k] = v + 1;
+     * x = (x | 1) + x; then n = s + xs[3] */
+    BEGIN();
+    FILL(), P(C, 0, 2), P(AT_, XS_, 0), P(PURE_OP_LOCAL_STORE, 4 | 1u << 8 | (uint32_t)XS_ << 16, 0);
+    P(C, 0, 0), NS(1), PI(0x5A5A), LS(3), P(C, 0, 0), P(C, 0, 4), LOOP(0, 0);
+    LL(3), PI(0xFF), BIT(AND_), NL(0), P(AT_, XS_, 0), P(IG, ITEM(XS_, 0), 0), NS(2);
+    NL(2), NL(2), P(MUL, 0, 0), NL(1), P(ADD, 0, 0), P(PURE_OP_LOCAL_LOAD, 4 | 1u << 8 | (uint32_t)XS_ << 16, 0), P(IG, ITEM(XS_, 0), 0), P(ADD, 0, 0),
+        NS(1), LL(3), P(IADD, 0, 0), LS(3);
+    LL(3), PI(1), BIT(OR_), NL(0), P(AT_, XS_, 0), NL(2), P(C, 0, 1), P(ADD, 0, 0), P(IS, ITEM(XS_, 0), 0);
+    LL(3), P(IADD, 0, 0), LS(3), CLOSE();
+    NL(1), P(C, 0, 3), P(AT_, XS_, 0), P(IG, ITEM(XS_, 0), 0), P(ADD, 0, 0), P(ST, N, 0), LL(3), P(ST, IV, 0);
+    END();
+    /* 12 a store where two ways meet, and one inside a branch: acc = i odd ? acc + i : acc - y; if i > 2 { y = y - i } */
+    BEGIN();
+    PI(0), LS(1), PI(100), LS(2), PI(0), PI(6), LOOP(0, INT);
+    LL(0), PI(1), BIT(AND_), PI(1), P(ICMP, PURE_EQUAL, 0), at = count, P(JZ, 0, 0);
+    LL(1), LL(0), P(IADD, 0, 0), other = count, P(JMP, 0, 0);
+    code[at].arg = count, LL(1), LL(2), P(ISUB, 0, 0);
+    code[other].arg = count, LS(1);
+    LL(0), PI(2), P(ICMP, PURE_GREATER, 0), at = count, P(JZ, 0, 0), LL(2), LL(0), P(ISUB, 0, 0), LS(2);
+    code[at].arg = count, CLOSE();
+    LL(1), P(ST, IV, 0), LL(2), P(NFROM, 0, 0), P(ST, N, 0);
+    END();
+    /* 13 a loop in a loop (the inner one's block keeps; the outer's, a loop within it, does not): acc = acc + a * b in
+     * the inner one; acc = acc + (the inner loop's local as it was left) + a; then i = acc + (the outer's as it was left) */
+    BEGIN();
+    PI(0), LS(2), PI(0), PI(5), LOOP(0, INT), PI(0), PI(4), LOOP(1, INT), LL(2), LL(0), LL(1), P(IMUL, 0, 0), P(IADD, 0, 0), LS(2), CLOSE();
+    LL(2), LL(1), P(IADD, 0, 0), LL(0), P(IADD, 0, 0), LS(2), CLOSE();
+    LL(2), LL(0), P(IADD, 0, 0), P(ST, IV, 0);
+    END();
+    /* 14 a result in the register of an operand: x = x * y; w = y * w; z = z << 4; z = z << s; s = z << s; s = y - s;
+     * s = s + s; z = z * z (stencils that write their result before they have read an operand have another body; z * z
+     * is past 32 bits, so a product read back as an operand would be seen) */
+    BEGIN();
+    PI(INT64_C(1) << 31), LS(1), PI(INT64_C(1) << 31), LS(2), PI(0x30000), LS(3), PI(2), LS(4), PI(5), LS(5), PI(0), PI(1), LOOP(0, INT);
+    LL(1), LL(2), P(IMUL, 0, 0), LS(1), LL(2), LL(5), P(IMUL, 0, 0), LS(5), LL(3), PI(4), BIT(SHL), LS(3);
+    LL(3), LL(4), BIT(SHL), LS(3), LL(3), LL(4), BIT(SHL), LS(4), LL(2), LL(4), P(ISUB, 0, 0), LS(4);
+    LL(4), LL(4), P(IADD, 0, 0), LS(4), LL(3), LL(3), P(IMUL, 0, 0), LS(3), CLOSE();
+    LL(1), LL(5), BIT(XOR_), LL(3), BIT(XOR_), LL(4), BIT(XOR_), P(ST, IV, 0);
+    END();
+    /* 15 a fault in the block, at its own place (the fourth round's product is past an i64); 16 and of an operation
+     * whose result is stored at once */
+    BEGIN();
+    PI(1), LS(1), PI(0), PI(100), LOOP(0, INT), LL(1), PI(0xFF), BIT(AND_), LL(1), P(IADD, 0, 0), LS(2);
+    LL(1), PI(1000003), P(IMUL, 0, 0), LS(1), CLOSE();
+    LL(1), P(ST, IV, 0);
+    END();
+    BEGIN();
+    PI(INT64_MAX), LS(1), PI(0), PI(2), LOOP(0, INT), LL(1), PI(1), P(IADD, 0, 0), LS(2), CLOSE();
+    LL(2), P(ST, IV, 0);
+    END();
+    /* 17 as many locals kept as may be (of twelve read, ten), a kept local read and under it five values made, each
+     * in a register, with four registers left: the oldest goes to its slot, and no local's register is taken */
+    BEGIN();
+    for (int k = 1; k <= 11; ++k) PI(INT64_C(0x1111) * k), LS(k);
+    PI(0), PI(3), LOOP(0, INT), LL(2);
+    for (int k = 3; k <= 7; ++k) LL(k), PI(1), P(IADD, 0, 0);
+    for (int k = 0; k < 5; ++k) BIT(XOR_);
+    LL(1), BIT(XOR_), LS(1), LL(1);
+    for (int k = 2; k <= 11; ++k) LL(k), BIT(XOR_);
+    LL(0), BIT(XOR_), LS(1), CLOSE();
+    LL(1), P(ST, IV, 0);
+    END();
+    /* 18 a call in the block (it keeps none: the function's block keeps its own): acc = acc + first(10 * i) + i */
+    BEGIN();
+    PI(0), LS(1), PI(0), PI(4), LOOP(0, INT), LL(1), LL(0), PI(10), P(IMUL, 0, 0), P(CALL, 0, 0), P(IADD, 0, 0), LL(0), P(IADD, 0, 0), LS(1), CLOSE();
+    LL(1), P(ST, IV, 0);
+    END();
+    /* 19 a walk in the block (it keeps none, however often the block reads k):
+     * for k in 0 .. 3 { for x in xs { s = s + x * k + k + k + k + k + k } } */
+    BEGIN();
+    FILL(), P(C, 0, 0), NS(1), P(C, 0, 0), P(C, 0, 3), LOOP(0, 0), WALK(XS_), NL(1), P(ROW, XS_, 0), P(IG, ITEM(XS_, 0), 0), NL(0), P(MUL, 0, 0),
+        P(ADD, 0, 0), NL(0), P(ADD, 0, 0), NL(0), P(ADD, 0, 0), NL(0), P(ADD, 0, 0), NL(0), P(ADD, 0, 0), NL(0), P(ADD, 0, 0), NS(1), CLOSE(), CLOSE();
+    NL(1), P(ST, N, 0);
+    END();
+    /* 20 a list's local read in the block (a step reads it in memory: not kept): ys = xs; zs = ys, three times a round */
+    BEGIN();
+    FILL(), P(LV, XS_, 0), P(PURE_OP_LOCAL_STORE, LIST_LOCAL(5, 0), 0), PI(0), LS(1), PI(0), PI(3), LOOP(0, INT);
+    for (int k = 0; k < 3; ++k) P(PURE_OP_LOCAL_LOAD, LIST_LOCAL(5, 0), 0), P(PURE_OP_LOCAL_STORE, LIST_LOCAL(6, 0), 0);
+    LL(1), LL(0), P(IADD, 0, 0), LS(1), CLOSE();
+    LL(1), P(ST, IV, 0);
+    END();
+    CHECK(cases == LOCALS_CASES && count <= LEN(locals_code) && !depth);
+    return count;
+}
+
+/* What it is for, counted in the code's length: a block's statement written five times over is four times that
+ * statement's words longer than the block with it once. y = x of two kept locals is a word (a move); x = x ^ y is a
+ * word (made in x's register, with no read and no store); x = x + 1 is two and its fault's way out three; and
+ * z = (x | y) & 0xFFFFFFFF is a word (the two operations' stencil, in z's register). */
+static void locals_lengths(Spec spec) {
+    enum { IV = LOCALS_I, INT = PURE_LOOP_INTEGER };
+    const struct { O body[6]; unsigned length, words; } counted[] = {
+        {{{PURE_OP_LOCAL_LOAD, I64_LOCAL(1), 0}, {PURE_OP_LOCAL_STORE, I64_LOCAL(2), 0}}, 2, 1},
+        {{{PURE_OP_LOCAL_LOAD, I64_LOCAL(1), 0}, {PURE_OP_LOCAL_LOAD, I64_LOCAL(2), 0}, {BITS, PURE_BITS_XOR, 0}, {PURE_OP_LOCAL_STORE, I64_LOCAL(1), 0}}, 4, 1},
+        {{{PURE_OP_LOCAL_LOAD, I64_LOCAL(1), 0}, IC(1), {IADD, 0, 0}, {PURE_OP_LOCAL_STORE, I64_LOCAL(1), 0}}, 4, 5},
+        {{{PURE_OP_LOCAL_LOAD, I64_LOCAL(1), 0}, {PURE_OP_LOCAL_LOAD, I64_LOCAL(2), 0}, {BITS, PURE_BITS_OR, 0}, IC(0xFFFFFFFF), {BITS, PURE_BITS_AND, 0},
+          {PURE_OP_LOCAL_STORE, I64_LOCAL(3), 0}}, 6, 1},
+    };
+    O *code = locals_code;
+    for (size_t k = 0; k < LEN(counted); ++k) {
+        size_t bytes[2];
+        for (unsigned times = 1; times <= 5; times += 4) {
+            /* x = 1; y = 2; z = 3; for i in 0 .. 3 { the statement, `times` times; y = y + z; z = z + x } (each of the three read in the block) */
+            unsigned count = 0, depth = 0, opened[1];
+            PI(1), LS(1), PI(2), LS(2), PI(3), LS(3), PI(0), PI(3), LOOP(0, INT);
+            for (unsigned t = 0; t < times; ++t)
+                for (unsigned i = 0; i < counted[k].length; ++i) code[count++] = counted[k].body[i];
+            LL(2), LL(3), P(IADD, 0, 0), LS(2), LL(3), LL(1), P(IADD, 0, 0), LS(3), CLOSE();
+            LL(1), LL(2), P(IADD, 0, 0), LL(3), P(IADD, 0, 0), P(ST, IV, 0);
+            H one = {1, 0, count};
+            spec.in = locals_inputs, spec.ni = 1, spec.h = &one, spec.nh = 1, spec.o = code, spec.no = count;
+            CHECK(load(spec, &module_a) == PURE_OK && module_a.jit);
+            bytes[times > 1] = (size_t)((const unsigned char *)module_a.jit->sites - module_a.jit->memory);
+            pure_module_release(&module_a);
+        }
+        if (bytes[1] - bytes[0] != 4 * counted[k].words * sizeof(uint32_t)) {
+            fprintf(stderr, "emitted locals: statement %zu is %zu bytes of code a time, not %zu\n", k, (bytes[1] - bytes[0]) / 4,
+                    counted[k].words * sizeof(uint32_t));
+            abort();
+        }
+    }
+}
+#undef P
+#undef PI
+#undef LL
+#undef LS
+#undef NL
+#undef NS
+#undef BIT
+#undef BEGIN
+#undef END
+#undef LOOP
+#undef WALK
+#undef CLOSE
+#undef FILL
+#undef WAITING_OPS
+
+static void emitted_locals(void) {
+    enum { N = LOCALS_N, IV = LOCALS_I, LIST = LOCALS_LIST, CASES = LOCALS_CASES };
+    static const S nums[] = {{"n", 0}};
+    static const T states[] = {{"i", PURE_STATE_I64, 0}, {"let.xs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}};
+    static const RF fields[] = {{"v", 0, 0}};
+    static const R records[] = {{"One", fields, 1}};
+    FN function;
+    unsigned count = locals_cases(&function);
+    Spec spec = {nums, 1, locals_inputs, CASES, NULL, 0, locals_handlers, CASES, locals_code, count, NULL, 0, states, 2, NULL, 0, NULL, 0, records, 1, NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load_functions(spec, &function, 1, &module_a) != PURE_OK) { fprintf(stderr, "emitted locals: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load_functions(spec, &function, 1, &module_b) == PURE_OK && !module_b.jit);
+    /* The answers, as this C computes them. */
+    struct { bool has_i, has_n; int64_t i; double n; PureFault fault; } wanted[CASES] = {{0}};
+    const int64_t a0 = LOCALS_A, b0 = LOCALS_B, c0 = LOCALS_C;
+    int64_t acc = 1, x = 3, y = 10, z, s, w, m[12], all = 0;
+    double q = 0;
+    wanted[0].has_n = true, wanted[0].n = 4 + 4;
+    wanted[1].has_i = true, wanted[1].i = 45 * 100 + 9;
+    wanted[2].has_n = true, wanted[2].n = 382;
+    wanted[3].has_i = wanted[3].has_n = true, wanted[3].i = 20 * 1000 + 5, wanted[3].n = 10;
+    for (int64_t i = 0; i < 6; ++i) acc = 3 * acc + i, acc = acc + (acc & 0xFFFF) + acc % 7 + 1;
+    wanted[4].has_i = true, wanted[4].i = acc;
+    wanted[5].has_n = true, wanted[5].n = 148;
+    acc = 0;
+    for (int64_t i = 0; i < 4; ++i) acc += x, x += 5, acc += x, x = y, y += i, acc += 7, q += 2.5;
+    wanted[6].has_i = wanted[6].has_n = true, wanted[6].i = acc + (x + y) * 1000000, wanted[6].n = q;
+    acc = 0, x = 0x1234;
+    for (int64_t i = 0; i < 5; ++i) {
+        int64_t t = x & 0xFF, u;
+        x += 3, acc ^= t, u = x | i, x = i, acc = u + acc;
+    }
+    wanted[7].has_i = wanted[7].has_n = true, wanted[7].i = acc, wanted[7].n = (double)x;
+    wanted[8].has_i = true, wanted[8].i = waiting_ops(a0, b0, c0, 0);
+    acc = 0, x = a0;
+    for (int64_t i = 0; i < 3; ++i) x += i, acc = waiting_ops(x, b0, c0, acc);
+    wanted[9].has_i = true, wanted[9].i = acc;
+    for (int k = 0; k < 10; ++k) m[k] = INT64_C(0x0101010101) * (k + 1) + k;
+    for (int k = 0; k < 9; ++k) all ^= k % 3 == 0 ? m[k] & m[k + 1] : k % 3 == 1 ? m[k] | m[k + 1] : m[k] ^ m[k + 1];
+    wanted[10].has_i = true, wanted[10].i = all;
+    x = 0x5A5A;
+    for (int k = 0; k < 4; ++k) x = (x & 0xFF) + x, x = (x | 1) + x;
+    wanted[11].has_i = wanted[11].has_n = true, wanted[11].i = x, wanted[11].n = 1 + 4 + 9 + 16 + (3 + 3 + 3 + 4) + 5;
+    acc = 0, y = 100;
+    for (int64_t i = 0; i < 6; ++i) acc = i & 1 ? acc + i : acc - y, y -= i > 2 ? i : 0;
+    wanted[12].has_i = wanted[12].has_n = true, wanted[12].i = acc, wanted[12].n = (double)y;
+    wanted[13].has_i = true, wanted[13].i = 10 * 6 + 5 * 3 + 10 + 4;
+    x = INT64_C(1) << 31, y = INT64_C(1) << 31, z = 0x30000, s = 2, w = 5;
+    x *= y, w = y * w, z <<= 4, z <<= s, s = z << s, s = y - s, s = s + s, z = z * z;
+    wanted[14].has_i = true, wanted[14].i = x ^ w ^ z ^ s;
+    wanted[15].fault = wanted[16].fault = PURE_FAULT_OVERFLOW;
+    for (int k = 1; k <= 11; ++k) m[k] = INT64_C(0x1111) * k;
+    for (int64_t i = 0; i < 3; ++i) {
+        m[1] ^= m[2] ^ (m[3] + 1) ^ (m[4] + 1) ^ (m[5] + 1) ^ (m[6] + 1) ^ (m[7] + 1);
+        for (int k = 2; k <= 11; ++k) m[1] ^= m[k];
+        m[1] ^= i;
+    }
+    wanted[17].has_i = true, wanted[17].i = m[1];
+    wanted[18].has_i = true, wanted[18].i = 0 + 4 + 5 + 6 + 0 + 1 + 2 + 3;
+    wanted[19].has_n = true, wanted[19].n = (10 + 5 * 4) * (0 + 1 + 2);
+    wanted[20].has_i = true, wanted[20].i = 0 + 1 + 2;
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    for (uint32_t k = 0; k < CASES; ++k) {
+        PureResult ra = press(&a, k), rb = press(&b, k);
+        bool same = ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.values[IV].i64 == b.values[IV].i64 &&
+                    !memcmp(&a.values[N], &b.values[N], sizeof(a.values[N]));
+        bool right = (wanted[k].fault ? rb != PURE_OK && b.fault == wanted[k].fault : rb == PURE_OK) &&
+                     (!wanted[k].has_i || b.values[IV].i64 == wanted[k].i) && (!wanted[k].has_n || b.values[N].num == wanted[k].n);
+        if (!same || !right) {
+            fprintf(stderr, "emitted locals: case %u (instruction %u): result %d and %d, fault %d at %u and %d at %u, work %llu and %llu, "
+                            "i %lld and %lld (wanted %lld), n %g and %g (wanted %g)\n",
+                    (unsigned)k, (unsigned)locals_handlers[k].start, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc,
+                    (unsigned long long)a.work, (unsigned long long)b.work, (long long)a.values[IV].i64, (long long)b.values[IV].i64,
+                    (long long)wanted[k].i, a.values[N].num, b.values[N].num, wanted[k].n);
+            abort();
+        }
+    }
+    /* The buffer's stencils with the list not held as one: they leave the read and the write to the executor's step,
+     * the kept locals written to memory before it and read again after. */
+    CHECK(module_a.list_buffer[LIST] && a.lists[LIST]->pinned && b.lists[LIST]->pinned);
+    a.lists[LIST]->pinned = b.lists[LIST]->pinned = false;
+    a.values[N].num = b.values[N].num = 0, a.values[IV].i64 = b.values[IV].i64 = 0;
+    CHECK(press(&a, 11) == PURE_OK && press(&b, 11) == PURE_OK && a.work == b.work && a.values[N].num == wanted[11].n &&
+          b.values[N].num == wanted[11].n && a.values[IV].i64 == wanted[11].i && b.values[IV].i64 == wanted[11].i);
+    a.lists[LIST]->pinned = b.lists[LIST]->pinned = true;
+    /* Under every work budget: the same result, fault, place, work and states. */
+    unsigned passed = 0;
+    for (uint64_t budget = 1; budget <= 600; ++budget) {
+        pure_app_work(&a, budget), pure_app_work(&b, budget);
+        for (uint32_t k = 0; k < CASES; ++k) {
+            PureResult ra = press(&a, k), rb = press(&b, k);
+            CHECK(ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.values[IV].i64 == b.values[IV].i64 &&
+                  !memcmp(&a.values[N], &b.values[N], sizeof(a.values[N])));
+            passed += ra == PURE_OK;
+        }
+    }
+    CHECK(passed > 600 && passed < 600 * CASES);
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_b);
+    bool made = module_a.jit != NULL; /* (none where the emitter makes no code for the machine) */
+    pure_module_release(&module_a);
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (made) locals_lengths(spec);
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    puts("{\"emitted_locals\":\"kept-in-place-waiting\"}");
+}
+
 int main(void) {
 
     number_texts();
@@ -9246,6 +9652,7 @@ int main(void) {
     emitted_values();
     emitted_lists();
     emitted_rounds();
+    emitted_locals();
     view_bodies();
     ranges();
     keyed();
