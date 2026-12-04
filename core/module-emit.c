@@ -74,6 +74,7 @@ typedef struct { uint32_t pc, to, block, loop, limit; } Jump; /* a branch seen: 
  * are the code's own (a count's, of a kind the stencils take: an i64's or a number's). */
 typedef struct { uint32_t end, serial, body, iterate, after, pc, amount, kept; bool own, integer; } Open; /* (kept: its Kept + 1, or 0) */
 typedef struct { uint32_t pc, label; uint8_t kind; } Exit; /* a fault's way out: the instruction, the fault */
+typedef struct { int64_t bits; uint32_t at; } Constant; /* a number's constant: its 8 bytes, the word that reads them */
 /* A value of the stack: in its slot, a constant (its bits), a register, or an operation on i64s not yet made (IN_OP:
  * op, a stencil of one operation that has no fault; its operands' registers reg and other, and of them those that are
  * this value's own, own's bits 0 and 1: the others are kept locals'; its constant, bits). kind: what the verifier noted
@@ -117,6 +118,8 @@ typedef struct {
     size_t jump_count, jump_room;
     Exit *exits; /* those of the block being made whose code is not yet written */
     size_t exit_count, exit_room, exit_from; /* (exit_from: the word of the first branch to one of them) */
+    Constant *constants; /* and the numbers' constants its code read, their 8 bytes not yet written */
+    size_t constant_count, constant_room;
     Slow *slows; /* and the steps its stencils left to be written */
     size_t slow_count, slow_room;
     Kept *kepts;  /* each loop's locals kept in registers, of the loops that keep any */
@@ -233,6 +236,36 @@ static void put_exits(Emit *e, bool over) {
     }
     if (over) bind(e, past);
     e->exit_count = 0;
+}
+
+/* A number's constant in a d register. 0 is made there. Any other is read from 8 bytes that lie after its block's code
+ * (put_constants): one word, where setting the bits 16 at a time in an x register and moving them is 2 to 5. (The two
+ * words are the emitter's own, as a call's are: no instruction means them.) */
+static void set_number(Emit *e, unsigned reg, int64_t bits) {
+    if (!bits) {
+        put(e, 0x2F00E400 | reg); /* movi dR, #0 */
+        return;
+    }
+    if (e->constant_count == e->constant_room && !room_for((void **)&e->constants, &e->constant_room, e->constant_count + 1, sizeof(*e->constants))) {
+        e->failed = true;
+        return;
+    }
+    e->constants[e->constant_count++] = (Constant){bits, (uint32_t)e->count};
+    put(e, 0x5C000000 | reg); /* ldr dR, the 8 bytes (how far: put_constants) */
+}
+
+/* The constants a block's code read, written after it (nothing runs into them: what is before ends in a branch), and
+ * each read told how far its 8 bytes are: 19 bits of words, so a read more than 1 MB before them fails the module's
+ * code (it runs in the executor). */
+static void put_constants(Emit *e) {
+    for (size_t i = 0; i < e->constant_count && !e->failed; ++i) {
+        const Constant *c = &e->constants[i];
+        if (e->count - c->at >= 1u << 18) e->failed = true;
+        else e->words[c->at] |= (uint32_t)(e->count - c->at) << 5;
+        put(e, (uint32_t)(uint64_t)c->bits);
+        put(e, (uint32_t)((uint64_t)c->bits >> 32));
+    }
+    e->constant_count = 0;
 }
 
 /* A stencil placed that has ways out, or that the words have no room for yet: the room, then each way out fixed (head
@@ -436,11 +469,7 @@ static unsigned in_register(Emit *e, unsigned slot, bool d) {
             v->owner = UINT16_MAX;
         }
         else if (!d) set_bits(e, r, v->bits);
-        else {
-            set_bits(e, X_TEMP, v->bits);
-            registers[0] = X_TEMP;
-            place(e, ST_BITS_NUM, registers, NULL, 0, 0);
-        }
+        else set_number(e, r, v->bits);
         v->where = d ? IN_D : IN_X, v->reg = (uint8_t)r;
     }
     if (d) e->held_d |= (uint16_t)(1u << v->reg);
@@ -894,10 +923,10 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
                 if (top->local == at + 1) { /* (made there) */
                 } else if (top->where == IN_SLOT) place_with(e, kept ? ST_LOAD_NUM_AT : ST_LOAD_AT, to, slot_at(h - 1), pc);
                 else if (top->where == IN_CONST && !kept) set_bits(e, reg, top->bits);
+                else if (top->where == IN_CONST) set_number(e, reg, top->bits);
                 else {
-                    to[0] = top->where == IN_CONST ? X_TEMP : top->reg;
-                    if (top->where == IN_CONST) set_bits(e, X_TEMP, top->bits);
-                    place(e, top->where == IN_CONST ? ST_BITS_NUM : kept ? ST_MOVE_NUM : ST_MOVE, to, NULL, 0, pc);
+                    to[0] = top->reg;
+                    place(e, kept ? ST_MOVE_NUM : ST_MOVE, to, NULL, 0, pc);
                 }
             }
             pop(e, 1);
@@ -1069,6 +1098,65 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
     }
 }
 
+/* The JZ that takes the value of the instruction at pc straight from it, or 0: the instruction a relation of two
+ * numbers or of two i64s, an AND, an OR, or a NOT; between it and the JZ nothing but NOTs (*nots: how many NOTs the
+ * value goes through, the instruction's own among them); none of them a place another way comes to; all before
+ * `end`, the block's (a loop's block ends with nothing on the stack, so no value passes its end). An instruction whose
+ * value the verifier knows is none: its value is a constant, with no code. */
+static uint32_t taken_by(const Emit *e, uint32_t pc, uint32_t end, unsigned *nots) {
+    const PureOp *code = e->m->code;
+    uint32_t at = pc + 1;
+    switch (code[pc].op) {
+    case PURE_OP_LT: case PURE_OP_LE: case PURE_OP_GT: case PURE_OP_GE: case PURE_OP_EQ: case PURE_OP_NE: case PURE_OP_I64_COMPARE:
+    case PURE_OP_AND: case PURE_OP_OR: case PURE_OP_NOT: break;
+    default: return 0;
+    }
+    if (pure_known_is(e->m, pc)) return 0;
+    *nots = code[pc].op == PURE_OP_NOT;
+    for (; at < end && !e->joins[at]; ++at, ++*nots) {
+        if (code[at].op == PURE_OP_JZ) return at;
+        if (code[at].op != PURE_OP_NOT) break;
+    }
+    return 0;
+}
+
+/* The instruction at pc and the JZ that takes its value (taken_by), in one stencil: the branch to `to` when the value
+ * is 0 (the library's UNLESS_), or, the NOTs odd, when its NOT is (IF_). The stencil is the C of the instruction's
+ * meaning and of JZ's: nothing here turns a relation round. An i64's right operand that is a small constant, or 0 where
+ * the relation is equal or not, is the stencil's. The operands come off the stack, their registers theirs until the
+ * branch; what is under them is in its slots before it, as before any branch. */
+static void branch_on(Emit *e, uint32_t pc, unsigned nots, uint32_t to) {
+#define BOTH(name) {ST_UNLESS_##name, ST_IF_##name}
+    static const uint16_t numbers[PURE_OP_COUNT][2] = {
+        [PURE_OP_LT] = BOTH(NUM_LT), [PURE_OP_LE] = BOTH(NUM_LE), [PURE_OP_GT] = BOTH(NUM_GT), [PURE_OP_GE] = BOTH(NUM_GE),
+        [PURE_OP_EQ] = BOTH(NUM_EQ), [PURE_OP_NE] = BOTH(NUM_NE), [PURE_OP_AND] = BOTH(NUM_AND), [PURE_OP_OR] = BOTH(NUM_OR),
+        [PURE_OP_NOT] = {ST_IF_ZERO_NUM, ST_IF_NUM}}; /* (of a number as it is: its own NOT is among the NOTs counted) */
+    static const uint16_t related[][3][2] = { /* of two registers; of one and a small constant; of one and 0 (equal or not) */
+        [PURE_LESS] = {BOTH(LT), BOTH(LT_SMALL)}, [PURE_LESS_EQUAL] = {BOTH(LE), BOTH(LE_SMALL)},
+        [PURE_GREATER] = {BOTH(GT), BOTH(GT_SMALL)}, [PURE_GREATER_EQUAL] = {BOTH(GE), BOTH(GE_SMALL)},
+        [PURE_EQUAL] = {BOTH(EQ), BOTH(EQ_SMALL), BOTH(EQ_ZERO)}, [PURE_NOT_EQUAL] = {BOTH(NE), BOTH(NE_SMALL), BOTH(NE_ZERO)}};
+#undef BOTH
+    const PureOp *op = &e->m->code[pc];
+    bool integers = op->op == PURE_OP_I64_COMPARE, written = false;
+    unsigned h = e->height, takes = op->op == PURE_OP_NOT ? 1 : 2, odd = nots & 1, small;
+    unsigned stencil = integers ? related[op->arg][0][odd] : numbers[op->op][odd];
+    const Value *right = &e->stack[h - 1];
+    int64_t constant = right->bits;
+    const int64_t *constants = NULL;
+    uint8_t registers[2] = {(uint8_t)in_register(e, h - takes, !integers), 0};
+    if (integers && right->where == IN_CONST && !constant && op->arg >= PURE_EQUAL) stencil = related[op->arg][2][odd];
+    else if (integers && right->where == IN_CONST && (small = taking(related[op->arg][1][odd], constant, &written)) != STENCIL_NONE) {
+        stencil = small;
+        if (!written) constants = &constant;
+    } else if (takes == 2) registers[1] = (uint8_t)in_register(e, h - 1, !integers);
+    Value taken[2] = {e->stack[h - takes], e->stack[h - 1]};
+    e->height = h - takes;
+    settle(e);
+    place(e, stencil, registers, constants, to, pc);
+    release(e);
+    for (unsigned k = 0; k < takes; ++k) free_value(e, &taken[k]);
+}
+
 /* A branch at pc to an instruction's number, noted to be held to its block and loop (emit_block's end). */
 static bool note_jump(Emit *e, uint32_t pc, uint32_t to, uint32_t block, const Open *open, unsigned depth, uint32_t end) {
     if (!room_for((void **)&e->jumps, &e->jump_room, e->jump_count + 1, sizeof(*e->jumps))) return false;
@@ -1146,6 +1234,14 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
         apart = false;
         e->where[pc][0] = serial, e->where[pc][1] = depth ? open[depth - 1].serial : 0;
         if (e->height != m->height[pc] - below) { e->failed = true; break; } /* the stack is as high as the verifier noted */
+        unsigned nots = 0;
+        uint32_t jz = taken_by(e, pc, end, &nots);
+        if (jz) { /* its value is a JZ's at once: the two are one stencil, and the NOTs between have no code */
+            if (!note_jump(e, jz, m->code[jz].arg, serial, open, depth, end)) { e->failed = true; break; }
+            branch_on(e, pc, nots, label_to(open, depth, end, done, m->code[jz].arg));
+            pc = jz + 1;
+            continue;
+        }
         switch (op->op) {
         case PURE_OP_JZ: { /* the top taken off; the branch if it is 0 as a number (the executor's top->num == 0) */
             if (!e->height) { e->failed = true; break; }
@@ -1245,6 +1341,7 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
     branch(e, B, e->leave);
     put_exits(e, false);
     put_slows(e);
+    put_constants(e);
     /* Each branch stays where it is: to where its own loop's block ends (the block's, in no loop), or to an instruction
      * of that block that is in no loop within it. */
     for (size_t i = first_jump; i < e->jump_count && !e->failed; ++i) {
@@ -1402,7 +1499,7 @@ struct PureJit *pure_emit_make(const PureModule *m) {
             ok = false;
     } else
         ok = false;
-    if (e) free(e->words), free(e->labels), free(e->fixes), free(e->jumps), free(e->exits), free(e->slows), free(e->open), free(e->where), free(e->sites), free(e->joins), free(e->kepts);
+    if (e) free(e->words), free(e->labels), free(e->fixes), free(e->jumps), free(e->exits), free(e->constants), free(e->slows), free(e->open), free(e->where), free(e->sites), free(e->joins), free(e->kepts);
     free(e), free(entries);
     if (!ok) {
         pure_jit_free(jit);

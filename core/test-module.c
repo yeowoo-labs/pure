@@ -392,7 +392,7 @@ static bool emitting(void) {
 static struct PureJit *code_again(const PureModule *m) { return emitting() ? pure_emit_make(m) : pure_jit_make(m); }
 
 static PureResult load(Spec spec, PureModule *out) {
-    static unsigned char bytes[65536];
+    static unsigned char bytes[1 << 18]; /* (expand's 8,192 instructions are 16 bytes each) */
     size_t size = build(bytes, spec);
     PureResult result = pure_module_load(bytes, size, out, error, sizeof(error));
 #if defined(__aarch64__) && defined(__linux__)
@@ -8713,10 +8713,11 @@ static void emitted_flow(void) {
           !pure_jit_code(module_a.jit, module_a.function[0].code)); /* (a function's code is entered by a CALL alone) */
     /* What the emitter does not know it makes no code of (the verifier refuses each of these; here the loaded code is
      * changed by hand): a branch into a loop's block from outside it, a branch that goes back, a BREAK in no loop, a
-     * RETURN in no function, a loop's block past its block's end. */
+     * RETURN in no function, a loop's block past its block's end; and of a JZ that its comparison's code takes, one
+     * that goes back and one that leaves its loop's block for a place past it. */
     const struct { uint32_t pc; PureOp op; } unknown[] = {
         {28, {.op = JMP, .arg = 34}}, {38, {.op = JMP, .arg = 34}}, {26, {.op = BREAK_}}, {26, {.op = RET}},
-        {33, {.op = LOOP_, .arg = 1 | PURE_LOOP_INTEGER | 40u << 16}},
+        {33, {.op = LOOP_, .arg = 1 | PURE_LOOP_INTEGER | 40u << 16}}, {55, {.op = JZ, .arg = 34}}, {37, {.op = JZ, .arg = 60}},
     };
     for (size_t k = 0; k < LEN(unknown); ++k) {
         PureOp was = module_a.code[unknown[k].pc];
@@ -9610,6 +9611,429 @@ static void emitted_locals(void) {
     puts("{\"emitted_locals\":\"kept-in-place-waiting\"}");
 }
 
+/* The emitted code's branches (docs/design/030): an instruction whose value a JZ takes (a comparison of numbers or of
+ * i64s, an AND, an OR, a NOT, through the NOTs between them and the JZ) is one stencil with the branch, and a number's
+ * constant is 0 made in place or 8 bytes read after the code. A condition here is a bit of an i64
+ * (acc = acc * 2 + the condition, by a branch over the + 1), computed beside it in C. */
+enum { BRANCH_N, BRANCH_M, BRANCH_I, BRANCH_CASES = 16 };
+static O branch_code[8192];
+static H branch_handlers[BRANCH_CASES];
+static I branch_inputs[BRANCH_CASES];
+static char branch_names[BRANCH_CASES][8], branch_keys[BRANCH_CASES][8];
+static struct { bool has_n, has_m; int64_t i; double n, m; } branch_wanted[BRANCH_CASES];
+static unsigned branch_count, branch_cases, branch_bits, branch_conditions;
+static int64_t branch_acc;
+static bool branch_value;
+#define P(...) (branch_code[branch_count++] = (O){__VA_ARGS__})
+#define PI(v) (branch_code[branch_count++] = IC(v))
+#define LL(slot) P(PURE_OP_LOCAL_LOAD, I64_LOCAL(slot), 0)
+#define LS(slot) P(PURE_OP_LOCAL_STORE, I64_LOCAL(slot), 0)
+#define NL(slot) P(PURE_OP_LOCAL_LOAD, (slot), 0)
+#define NS(slot) P(PURE_OP_LOCAL_STORE, (slot), 0)
+#define BL(slot) P(PURE_OP_LOCAL_LOAD, (slot) | 2u << 8, 0)
+#define BS(slot) P(PURE_OP_LOCAL_STORE, (slot) | 2u << 8, 0)
+#define NUM(v) P(C, 0, (v))
+#define FLAG(v) P(C, 1, (v))
+#define IF() (at = branch_count, P(JZ, 0, 0))
+#define FI() (branch_code[at].arg = branch_count)
+#define LOOP(slot, flags) (opened[depth++] = branch_count, P(PURE_OP_LOOP, (slot) | (flags), 0))
+#define CLOSE() (--depth, branch_code[opened[depth]].arg |= (branch_count - opened[depth] - 1) << 16)
+
+/* A handler: acc (the i64 local 0) = 1 ... i = acc. */
+static void branch_begin(void) {
+    unsigned c = branch_cases;
+    snprintf(branch_names[c], 8, "c%u", c), snprintf(branch_keys[c], 8, "Key%c", 'A' + (int)c);
+    branch_inputs[c] = (I){branch_names[c], branch_keys[c], 0, NULL, 0}, branch_handlers[c] = (H){2 * c + 1, branch_count, 0};
+    PI(1), LS(0);
+    branch_acc = 1, branch_bits = 0;
+}
+static void branch_end(void) {
+    LL(0), P(ST, BRANCH_I, 0);
+    branch_wanted[branch_cases].i = branch_acc;
+    branch_handlers[branch_cases].length = branch_count - branch_handlers[branch_cases].start, ++branch_cases;
+}
+/* Room in acc for that many conditions more: another handler where there is none. */
+static void branch_room(unsigned many) {
+    if (branch_bits + many > 60) branch_end(), branch_begin();
+}
+/* acc = acc * 2 + a condition: what is before the condition's instructions and what is after them. value: acc * 2 lies
+ * on the stack across the branch, whose target is then where two ways meet with a value; else it is stored first and
+ * the target is reached with nothing. nots: so many NOTs between the condition and its JZ; is: what the condition is. */
+static void bit_begin(bool value) {
+    LL(0), PI(2), P(IMUL, 0, 0);
+    if (!value) LS(0);
+    branch_value = value;
+}
+static void bit_end(unsigned nots, bool is) {
+    for (unsigned k = 0; k < nots; ++k) P(PURE_OP_NOT, 0, 0);
+    unsigned at = branch_count;
+    P(JZ, 0, 0);
+    if (branch_value) PI(1), P(IADD, 0, 0), branch_code[at].arg = branch_count, LS(0);
+    else LL(0), PI(1), P(IADD, 0, 0), LS(0), branch_code[at].arg = branch_count;
+    branch_acc = branch_acc * 2 + ((nots & 1) != is), ++branch_bits, ++branch_conditions;
+}
+/* What a relation is of two numbers and of two i64s, as C has it (not the runtime's own function of an order). */
+static bool holds(unsigned relation, double a, double b) {
+    switch (relation) {
+    case PURE_LESS: return a < b;
+    case PURE_LESS_EQUAL: return a <= b;
+    case PURE_GREATER: return a > b;
+    case PURE_GREATER_EQUAL: return a >= b;
+    case PURE_EQUAL: return a == b;
+    default: return a != b;
+    }
+}
+static bool holds_wholes(unsigned relation, int64_t a, int64_t b) {
+    switch (relation) {
+    case PURE_LESS: return a < b;
+    case PURE_LESS_EQUAL: return a <= b;
+    case PURE_GREATER: return a > b;
+    case PURE_GREATER_EQUAL: return a >= b;
+    case PURE_EQUAL: return a == b;
+    default: return a != b;
+    }
+}
+
+/* The handlers of one of three modules (a module of these tests is 8,192 instructions at most); how many instructions. */
+static unsigned branch_build(unsigned part) {
+    static const uint8_t ops[] = {PURE_OP_LT, PURE_OP_LE, PURE_OP_GT, PURE_OP_GE, PURE_OP_EQ, PURE_OP_NE};
+    static const double pairs[][2] = {{1.5, 2.25}, {2.25, 1.5}, {1.5, 1.5}, {0.0, -0.0}, {-0.0, 0.0}, {-1e300, 1e300}, {1e300, 1e300}, {-3, -3.5}};
+    /* (the two least numbers above 0 and one of 4,095 times the least: their 8 bytes read as an i64 are 1, 2 and 4095,
+     * which an i64's comparison takes in its own field; a number's does not) */
+    static const double held[] = {1.5, -0.0, 0.0, 0x0.0000000000001p-1022},
+                        constants[] = {0.0, -0.0, 1.5, 2.5, -1e300, 0.1, 0x0.0000000000001p-1022, 0x0.0000000000002p-1022, 0x0.0000000000fffp-1022};
+    static const int64_t wholes[][2] = {{3, 4}, {4, 3}, {3, 3}, {INT64_MIN, INT64_MAX}, {INT64_MAX, INT64_MIN}, {-1, 0}, {0, -1}, {INT64_MIN, INT64_MIN}};
+    static const int64_t xs[] = {0, 5, -1, 4096, 65535, 65536}, ks[] = {0, 1, 4095, 4096, -1, INT64_C(1) << 40};
+    unsigned at, other, depth = 0, opened[2];
+    branch_count = branch_cases = branch_conditions = 0;
+    memset(branch_wanted, 0, sizeof(branch_wanted));
+    branch_begin();
+    if (part == 0) {
+        /* Two numbers in locals, by each relation: through no NOT, one, two. */
+        for (unsigned nots = 0; nots < 3; ++nots)
+            for (unsigned k = 0; k < LEN(pairs); ++k) {
+                branch_room(6);
+                NUM(pairs[k][0]), NS(1), NUM(pairs[k][1]), NS(2);
+                for (unsigned r = 0; r < 6; ++r)
+                    bit_begin((r + k) & 1), NL(1), NL(2), P(ops[r], 0, 0), bit_end(nots, holds(r, pairs[k][0], pairs[k][1]));
+            }
+        /* A number and a constant, the constant on either side: 0 (made in place), -0 and the others (read). */
+        for (unsigned i = 0; i < LEN(held); ++i)
+            for (unsigned k = 0; k < LEN(constants); ++k) {
+                branch_room(6);
+                NUM(held[i]), NS(1);
+                for (unsigned r = 0; r < 6; ++r) {
+                    bool left = (k + r) & 1;
+                    bit_begin(r & 1);
+                    if (left) NUM(constants[k]), NL(1);
+                    else NL(1), NUM(constants[k]);
+                    P(ops[r], 0, 0);
+                    bit_end((i + k) % 3, left ? holds(r, constants[k], held[i]) : holds(r, held[i], constants[k]));
+                }
+            }
+        /* AND and OR: of two bools in locals, and of two comparisons made on the stack ((x < 5) and (y >= 2.5)). */
+        for (unsigned p = 0; p < 2; ++p)
+            for (unsigned q = 0; q < 2; ++q) {
+                branch_room(10);
+                FLAG(p), BS(5), FLAG(q), BS(6), PI(p ? 3 : 7), LS(3), NUM(q ? 4.5 : 1.5), NS(1);
+                for (unsigned o = 0; o < 2; ++o)
+                    for (unsigned nots = 0; nots < 3; ++nots)
+                        bit_begin(nots & 1), BL(5), BL(6), P(o ? PURE_OP_OR : PURE_OP_AND, 0, 0), bit_end(nots, o ? p | q : p & q);
+                for (unsigned o = 0; o < 2; ++o)
+                    for (unsigned nots = 0; nots < 2; ++nots)
+                        bit_begin(o), LL(3), PI(5), P(ICMP, PURE_LESS, 0), NL(1), NUM(2.5), P(PURE_OP_GE, 0, 0), P(o ? PURE_OP_OR : PURE_OP_AND, 0, 0),
+                            bit_end(nots, o ? p | q : p & q);
+            }
+        /* A bool in a local: as it is, and through one NOT to three. */
+        for (unsigned p = 0; p < 2; ++p) {
+            branch_room(4);
+            FLAG(p), BS(5);
+            for (unsigned nots = 0; nots < 4; ++nots) bit_begin(nots & 1), BL(5), bit_end(nots, p);
+        }
+    }
+    if (part == 1) {
+        /* Two i64s in locals. */
+        for (unsigned nots = 0; nots < 3; ++nots)
+            for (unsigned k = 0; k < LEN(wholes); ++k) {
+                branch_room(6);
+                PI(wholes[k][0]), LS(3), PI(wholes[k][1]), LS(4);
+                for (unsigned r = 0; r < 6; ++r)
+                    bit_begin((r + k) & 1), LL(3), LL(4), P(ICMP, r, 0), bit_end(nots, holds_wholes(r, wholes[k][0], wholes[k][1]));
+            }
+        /* An i64 and a constant: 0, one the comparison's own field takes (to 4095), one it does not; on either side. */
+        for (unsigned i = 0; i < LEN(xs); ++i)
+            for (unsigned k = 0; k < LEN(ks); ++k) {
+                branch_room(12);
+                PI(xs[i]), LS(3);
+                for (unsigned r = 0; r < 6; ++r) {
+                    bit_begin(r & 1), LL(3), PI(ks[k]), P(ICMP, r, 0), bit_end((i + k + r) % 3, holds_wholes(r, xs[i], ks[k]));
+                    bit_begin(!(r & 1)), PI(ks[k]), LL(3), P(ICMP, r, 0), bit_end((i + k + r + 1) % 3, holds_wholes(r, ks[k], xs[i]));
+                }
+            }
+        /* And equal to a constant the comparison's field takes: the least and the greatest. */
+        for (unsigned i = 0; i < 2; ++i) {
+            branch_room(6);
+            PI(i ? 4095 : 1), LS(3);
+            for (unsigned r = 0; r < 6; ++r) bit_begin(r & 1), LL(3), PI(i ? 4095 : 1), P(ICMP, r, 0), bit_end((i + r) % 3, holds_wholes(r, 1, 1));
+        }
+        /* What is no branch's. */
+        for (unsigned p = 0; p < 2; ++p)
+            for (unsigned less = 0; less < 2; ++less) {
+                branch_room(6);
+                FLAG(p), BS(5), NUM(less ? 1 : 3), NS(1), NUM(2), NS(2);
+                /* a comparison's value stored */
+                NL(1), NL(2), P(PURE_OP_LT, 0, 0), BS(6), bit_begin(0), BL(6), bit_end(0, less);
+                /* two ways meet at the JZ, one of them the comparison's before it: if p { true } else { a < b } */
+                bit_begin(p), BL(5), at = branch_count, P(JZ, 0, 0), FLAG(1), other = branch_count, P(JMP, 0, 0);
+                branch_code[at].arg = branch_count, NL(1), NL(2), P(PURE_OP_LT, 0, 0), branch_code[other].arg = branch_count, bit_end(0, p | less);
+                /* and at a NOT: not (if p { false } else { a < b }) */
+                bit_begin(!p), BL(5), at = branch_count, P(JZ, 0, 0), FLAG(0), other = branch_count, P(JMP, 0, 0);
+                branch_code[at].arg = branch_count, NL(1), NL(2), P(PURE_OP_LT, 0, 0), branch_code[other].arg = branch_count, bit_end(1, !p && less);
+                /* constants compared (the verifier holds what they make: nothing is compared), and a constant taken */
+                bit_begin(0), NUM(1), NUM(2), P(less ? PURE_OP_LT : PURE_OP_GT, 0, 0), bit_end(p, less);
+                bit_begin(1), PI(3), PI(4), P(ICMP, less ? PURE_LESS : PURE_GREATER, 0), bit_end(p, less);
+                bit_begin(less), FLAG(p), bit_end(less, p);
+            }
+        /* Branches within branches, no place between them that ways meet: eight of i64s, five of numbers (each
+         * comparison's two registers are free again after it; there are 14 for i64s and 8 for numbers), the innermost
+         * condition holding or not. */
+        for (unsigned inner = 0; inner < 2; ++inner) {
+            unsigned ats[8];
+            branch_room(2);
+            PI(3), LS(3), PI(4), LS(4), NUM(1.5), NS(1), NUM(2.5), NS(2);
+            bit_begin(0);
+            for (unsigned k = 0; k < 8; ++k) LL(3), LL(4), P(ICMP, k < 7 || inner ? PURE_LESS : PURE_GREATER, 0), ats[k] = branch_count, P(JZ, 0, 0);
+            LL(0), PI(1), P(IADD, 0, 0), LS(0);
+            for (unsigned k = 0; k < 8; ++k) branch_code[ats[k]].arg = branch_count;
+            branch_acc = branch_acc * 2 + inner, ++branch_bits, ++branch_conditions;
+            bit_begin(0);
+            for (unsigned k = 0; k < 5; ++k) NL(1), NL(2), P(k < 4 || inner ? PURE_OP_LT : PURE_OP_GT, 0, 0), ats[k] = branch_count, P(JZ, 0, 0);
+            LL(0), PI(1), P(IADD, 0, 0), LS(0);
+            for (unsigned k = 0; k < 5; ++k) branch_code[ats[k]].arg = branch_count;
+            branch_acc = branch_acc * 2 + inner, ++branch_bits, ++branch_conditions;
+        }
+    }
+    if (part == 2) {
+        /* A counted loop whose block keeps its locals: the comparisons read the registers, an operation that waits is an
+         * operand, a BREAK leaves. for i in 0 .. 12 { if i < x { acc += i }; if not (i == 3) { acc += 100 };
+         * if i & 1 == 0 { acc *= 2 }; if q < 9 { q *= 1.5 }; if i > 5 and q >= 9 { acc += 1000 }; if acc > 5000 { break } } */
+        branch_end(), branch_begin();
+        PI(7), LS(3), NUM(2.5), NS(1), PI(5000), LS(4), PI(0), PI(12), LOOP(7, PURE_LOOP_INTEGER);
+        LL(7), LL(3), P(ICMP, PURE_LESS, 0), IF(), LL(0), LL(7), P(IADD, 0, 0), LS(0), FI();
+        LL(7), PI(3), P(ICMP, PURE_EQUAL, 0), P(PURE_OP_NOT, 0, 0), IF(), LL(0), PI(100), P(IADD, 0, 0), LS(0), FI();
+        LL(7), PI(1), P(BITS, PURE_BITS_AND, 0), PI(0), P(ICMP, PURE_EQUAL, 0), IF(), LL(0), PI(2), P(IMUL, 0, 0), LS(0), FI();
+        NL(1), NUM(9), P(PURE_OP_LT, 0, 0), IF(), NL(1), NUM(1.5), P(MUL, 0, 0), NS(1), FI();
+        LL(7), PI(5), P(ICMP, PURE_GREATER, 0), NL(1), NUM(9), P(PURE_OP_GE, 0, 0), P(PURE_OP_AND, 0, 0), IF(), LL(0), PI(1000), P(IADD, 0, 0), LS(0), FI();
+        LL(0), LL(4), P(ICMP, PURE_GREATER, 0), IF(), P(PURE_OP_BREAK, 0, 0), FI(), CLOSE();
+        LL(0), PI(16), P(IMUL, 0, 0), LL(7), P(IADD, 0, 0), LS(0), NL(1), P(ST, BRANCH_N, 0);
+        {
+            int64_t acc = 1, i, left = 11;
+            double q = 2.5;
+            for (i = 0; i < 12; ++i) {
+                if (i < 7) acc += i;
+                if (!(i == 3)) acc += 100;
+                if ((i & 1) == 0) acc *= 2;
+                if (q < 9) q *= 1.5;
+                if (i > 5 && q >= 9) acc += 1000;
+                if (acc > 5000) { left = i; break; }
+            }
+            branch_acc = acc * 16 + left, branch_wanted[branch_cases].has_n = true, branch_wanted[branch_cases].n = q;
+        }
+        /* A count of numbers, its locals kept: a constant stored to one is made in its register (0 in place, -0 read).
+         * for k in 0 .. 6 { if k >= 2 { if not (k == 4) { s += k } }; if k < 2.5 { t = z }; s += u; z = -0; u = 0 } */
+        branch_end(), branch_begin();
+        NUM(0), NS(9), NUM(1), NS(10), NUM(0), NS(11), NUM(3), NS(13), NUM(0), NUM(6), LOOP(8, 0);
+        NL(8), NUM(2), P(PURE_OP_GE, 0, 0), at = branch_count, P(JZ, 0, 0), NL(8), NUM(4), P(PURE_OP_EQ, 0, 0), P(PURE_OP_NOT, 0, 0), other = branch_count, P(JZ, 0, 0);
+        NL(9), NL(8), P(ADD, 0, 0), NS(9), branch_code[at].arg = branch_code[other].arg = branch_count;
+        NL(8), NUM(2.5), P(PURE_OP_LT, 0, 0), IF(), NL(10), NS(11), FI();
+        NL(9), NL(13), P(ADD, 0, 0), NS(9), NUM(-0.0), NS(10), NUM(0), NS(13), CLOSE();
+        NL(9), NL(11), P(ADD, 0, 0), P(ST, BRANCH_M, 0), NL(10), P(ST, BRANCH_N, 0);
+        {
+            double s = 0, z = 1, t = 0, u = 3;
+            for (int k = 0; k < 6; ++k) {
+                if (k >= 2 && !(k == 4)) s += k;
+                if (k < 2.5) t = z;
+                s += u, z = -0.0, u = 0;
+            }
+            branch_wanted[branch_cases].has_n = branch_wanted[branch_cases].has_m = true, branch_wanted[branch_cases].n = z, branch_wanted[branch_cases].m = s + t;
+        }
+        /* Numbers' constants: 24 of them, twice over. */
+        branch_end(), branch_begin();
+        double sum = 0;
+        NUM(0), NS(1);
+        for (unsigned j = 0; j < 48; ++j) {
+            double c = 0.1 + 0.37 * (j % 24);
+            NL(1), NUM(c), P(ADD, 0, 0), NS(1), sum += c;
+        }
+        NL(1), P(ST, BRANCH_N, 0);
+        branch_wanted[branch_cases].has_n = true, branch_wanted[branch_cases].n = sum;
+        /* A long block (1,200 constants; over 32 KB of code): each constant is read from after the block, over what
+         * lies between, and the comparisons' branches are among the block's. */
+        branch_end(), branch_begin();
+        sum = 0;
+        NUM(0), NS(1);
+        for (unsigned j = 0; j < 1200; ++j) {
+            double c = 1 + 0.25 * (j % 64);
+            NL(1), NUM(c), P(ADD, 0, 0), NS(1), sum += c;
+            if (j % 50 == 49) NL(1), NUM(c * 400), P(PURE_OP_GT, 0, 0), IF(), LL(0), PI(1), P(IADD, 0, 0), LS(0), FI(), branch_acc += sum > c * 400;
+        }
+        NL(1), P(ST, BRANCH_N, 0);
+        branch_wanted[branch_cases].has_n = true, branch_wanted[branch_cases].n = sum;
+    }
+    branch_end();
+    CHECK(branch_cases <= BRANCH_CASES && branch_count <= LEN(branch_code) && !depth);
+    return branch_count;
+}
+
+/* What it is for, counted in the code's length: a statement written five times over is four times that statement's
+ * words longer. Each is a condition and its branch (to the instruction after it), its operands read from memory. */
+static void branch_lengths(Spec spec) {
+    const struct { O body[5]; unsigned length, words; } counted[] = {
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_LT, 0, 0}, {JZ, 0, 0}}, 4, 4},  /* two reads, the comparison, the branch */
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {C, 0, 2.5}, {PURE_OP_LT, 0, 0}, {JZ, 0, 0}}, 4, 6},                 /* (the constant's read a word, and its 8 bytes) */
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {C, 0, 0}, {PURE_OP_LT, 0, 0}, {JZ, 0, 0}}, 4, 4},                   /* (0 made: a word) */
+        {{{PURE_OP_LOCAL_LOAD, I64_LOCAL(3), 0}, IC(7), {ICMP, PURE_LESS, 0}, {JZ, 0, 0}}, 4, 3},          /* (the constant in the comparison) */
+        {{{PURE_OP_LOCAL_LOAD, I64_LOCAL(3), 0}, IC(0), {ICMP, PURE_EQUAL, 0}, {JZ, 0, 0}}, 4, 2},         /* (a branch on 0) */
+        {{{PURE_OP_LOCAL_LOAD, 5 | 2u << 8, 0}, {PURE_OP_NOT, 0, 0}, {JZ, 0, 0}}, 3, 3},
+        {{{PURE_OP_LOCAL_LOAD, I64_LOCAL(3), 0}, {PURE_OP_LOCAL_LOAD, I64_LOCAL(4), 0}, {ICMP, PURE_LESS, 0}, {PURE_OP_NOT, 0, 0}, {JZ, 0, 0}}, 5, 4},
+        {{{PURE_OP_LOCAL_LOAD, 5 | 2u << 8, 0}, {PURE_OP_LOCAL_LOAD, 6 | 2u << 8, 0}, {PURE_OP_AND, 0, 0}, {JZ, 0, 0}}, 4, 6}, /* (0 made, each against it, the branch) */
+        {{{C, 0, 1.5}, {C, 0, 2.5}, {PURE_OP_LT, 0, 0}, {JZ, 0, 0}}, 4, 5}, /* (a value the verifier knows is no comparison's: the constant read, and the branch on it) */
+    };
+    for (size_t k = 0; k < LEN(counted); ++k) {
+        size_t bytes[2];
+        for (unsigned times = 1; times <= 5; times += 4) {
+            branch_count = 0;
+            NUM(1.5), NS(1), NUM(2.5), NS(2), PI(3), LS(3), PI(4), LS(4), FLAG(1), BS(5), FLAG(0), BS(6);
+            for (unsigned t = 0; t < times; ++t)
+                for (unsigned i = 0; i < counted[k].length; ++i) {
+                    branch_code[branch_count] = counted[k].body[i];
+                    if (branch_code[branch_count].op == JZ) branch_code[branch_count].arg = branch_count + 1;
+                    ++branch_count;
+                }
+            NL(1), P(ST, BRANCH_N, 0);
+            H one = {1, 0, branch_count};
+            spec.in = branch_inputs, spec.ni = 1, spec.h = &one, spec.nh = 1, spec.o = branch_code, spec.no = branch_count;
+            if (load(spec, &module_a) != PURE_OK || !module_a.jit) { fprintf(stderr, "emitted branches: statement %zu: %s\n", k, error); abort(); }
+            bytes[times > 1] = (size_t)((const unsigned char *)module_a.jit->sites - module_a.jit->memory);
+            pure_module_release(&module_a);
+        }
+        if (bytes[1] - bytes[0] != 4 * counted[k].words * sizeof(uint32_t)) {
+            fprintf(stderr, "emitted branches: statement %zu is %zu bytes of code a time, not %zu\n", k, (bytes[1] - bytes[0]) / 4,
+                    counted[k].words * sizeof(uint32_t));
+            abort();
+        }
+    }
+}
+#undef P
+#undef PI
+#undef LL
+#undef LS
+#undef NL
+#undef NS
+#undef BL
+#undef BS
+#undef NUM
+#undef FLAG
+#undef IF
+#undef FI
+#undef LOOP
+#undef CLOSE
+
+/* One of the three modules, on the emitted code and on the executor alone; whether code was made (none where the
+ * emitter makes none for the machine). */
+static bool branches_of(unsigned part, Spec *spec, unsigned *cases) {
+    enum { N = BRANCH_N, M = BRANCH_M, IV = BRANCH_I };
+    static const S nums[] = {{"n", 0}, {"m", 0}};
+    static const T states[] = {{"i", PURE_STATE_I64, 0}};
+    unsigned count = branch_build(part);
+    *cases = branch_cases;
+    *spec = (Spec){nums, 2, branch_inputs, branch_cases, NULL, 0, branch_handlers, branch_cases, branch_code, count, NULL, 0, states, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0};
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load(*spec, &module_a) != PURE_OK) { fprintf(stderr, "emitted branches: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load(*spec, &module_b) == PURE_OK && !module_b.jit);
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    for (uint32_t k = 0; k < branch_cases; ++k) {
+        PureResult ra = press(&a, k), rb = press(&b, k);
+        bool same = ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.values[IV].i64 == b.values[IV].i64 &&
+                    !memcmp(&a.values[N], &b.values[N], sizeof(a.values[N])) && !memcmp(&a.values[M], &b.values[M], sizeof(a.values[M]));
+        bool right = rb == PURE_OK && b.values[IV].i64 == branch_wanted[k].i &&
+                     (!branch_wanted[k].has_n || !memcmp(&b.values[N].num, &branch_wanted[k].n, sizeof(double))) &&
+                     (!branch_wanted[k].has_m || !memcmp(&b.values[M].num, &branch_wanted[k].m, sizeof(double)));
+        if (!same || !right) {
+            fprintf(stderr, "emitted branches: module %u, case %u (instruction %u): result %d and %d, fault %d at %u and %d at %u, work %llu and %llu, "
+                            "i %llx and %llx (wanted %llx), n %g and %g (wanted %g), m %g and %g (wanted %g)\n",
+                    part, (unsigned)k, (unsigned)branch_handlers[k].start, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc,
+                    (unsigned long long)a.work, (unsigned long long)b.work, (unsigned long long)a.values[IV].i64, (unsigned long long)b.values[IV].i64,
+                    (unsigned long long)branch_wanted[k].i, a.values[N].num, b.values[N].num, branch_wanted[k].n, a.values[M].num, b.values[M].num,
+                    branch_wanted[k].m);
+            abort();
+        }
+    }
+    /* Under every work budget: the same result, fault, place, work and states. */
+    unsigned passed = 0;
+    for (uint64_t budget = 1; budget <= 600; ++budget) {
+        pure_app_work(&a, budget), pure_app_work(&b, budget);
+        for (uint32_t k = 0; k < branch_cases; ++k) {
+            PureResult ra = press(&a, k), rb = press(&b, k);
+            CHECK(ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.values[IV].i64 == b.values[IV].i64 &&
+                  !memcmp(&a.values[N], &b.values[N], sizeof(a.values[N])) && !memcmp(&a.values[M], &b.values[M], sizeof(a.values[M])));
+            passed += ra == PURE_OK;
+        }
+    }
+    CHECK(passed < 600 * branch_cases && (part != 2 || passed));
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_b);
+    bool made = module_a.jit != NULL;
+    pure_module_release(&module_a);
+    return made;
+}
+
+/* The emitter reads no further than its block. A view's block is the last of the code and ends in a comparison; after
+ * the code are the constants' offsets (0, 7, 14, 20), which read as an instruction are a JZ (20) of 14. */
+static void branch_within(void) {
+    static const S nums[] = {{"n", 0}};
+    static const I inputs[] = {KEY("more", "KeyM")};
+    static const O code[] = {{L, 0, 0}, {C, 0, 2}, {ADD, 0, 0}, {ST, 0, 0}, {L, 0, 0}, {C, 0, 3}, {GT, 0, 0}};
+    static const H handlers[] = {{1, 0, 4}};
+    static const V views[] = {{"big", 4, 3 | BOOL_VIEW}};
+    static const char *const texts[] = {"aaaaaaa", "bbbbbbb", "cccccc", "d"};
+    Spec spec = {nums, 1, inputs, 1, views, 1, handlers, 1, code, LEN(code), NULL, 0, NULL, 0, texts, 4, NULL, 0, NULL, 0, NULL, 0};
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load(spec, &module_a) != PURE_OK) { fprintf(stderr, "a branch within its block: %s\n", error); abort(); }
+    const PureOp *after = module_a.code + module_a.code_count; /* (the module's own bytes: the offsets' table) */
+    CHECK(module_a.views == 1 && module_a.view_code[0].start + module_a.view_code[0].length == module_a.code_count &&
+          module_a.code[module_a.code_count - 1].op == PURE_OP_GT && (const void *)after == (const void *)module_a.constant_offset &&
+          module_a.constants == 4 && module_a.constant_offset[2] == 14 && module_a.constant_offset[3] == PURE_OP_JZ);
+    PureApp app;
+    CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK && number_view(&app, 0) == 0);
+    CHECK(press(&app, 0) == PURE_OK && number_view(&app, 0) == 0 && press(&app, 0) == PURE_OK && number_view(&app, 0) == 1);
+    pure_app_stop(&app);
+    pure_module_release(&module_a);
+}
+
+static void emitted_branches(void) {
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    unsigned cases = 0, conditions = 0, many;
+    bool made = true;
+    Spec spec;
+    for (unsigned part = 0; part < 3; ++part) made = branches_of(part, &spec, &many) && made, cases += many, conditions += branch_conditions;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (made) branch_lengths(spec);
+    branch_within();
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"emitted_branches\":{\"cases\":%u,\"conditions\":%u}}\n", cases, conditions);
+}
+
 int main(void) {
 
     number_texts();
@@ -9653,6 +10077,7 @@ int main(void) {
     emitted_lists();
     emitted_rounds();
     emitted_locals();
+    emitted_branches();
     view_bodies();
     ranges();
     keyed();

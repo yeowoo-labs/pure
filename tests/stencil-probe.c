@@ -3,13 +3,26 @@
  *
  *     STENCIL  N  N registers (a role's each)  M  M constants
  *
- * and each line of its output that stencil's words, filled, in hexadecimal. */
+ * and each line of its output that stencil's words, filled, in hexadecimal. With an argument (`takes`) each line is
+ *
+ *     STENCIL  HOLE  VALUE
+ *
+ * and its output 1 or 0: whether that constant's hole takes the value, as the emitter asks (stencil_takes). */
 #include "module-stencil.h"
 #include <inttypes.h>
 #include <stdio.h>
 
-int main(void) {
+int main(int argc, char **argv) {
     unsigned stencil, count;
+    (void)argv;
+    if (argc > 1) {
+        int64_t value;
+        while (scanf("%u %u %" SCNd64, &stencil, &count, &value) == 3) {
+            if (stencil >= STENCIL_COUNT || count >= stencils[stencil].consts) return 1;
+            puts(stencil_takes(&stencils[stencil], count, value) ? "1" : "0");
+        }
+        return 0;
+    }
     while (scanf("%u %u", &stencil, &count) == 2) {
         uint8_t registers[8] = {0};
         int64_t constants[4] = {0};

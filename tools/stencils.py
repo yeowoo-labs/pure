@@ -177,17 +177,12 @@ def code_of(tree, roles, consts, body, site=2):
     if t == 'keep':  # 16 bits put at a place of a value, the rest of it kept
         a, k = code_of(tree[2], roles, consts, body), code_of(tree[3], roles, consts, body)
         return f'(i64)(((uint64_t)({a}) & ~(UINT64_C(0xFFFF) << {tree[1]})) | (uint64_t)({k}) << {tree[1]})'
-    kids = [code_of(k, roles, consts, body, n) for n, k in enumerate(tree[1:])] if t not in ('if', 'if2', 'un', 'rel', 'ifnum') else []
+    kids = [code_of(k, roles, consts, body, n) for n, k in enumerate(tree[1:])] if t not in ('if2', 'un', 'rel') else []
     if t == 'un':  # NEG, NOT, FLOOR
         return f'pure_op_{tree[1]}({code_of(tree[2], roles, consts, body, 0)})'
     if t == 'rel':  # I64_COMPARE's value: a bool, which is a number
         a, b = code_of(tree[2], roles, consts, body, 0), code_of(tree[3], roles, consts, body, 1)
         return f'(double)pure_op_i64_related({RELATIONS[tree[1]]}, {a}, {b})'
-    if t == 'ifnum':  # a number's relation as a branch's condition
-        a, b = code_of(tree[2], roles, consts, body, 0), code_of(tree[3], roles, consts, body, 1)
-        r = f't{len(body)}'
-        body.append(f'double {r}; (void)pure_op_number({NUMBER[tree[1]][0]}, {a}, {b}, &{r});')
-        return f'{r} != 0'
     if t == 'zero':  # what JZ branches on: a number that is 0
         return f'({kids[0]}) == 0'
     if t == 'whole':  # a position that is no whole number
@@ -212,9 +207,6 @@ def code_of(tree, roles, consts, body, site=2):
         return f'(uint64_t)({kids[0]}) >= (uint64_t)({kids[1]})'
     if t == 'lt':
         return f'({kids[0]}) < ({kids[1]})'
-    if t == 'if':  # two i64s related: I64_COMPARE's meaning (written for a relation that is known), as a branch's condition
-        a, b = code_of(tree[2], roles, consts, body, 0), code_of(tree[3], roles, consts, body, 1)
-        return f'pure_op_i64_related({RELATIONS[tree[1]]}, {a}, {b})'
     assert t == 'if2', tree  # two of them, a branch when either (|) or both (&) hold
     return f'(({code_of(tree[2], roles, consts, body)}) {tree[1]} ({code_of(tree[3], roles, consts, body)}))'
 
@@ -306,6 +298,8 @@ LABEL = re.compile(r'^(\.L\w+):\s*(//.*)?$')
 STUB = re.compile(r'^\s+b\s+(next|head|fail|lose\d_\d+)\s*$')
 GONE = re.compile(r'^\s+(b|ret|br)\b(?!\.)')
 NAME = re.compile(r'(?<![\w.])\.L\w+')
+FLAG_OTHER = {a: b for pair in ('eq ne', 'cs cc', 'hs lo', 'mi pl', 'vs vc', 'hi ls', 'ge lt', 'gt le') for a, b in (pair.split(), pair.split()[::-1])}
+FLAG_OVER = re.compile(r'^\s+b\.?(' + '|'.join(FLAG_OTHER) + r')\s+next\s*$')
 
 
 def threaded(asm):
@@ -327,7 +321,17 @@ def threaded(asm):
         if t and GONE.match(lines[code[i - 1]]):
             to[m.group(1)] = t.group(1)
             kill |= {at, code[i]}
-    return '\n'.join('' if k in kill else NAME.sub(lambda m: to.get(m.group(0), m.group(0)), l) if '.L' in l else l for k, l in enumerate(lines))
+    lines = ['' if k in kill else NAME.sub(lambda m: to.get(m.group(0), m.group(0)), l) if '.L' in l else l for k, l in enumerate(lines)]
+    # A function that ends `b.cc next; b there` ends `b.!cc there; b next`: the compiler does not turn a comparison
+    # of numbers about (a < b is not the other way of a >= b where one is no number), but a condition of the flags has
+    # its exact other, whatever set them.
+    code = [k for k, l in enumerate(lines) if l.strip() and not l.strip().startswith(('.', '//', '#')) and not re.match(r'^[\w.$]+:', l.strip())]
+    for i, k in enumerate(code[:-1]):
+        over, last = FLAG_OVER.match(lines[k]), STUB.match(lines[code[i + 1]])
+        ends = code[i + 2] if i + 2 < len(code) else len(lines)
+        if over and last and any(l.strip() == '.cfi_endproc' for l in lines[code[i + 1]:ends]) and not any(l.strip() for l in lines[k + 1:code[i + 1]]):
+            lines[k], lines[code[i + 1]] = f'\tb{FLAG_OTHER[over.group(1)]}\t{last.group(1)}', '\tb\tnext'
+    return '\n'.join(lines)
 
 
 class Compiler:
@@ -674,15 +678,22 @@ def shapes():
     for name, sym in (('ADD', '+'), ('SUB', '-'), ('MUL', '*'), ('DIV', '/'), ('MIN', 'min'), ('MAX', 'max'), ('LT', '<'), ('LE', '<='),
                       ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!='), ('AND', 'and'), ('OR', 'or')):
         named[f'NUM_{name}'] = spec('set', ('num', sym, D, D), out='d')  # a number's instruction; a relation's value is 0 or 1
-    for name, sym in (('LT', '<'), ('LE', '<='), ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!=')):
-        named[f'IF_NUM_{name}'] = spec('branch', ('ifnum', sym, D, D))       # a branch on two numbers' relation
+    relations = (('LT', '<'), ('LE', '<='), ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!='))
+    # A JZ that takes its value straight from the instruction that makes it is one stencil with it: the branch when that
+    # value is 0 (UNLESS_), or, with a NOT between the two, when its NOT is 0 (IF_). Each is the C of the instruction's
+    # own meaning and of JZ's; no relation is turned round here (of two numbers, one a NaN, neither < nor >= holds).
+    taken = lambda tree, nots: spec('branch', ('zero', ('un', 'not', tree) if nots else tree))
+    for name, sym in relations + (('AND', 'and'), ('OR', 'or')):  # of two numbers: a relation, an AND, an OR
+        named[f'UNLESS_NUM_{name}'], named[f'IF_NUM_{name}'] = taken(('num', sym, D, D), 0), taken(('num', sym, D, D), 1)
+    named['IF_NUM'] = taken(D, 1)  # of a number, a NOT and the JZ (IF_ZERO_NUM is the JZ alone)
+    for name, sym in relations:
         named[f'REL_{name}'] = spec('set', ('rel', sym, R, R), out='d')      # I64_COMPARE's value
     column = ('load', R, ('c', 'O'))  # a list's column: its array's address in a slot of a block
     named.update({'COLUMN_LOAD': spec('set', ('load', column, R)), 'COLUMN_STORE': spec('store', ('store', column, R, R))})
-    for name, sym in (('LT', '<'), ('LE', '<='), ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!=')):  # a branch on I64_COMPARE
-        named[f'IF_{name}'] = spec('branch', ('if', sym, R, R))
-        named[f'IF_{name}_SMALL'] = spec('branch', ('if', sym, R, ('c', 'I')))
-        named[f'IF_{name}_ZERO'] = spec('branch', ('if', sym, R, ('n', 0)))
+    for name, sym in relations:  # and of I64_COMPARE's value: of two registers, of one and a small constant; equal to 0 or not
+        # (an order against 0 is the compiler's test of the sign's bit, which reaches 32 KB where a JZ reaches 1 MB: not made)
+        for form, right in (('', R), ('_SMALL', ('c', 'I'))) + ((('_ZERO', ('n', 0)),) if name in ('EQ', 'NE') else ()):
+            named[f'UNLESS_{name}{form}'], named[f'IF_{name}{form}'] = taken(('rel', sym, R, right), 0), taken(('rel', sym, R, right), 1)
     pairs = []
     for op in OPS:
         for x, y in [(x, y) for x in singles for y in leaves_of(op) + singles] + [(R, y) for y in singles]:
@@ -1040,9 +1051,25 @@ def probe(binary):
                 unlike += 1
                 if unlike <= 8:
                     print(f'stencil {n} ({order[n]}) regs {regs} consts {v}: its filler {line}, its holes {[f"{w:08x}" for w in kept_words(st, instance(st, regs, v))]}', file=sys.stderr)
+        # What a hole takes is the reader's to say (stencil_takes), and the emitter asks it before it fills: held to what
+        # the generator knows of each hole, on the ends of its class and one past them, on every value of the class the
+        # hole does not take, and, where the hole is a table of amounts, on every amount.
+        asked = []
+        for n, key in enumerate(order):
+            for h, k in enumerate(lib[key]['consts']):
+                lo, hi = CLASSES[k['cls']]
+                values = {lo - 1, lo, lo + 1, hi - 1, hi, hi + 1, *k['except']} | (set(range(lo, hi + 1)) if 'table' in k else set())
+                asked += [(n, h, v, lo <= v <= hi and (v in k['table'] if 'table' in k else v not in k['except'])) for v in sorted(values)]
+        said = subprocess.run([binary, 'takes'], input=''.join(f'{n} {h} {v}\n' for n, h, v, _ in asked), capture_output=True, text=True).stdout.split()
+        refused = abs(len(asked) - len(said))
+        for (n, h, v, want), got in zip(asked, said):
+            if (got == '1') != want:
+                refused += 1
+                if refused <= 8:
+                    print(f'stencil {n} ({order[n]}): its hole {h} {"takes" if got == "1" else "does not take"} {v}', file=sys.stderr)
         print(json.dumps({'stencils': len(order), 'filled': len(asks), 'differ': wrong, 'of_two_constants': len(plan), 'pairs': two, 'pairs_differ': apart,
-                          'fillers_held': len(held), 'fillers_differ': unlike}))
-        return wrong + apart + unlike
+                          'fillers_held': len(held), 'fillers_differ': unlike, 'takes_held': len(asked), 'takes_differ': refused}))
+        return wrong + apart + unlike + refused
 
 
 if __name__ == '__main__':
