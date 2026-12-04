@@ -517,6 +517,27 @@ typedef struct {
 } Flow;
 static _Thread_local Flow *flowing; /* the load's, while it verifies */
 
+/* The constants the values on the walk's stack are, where the load notes the constants its instructions make
+ * (known_step, below): where it will make code of the blocks, which reads them (PURE_EMIT=1), and in the builds that
+ * hold the executor's step to them (PURE_STACK_TEST). The verifier holds the constant a slot holds as it holds the
+ * slot's type, but beside the walk and not in it: slots says which heights hold a constant, bits which, and run is the
+ * straight run they were put down in (the place of its first instruction: no way but through the instruction before
+ * leads to any instruction after it). In another run nothing is held: where ways meet, what each brought is not
+ * looked at, though every way bring the same. A load that makes no code has none (NULL), and pays a test an
+ * instruction that the notes are not wanted. The load's, while it verifies. */
+typedef struct {
+    uint64_t slots;
+    uint32_t run;
+    int64_t bits[PURE_MODULE_STACK];
+} Knowing;
+static _Thread_local Knowing *knowing;
+
+/* PURE_EMIT=1: every block's code from the emitter (module-emit.c), the tier's none. PURE_JIT=0: no code of either. */
+static bool emits(void) {
+    const char *emitted = getenv("PURE_EMIT"), *code = getenv("PURE_JIT");
+    return emitted && !strcmp(emitted, "1") && !(code && !strcmp(code, "0"));
+}
+
 static void flow_edge(Flow *flow, uint32_t from, uint32_t to) {
     if (flow->edges == flow->edge_room) {
         uint32_t room = flow->edge_room ? flow->edge_room * 2 : 256;
@@ -607,6 +628,114 @@ static Origin flow_produce(const Flow *flow, const PureModule *m, const PureOp *
     }
 }
 
+/* (The functions that note constants are called, not made part of the walk, and lie in a section of their own: the
+ * walk's code and the functions after it are as they were, but for the two places that call.) */
+#define KNOWN_APART __attribute__((noinline)) PURE_APART(".text.pure_known")
+
+/* What a scalar instruction makes of constants (in: its operands, bottom to top, each a constant; pops of them): the
+ * value its meaning gives of them (core/module-ops.h, as the executor's step calls it), where the meaning has no fault
+ * for them; where it has one, nothing is known and the instruction fails as it runs. Of no other instruction is the
+ * value known: it has an effect, or reads what changes. */
+KNOWN_APART static bool known_value(const PureOp *op, const int64_t *in, unsigned pops, int64_t *made) {
+    double a = 0, b = 0, c = 0, number;
+    if (pops > 0) memcpy(&a, &in[0], sizeof(a));
+    if (pops > 1) memcpy(&b, &in[1], sizeof(b));
+    if (pops > 2) memcpy(&c, &in[2], sizeof(c));
+    switch (op->op) {
+    case PURE_OP_ADD: case PURE_OP_SUB: case PURE_OP_MUL: case PURE_OP_DIV: case PURE_OP_MOD: case PURE_OP_FLOORDIV: case PURE_OP_MIN:
+    case PURE_OP_MAX: case PURE_OP_LT: case PURE_OP_LE: case PURE_OP_GT: case PURE_OP_GE: case PURE_OP_EQ: case PURE_OP_NE:
+    case PURE_OP_AND: case PURE_OP_OR:
+        if (pops != 2 || pure_op_number(op->op, a, b, &number) != PURE_FAULT_NONE) return false;
+        break;
+    case PURE_OP_NEG: if (pops != 1) return false; number = pure_op_neg(a); break;
+    case PURE_OP_NOT: if (pops != 1) return false; number = pure_op_not(a); break;
+    case PURE_OP_FLOOR: if (pops != 1) return false; number = pure_op_floor(a); break;
+    case PURE_OP_CLAMP: /* (the value, then its low and high) */
+        if (pops != 3 || pure_op_clamp(b, c, &a) != PURE_FAULT_NONE) return false;
+        number = a;
+        break;
+    case PURE_OP_NUM_FROM: if (pops != 1 || pure_op_num_from(in[0], &number) != PURE_FAULT_NONE) return false; break;
+    case PURE_OP_I64_COMPARE: if (pops != 2) return false; number = pure_op_i64_compare(op->arg, in[0], in[1]); break;
+    case PURE_OP_I64_ADD: case PURE_OP_I64_SUB: case PURE_OP_I64_MUL: return pops == 2 && pure_op_i64(op->op, in[0], in[1], made) == PURE_FAULT_NONE;
+    case PURE_OP_I64_DIV: case PURE_OP_I64_MOD: return pops == 2 && pure_op_i64_divide(op->op, in[0], in[1], made) == PURE_FAULT_NONE;
+    case PURE_OP_I64_MIN: case PURE_OP_I64_MAX: return pops == 2 && (*made = pure_op_i64_least(op->op, in[0], in[1]), true);
+    case PURE_OP_I64_NEG: return pops == 1 && pure_op_i64_neg(in[0], made) == PURE_FAULT_NONE;
+    case PURE_OP_I64_BITS: return pops == 2 && pure_op_i64_bits(op->arg, in[0], in[1], made) == PURE_FAULT_NONE;
+    case PURE_OP_I64_FROM: return pops == 1 && pure_op_i64_from(a, made) == PURE_FAULT_NONE;
+    default: return false;
+    }
+    memcpy(made, &number, sizeof(number));
+    return true;
+}
+
+/* The instructions known_value has a meaning for. */
+static const bool known_kind[PURE_OP_STEPS] = {
+    [PURE_OP_ADD] = 1, [PURE_OP_SUB] = 1, [PURE_OP_MUL] = 1, [PURE_OP_DIV] = 1, [PURE_OP_MOD] = 1, [PURE_OP_FLOORDIV] = 1, [PURE_OP_MIN] = 1,
+    [PURE_OP_MAX] = 1, [PURE_OP_LT] = 1, [PURE_OP_LE] = 1, [PURE_OP_GT] = 1, [PURE_OP_GE] = 1, [PURE_OP_EQ] = 1, [PURE_OP_NE] = 1,
+    [PURE_OP_AND] = 1, [PURE_OP_OR] = 1, [PURE_OP_NEG] = 1, [PURE_OP_NOT] = 1, [PURE_OP_FLOOR] = 1, [PURE_OP_CLAMP] = 1,
+    [PURE_OP_NUM_FROM] = 1, [PURE_OP_I64_COMPARE] = 1, [PURE_OP_I64_ADD] = 1, [PURE_OP_I64_SUB] = 1, [PURE_OP_I64_MUL] = 1,
+    [PURE_OP_I64_DIV] = 1, [PURE_OP_I64_MOD] = 1, [PURE_OP_I64_MIN] = 1, [PURE_OP_I64_MAX] = 1, [PURE_OP_I64_NEG] = 1,
+    [PURE_OP_I64_BITS] = 1, [PURE_OP_I64_FROM] = 1,
+};
+
+/* An instruction's value is a constant, the same each time it runs, where it is a CONST (the instruction says so itself),
+ * a copy of a constant (PICK, SLIDE), or a scalar instruction that takes constants alone and whose meaning has no fault
+ * for them. Of the last two the load notes it (m->known, m->constant; pure_known reads both kinds) for what makes code of
+ * a block, which computes nothing of its own. And only in a load that makes code of the blocks (knowing).
+ *
+ * known_made: the instruction at pc looks at held constants alone (slots: what is held before it; to: where its value
+ * lies). Its value is held and noted, but where its meaning fails for them: the first noted of a module makes the
+ * notes' room (a module that makes nothing of constants has none; without memory for it nothing is noted, and the
+ * code is made as of what is not known). */
+KNOWN_APART static void known_made(Knowing *know, const PureModule *m, uint32_t pc, unsigned to, uint64_t slots) {
+    const PureOp *op = &m->code[pc];
+    int64_t bits;
+    slots &= (UINT64_C(1) << to) - 1; /* (what it took is held no more) */
+    know->slots = slots;
+    if (op->op == PURE_OP_PICK) bits = know->bits[to - 1 - op->arg]; /* the value arg below the top that was */
+    else if (op->op == PURE_OP_SLIDE) bits = know->bits[to + op->arg]; /* the top that was */
+    else if (!known_value(op, &know->bits[to], m->pops[pc], &bits)) return;
+    know->slots = slots | UINT64_C(1) << to, know->bits[to] = bits;
+    if (!m->known) {
+        PureModule *loading = (PureModule *)m; /* (the load's own: nothing else has it yet) */
+        uint8_t *known = calloc((size_t)m->code_count + 1, 1);
+        int64_t *constant = malloc(((size_t)m->code_count + 1) * sizeof(int64_t)); /* (read where known says so, written there first) */
+        if (!known || !constant) {
+            free(known), free(constant);
+            return;
+        }
+        loading->known = known, loading->constant = constant;
+    }
+    m->known[pc] = 1, m->constant[pc] = bits;
+}
+
+/* Called after an instruction of the walk (pc; run: its straight run; height: the stack's after it, with what the
+ * walk has just noted of it: m->pops, m->pushed), where it is a CONST or a constant is held (of any other nothing
+ * changes: what it leaves lies above all that is held). A CONST's value is held; what another took is held no more,
+ * and what it left is held where it looked at held constants alone (known_made). It calls nothing else: most often
+ * a constant is taken with a value that is none. */
+KNOWN_APART static void known_step(Knowing *know, const PureModule *m, uint32_t pc, uint32_t run, int height) {
+    const PureOp *op = &m->code[pc];
+    unsigned kind = op->op, to = (unsigned)height - (m->pushed[pc] != 0); /* where its value lies if it left one: what it took lay from there up */
+    uint64_t slots = know->run == run ? know->slots : 0; /* (held in another run: not here) */
+    know->run = run;
+    if (kind == PURE_OP_CONST) {
+        know->slots = slots | UINT64_C(1) << to, know->bits[to] = op->integer;
+        return;
+    }
+    if (slots) {
+        unsigned pops = m->pops[pc];
+        if (kind == PURE_OP_PICK ? slots >> (to - 1 - op->arg) & 1
+            : kind == PURE_OP_SLIDE ? slots >> (to + op->arg) & 1
+            : known_kind[kind] && pops - 1 < 3 && (~(slots >> to) & ((UINT64_C(1) << pops) - 1)) == 0) {
+            known_made(know, m, pc, to, slots);
+            return;
+        }
+        if (to < PURE_MODULE_STACK) slots &= (UINT64_C(1) << to) - 1;
+    }
+    know->slots = slots;
+}
+
 /* What the verifier knows of the stack at pc is kept (module-run.h): the values the instruction takes and the type of the
  * one it leaves. */
 static void note_stack(const PureModule *m, uint32_t pc, unsigned pops, unsigned char out) {
@@ -675,6 +804,7 @@ PURE_COLD __attribute__((aligned(64))) static const char *verify_code(const Pure
     unsigned char types[PURE_MODULE_STACK], owners[PURE_MODULE_STACK];
     Join joins[PURE_MODULE_JOINS];
     Flow *flow = flowing; /* (a module with a candidate for a typed buffer: what each list value may be, joins' too) */
+    Knowing *const know = knowing; /* (the load makes code of the blocks: the constants they make are noted) */
     Origin origin_room[PURE_MODULE_STACK], join_origins[PURE_MODULE_JOINS][PURE_MODULE_STACK];
     Origin *origins = flow ? memset(origin_room, 0, sizeof(origin_room)) : NULL;
     unsigned open = 0;
@@ -791,6 +921,7 @@ PURE_COLD __attribute__((aligned(64))) static const char *verify_code(const Pure
             if (flow) origins[to] = pick ? origins[from] : origins[height - 1];
             if (!pick) height = from + 1;
             note_stack(m, pc, pick ? 0 : arg + 1, types[to]); /* PICK leaves a copy; SLIDE takes the top and those under it, and leaves the top */
+            if (know && know->slots) known_step(know, m, pc, block.start + straight, height); /* (it may copy a constant) */
 #ifdef PURE_STACK_TEST
             noted_step(&noted, m, pc);
 #endif
@@ -942,6 +1073,7 @@ PURE_COLD __attribute__((aligned(64))) static const char *verify_code(const Pure
             types[height++] = out;
         }
         note_stack(m, pc, pops, out);
+        if (know && (op->op == PURE_OP_CONST || know->slots)) known_step(know, m, pc, block.start + straight, height);
 #ifdef PURE_STACK_TEST
         noted_step(&noted, m, pc);
 #endif
@@ -2226,8 +2358,9 @@ void pure_module_release(PureModule *m) {
     m->jit = NULL;
     m->batches = m->calls = false;
     m->runner = 0;
-    free(m->height), free(m->pops), free(m->pushed);
-    m->height = m->pops = m->pushed = NULL;
+    free(m->height), free(m->pops), free(m->pushed), free(m->known), free(m->constant);
+    m->height = m->pops = m->pushed = m->known = NULL;
+    m->constant = NULL;
     free(m->list_buffer);
     m->list_buffer = NULL;
     free(m->reuse_from), free(m->reuse_length);
@@ -2279,6 +2412,14 @@ PURE_COLD PureResult pure_module_load(const void *bytes, size_t size, PureModule
     uint32_t bad = 0;
     PureResult result = PURE_INVALID;
     Flow flow = {0}; /* where its event lists' values go, noted while it is verified (typed buffers) */
+    const bool emit = emits();
+    Knowing constants; /* (its bits are read where its slots say so) */
+    constants.slots = 0, constants.run = 0; /* (nothing held) */
+#ifdef PURE_STACK_TEST
+    knowing = &constants;
+#else
+    knowing = emit ? &constants : NULL;
+#endif
 #define REFUSE(message, index) do { why = message; bad = (uint32_t)(index); goto refused; } while (0)
     if (error_size) error[0] = 0;
     pure_module_release(out);
@@ -2713,6 +2854,7 @@ PURE_COLD PureResult pure_module_load(const void *bytes, size_t size, PureModule
         if (!loops_own_slots(out, out->handler[i].code)) { why = "loop's slot set in its block"; goto refused; }
     }
     flowing = NULL; /* every block is verified: the flow is whole */
+    knowing = NULL;
     /* An instruction is its block's alone (a handler's, a function's, a view's): what the load finds out of it (the
      * stack's height there, its plan, the step it is given) it finds for that block, and another block running the
      * instruction would run it by what was found for the first (one shared gave a function a handler's plan: a list
@@ -2876,9 +3018,7 @@ PURE_COLD PureResult pure_module_load(const void *bytes, size_t size, PureModule
         default: break;
         }
     }
-    /* PURE_EMIT=1: every block's code from the emitter (module-emit.c), the tier's none. PURE_JIT=0: no code of either. */
-    const char *emitted = getenv("PURE_EMIT"), *code = getenv("PURE_JIT");
-    if (emitted && !strcmp(emitted, "1") && !(code && !strcmp(code, "0"))) {
+    if (emit) {
         buffer_steps(out); /* (its code calls the executor's steps: the buffers' as where the executor alone runs) */
         out->jit = pure_emit_make(out);
     } else {
@@ -2889,6 +3029,7 @@ PURE_COLD PureResult pure_module_load(const void *bytes, size_t size, PureModule
     out->serial = __atomic_add_fetch(&loads, 1, __ATOMIC_RELAXED);
     return PURE_OK;
 refused:
+    knowing = NULL;
     flow_end(&flow);
     if (error_size) snprintf(error, error_size, "%s (%u)", why, bad);
     pure_module_release(out);
@@ -5317,6 +5458,21 @@ static void stack_as_noted(const Frame *frame, uint32_t pc, unsigned below) {
             (unsigned)frame->m->height[pc]);
     abort();
 }
+
+/* And the step in those builds: where the verifier noted the instruction's value as a constant (m->known) and the step
+ * went on to the instruction after, the stack's top is that constant's 8 bytes. */
+static inline __attribute__((always_inline)) int step_noted(Frame *frame, const PureOp *op, uint32_t pc, uint32_t *next, bool pairs) {
+    const PureModule *m = frame->m;
+    int how = step(frame, op, pc, next, pairs);
+    if (how != STEP_NEXT || *next != pc + 1 || !pure_known_is(m, pc)) return how;
+    if (frame->sp && frame->stack[frame->sp - 1].i64 == pure_known(m, pc)) return how;
+    fprintf(stderr, "pure: instruction %u left %lld, where the verifier noted the constant %lld\n", (unsigned)pc,
+            frame->sp ? (long long)frame->stack[frame->sp - 1].i64 : 0LL, (long long)pure_known(m, pc));
+    abort();
+}
+#define STEP_RUN step_noted
+#else
+#define STEP_RUN step
 #endif
 
 /* A frame for block, its fields set one by one: a block runs often (a
@@ -5593,7 +5749,7 @@ static __attribute__((noinline, aligned(64))) PureResult run_calls(const PureMod
 #ifdef PURE_STACK_TEST
         stack_as_noted(&frame, pc, top ? 0 : m->height[block.start]);
 #endif
-        if ((how = step(&frame, &m->code[pc], pc, &pc, true)) == STEP_NEXT) continue;
+        if ((how = STEP_RUN(&frame, &m->code[pc], pc, &pc, true)) == STEP_NEXT) continue;
         if (how != STEP_CALL && how != STEP_BACK && how != STEP_BATCH) break;
         Frame apart = frame; /* the frame's copy (no call sees the frame itself: its fields stay in registers) */
         if (how == STEP_CALL) how = enter_call(&apart, &top, &pc);
@@ -5633,7 +5789,7 @@ static __attribute__((noinline, aligned(64))) PureResult run_batches(const PureM
 #ifdef PURE_STACK_TEST
         stack_as_noted(&frame, pc, m->height[block.start]);
 #endif
-        if ((how = step(&frame, &m->code[pc], pc, &pc, true)) == STEP_NEXT) continue;
+        if ((how = STEP_RUN(&frame, &m->code[pc], pc, &pc, true)) == STEP_NEXT) continue;
         if (how != STEP_BATCH) break;
         Frame apart = frame; /* the frame's copy (no call sees the frame itself: its fields stay in registers) */
         uint32_t past = 0;
@@ -5666,7 +5822,7 @@ static __attribute__((aligned(64))) PureResult run(const PureModule *m, PureValu
 #ifdef PURE_STACK_TEST
         stack_as_noted(&frame, pc, m->height[block.start]);
 #endif
-        if ((how = step(&frame, &m->code[pc], pc, &pc, false)) != STEP_NEXT) break;
+        if ((how = STEP_RUN(&frame, &m->code[pc], pc, &pc, false)) != STEP_NEXT) break;
     }
     return finish(&frame, how, result);
 }

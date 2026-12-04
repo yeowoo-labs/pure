@@ -478,6 +478,15 @@ typedef struct {
      * instruction takes off its top, and the type of the one it leaves there (0: none; module-run.h says how they are
      * read). For what makes code of a block, which does not walk the code as the verifier did to find them again. */
     uint8_t *pops, *pushed;
+    /* And where the value an instruction leaves is the same constant each time it runs though it is no CONST (known: not
+     * 0), which one (constant: its bits, as a CONST's are; read only where known says so): a copy of a constant, or an
+     * instruction that takes constants alone and has no effect but its value (a number's or an i64's arithmetic, a
+     * comparison, a conversion), where what it means of them is that value, with no fault. The verifier notes it as it
+     * walks, holding the constant a slot of its stack holds as it holds the slot's type, within a straight run. What
+     * makes code of the block reads it there and computes nothing of its own (module-run.h: pure_known_is, pure_known).
+     * Both NULL in a module that has no such instruction, and in a load that makes no code of the blocks. */
+    uint8_t *known;
+    int64_t *constant;
 } PureModule;
 
 /* Whether a state of m is transient (PURE_STATE_TRANSIENT). */

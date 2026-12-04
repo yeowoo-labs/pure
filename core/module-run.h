@@ -193,6 +193,16 @@ int pure_run_step(Frame *, uint32_t pc);
 /* The step of the instructions of one kind (op: as pure_run_step, for an instruction of that kind alone). */
 typedef int (*PureStepped)(Frame *, uint32_t pc);
 PureStepped pure_step_as(unsigned op);
+
+/* Whether the value the instruction at pc leaves is a constant the load knows, and which (its 8 bytes: a number's, a
+ * bool's, an i64's): a CONST's is the instruction's own, another's what the verifier noted of it (m->known, m->constant:
+ * module.h). */
+static inline bool pure_known_is(const PureModule *m, uint32_t pc) {
+    return m->code[pc].op == PURE_OP_CONST || (m->known && m->known[pc]);
+}
+static inline int64_t pure_known(const PureModule *m, uint32_t pc) {
+    return m->code[pc].op == PURE_OP_CONST ? m->code[pc].integer : m->constant[pc];
+}
 int pure_run_each(Frame *, uint32_t pc);
 int pure_run_loop(Frame *, uint32_t pc);
 void pure_run_break(Frame *);

@@ -517,11 +517,16 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
     uint32_t arg = op->arg;
     unsigned h = e->height;
     bool d;
-    switch (op->op) {
-    case PURE_OP_CONST:
-        if (!simple(m->pushed[pc], &d) || h == PURE_MODULE_STACK) return false;
-        e->stack[e->height++] = (Value){.where = IN_CONST, .kind = m->pushed[pc], .bits = op->integer};
+    /* An instruction whose value is a constant (the verifier's to know, m->known: a CONST's, a copy of one, what a scalar
+     * instruction makes of constants) has no code: what it takes is let go, and its value is that constant, not yet
+     * anywhere. The emitter computes nothing itself. */
+    if (pure_known_is(m, pc) && simple(m->pushed[pc], &d)) {
+        if (m->pops[pc] > h || h - m->pops[pc] == PURE_MODULE_STACK) return false;
+        pop(e, m->pops[pc]);
+        e->stack[e->height++] = (Value){.where = IN_CONST, .kind = m->pushed[pc], .bits = pure_known(m, pc)};
         return true;
+    }
+    switch (op->op) {
     case PURE_OP_LOCAL_LOAD: case PURE_OP_LOAD: { /* a local's or a state's 8 bytes: a number's, a bool's, an i64's; a local index's (its list the instruction's) */
         bool local = op->op == PURE_OP_LOCAL_LOAD, index = local && m->pushed[pc] == STACK_INDEX;
         int64_t at = local ? arg & 0xFF : arg;

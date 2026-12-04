@@ -8770,6 +8770,176 @@ static void emitted_flow(void) {
     puts("{\"emitted\":\"flow-calls-budgets\"}");
 }
 
+/* ---- The constants the verifier knows (module.h: known, constant) -----------
+ * Where the value an instruction leaves is the same constant each time: a CONST's, a copy of one (PICK, SLIDE), and what
+ * a scalar instruction makes of constants, by its meaning (core/module-ops.h). Not where an operand is no constant (a
+ * state's value), where two ways meet with different constants (with the same one, it is known still), or where the
+ * meaning fails for them: that instruction fails as it runs, at its own place. The emitted code makes no code of what is
+ * known, so the handlers' answers are held too. */
+static void known_constants(void) {
+    enum { N, IV, B, SUB = PURE_OP_SUB, PICK_ = PURE_OP_PICK, SLIDE_ = PURE_OP_SLIDE, FROM = PURE_OP_I64_FROM, NUMF = PURE_OP_NUM_FROM,
+           BITS = PURE_OP_I64_BITS, NOT_ = PURE_OP_NOT, LT_ = PURE_OP_LT, AND_ = PURE_OP_AND, FLOOR_ = PURE_OP_FLOOR,
+           MOD_ = PURE_OP_MOD, FD = PURE_OP_FLOORDIV };
+#define NUMBER(v) 1, false, (v), 0
+#define I64(v) 1, true, 0, (v)
+#define NOT_KNOWN 0, false, 0, 0
+    typedef struct { O op; int known; bool integer; double number; int64_t i64; } KnownAt;
+    /* What an instruction that is no CONST makes of constants is noted where the load makes code of the blocks, and in the
+     * builds that hold the executor's step to the notes; elsewhere only a CONST's is known. */
+#ifdef PURE_STACK_TEST
+    const bool notes = true;
+#else
+    const bool notes = emitting();
+#endif
+#define WANTED(at) ((at).known && (notes || (at).op.op == C))
+    const KnownAt noted[] = {
+        /* 0: numbers through copies and arithmetic, to an i64 and back: n = ((5 - 2) * 4 as i64 << 3) + 1 = 97 */
+        {{C, 0, 5}, NUMBER(5)}, {{C, 0, 2}, NUMBER(2)}, {{SUB, 0, 0}, NUMBER(3)}, {{PICK_, 0, 0}, NUMBER(3)}, {{C, 0, 4}, NUMBER(4)},
+        {{MUL, 0, 0}, NUMBER(12)}, {{SLIDE_, 1, 0}, NUMBER(12)}, {{FROM, 0, 0}, I64(12)}, {IC(3), I64(3)},
+        {{BITS, PURE_BITS_LEFT, 0}, I64(96)}, {IC(1), I64(1)}, {{IADD, 0, 0}, I64(97)}, {{NUMF, 0, 0}, NUMBER(97)}, {{ST, N, 0}, NOT_KNOWN},
+        /* 14: a state's value is no constant, nor what is made of it: n = n + 1 */
+        {{L, N, 0}, NOT_KNOWN}, {{C, 0, 1}, NUMBER(1)}, {{ADD, 0, 0}, NOT_KNOWN}, {{ST, N, 0}, NOT_KNOWN},
+        /* 18: what two ways bring to where they meet is no constant, though it be the same (b is false: the second way is
+         * taken); what is made after they meet is one. n = n + (7 + 1) */
+        {{L, N, 0}, NOT_KNOWN}, {{L, B, 0}, NOT_KNOWN}, {{JZ, 23, 0}, NOT_KNOWN}, {{C, 0, 7}, NUMBER(7)}, {{JMP, 24, 0}, NOT_KNOWN},
+        {{C, 0, 7}, NUMBER(7)}, {{C, 0, 1}, NUMBER(1)}, {{ADD, 0, 0}, NOT_KNOWN}, {{ADD, 0, 0}, NOT_KNOWN}, {{ST, N, 0}, NOT_KNOWN},
+        /* 28: two ways with different constants. n = n + (9 + 1) */
+        {{L, N, 0}, NOT_KNOWN}, {{L, B, 0}, NOT_KNOWN}, {{JZ, 33, 0}, NOT_KNOWN}, {{C, 0, 7}, NUMBER(7)}, {{JMP, 34, 0}, NOT_KNOWN},
+        {{C, 0, 9}, NUMBER(9)}, {{C, 0, 1}, NUMBER(1)}, {{ADD, 0, 0}, NOT_KNOWN}, {{ADD, 0, 0}, NOT_KNOWN}, {{ST, N, 0}, NOT_KNOWN},
+        /* 38: i64s' division, least and order; a relation's value is a bool: i = max(-7 // 2, 7 % -2) = -1; b = (i64 2 < 3) */
+        {IC(-7), I64(-7)}, {IC(2), I64(2)}, {{IDIV, 0, 0}, I64(-4)}, {IC(7), I64(7)}, {IC(-2), I64(-2)}, {{IMOD, 0, 0}, I64(-1)},
+        {{PURE_OP_I64_MAX, 0, 0}, I64(-1)}, {{ST, IV, 0}, NOT_KNOWN},
+        {IC(2), I64(2)}, {IC(3), I64(3)}, {{ICMP, PURE_LESS, 0}, NUMBER(1)}, {{ST, B, 0}, NOT_KNOWN},
+        /* 50: bools and the numbers' others: b = b and not (3 < 4) = false; n = n + floor(clamp(7.5, 0, 3.5)) + 7 % -2 + -7 // 2 */
+        {{L, B, 0}, NOT_KNOWN}, {{C, 0, 3}, NUMBER(3)}, {{C, 0, 4}, NUMBER(4)}, {{LT_, 0, 0}, NUMBER(1)}, {{NOT_, 0, 0}, NUMBER(0)},
+        {{AND_, 0, 0}, NOT_KNOWN}, {{ST, B, 0}, NOT_KNOWN},
+        {{L, N, 0}, NOT_KNOWN}, {{C, 0, 7.5}, NUMBER(7.5)}, {{C, 0, 0}, NUMBER(0)}, {{C, 0, 3.5}, NUMBER(3.5)}, {{CL, 0, 0}, NUMBER(3.5)},
+        {{FLOOR_, 0, 0}, NUMBER(3)}, {{C, 0, 7}, NUMBER(7)}, {{C, 0, -2}, NUMBER(-2)}, {{MOD_, 0, 0}, NUMBER(-1)}, {{ADD, 0, 0}, NUMBER(2)},
+        {{C, 0, -7}, NUMBER(-7)}, {{C, 0, 2}, NUMBER(2)}, {{FD, 0, 0}, NUMBER(-4)}, {{NEG, 0, 0}, NUMBER(4)}, {{MIN, 0, 0}, NUMBER(2)},
+        {{ADD, 0, 0}, NOT_KNOWN}, {{ST, N, 0}, NOT_KNOWN},
+        /* 74: a copy from under constants; and what is made of a constant and a value that is none is none:
+         * n = (1 + (2 + 1)) + n + 5, the 5 put down before n was read */
+        {{C, 0, 1}, NUMBER(1)}, {{C, 0, 2}, NUMBER(2)}, {{PICK_, 1, 0}, NUMBER(1)}, {{ADD, 0, 0}, NUMBER(3)}, {{ADD, 0, 0}, NUMBER(4)},
+        {{C, 0, 5}, NUMBER(5)}, {{L, N, 0}, NOT_KNOWN}, {{ADD, 0, 0}, NOT_KNOWN}, {{ADD, 0, 0}, NOT_KNOWN}, {{ST, N, 0}, NOT_KNOWN},
+        /* 84: a constant put down before a branch is held after it on the way that goes on (the branch took its
+         * condition alone), and where the ways meet again nothing is: n = n + (b ? 2 + 100 : 2) + (3 * 4), b false */
+        {{L, N, 0}, NOT_KNOWN}, {{C, 0, 2}, NUMBER(2)}, {{L, B, 0}, NOT_KNOWN}, {{JZ, 91, 0}, NOT_KNOWN}, {{C, 0, 100}, NUMBER(100)},
+        {{ADD, 0, 0}, NUMBER(102)}, {{JMP, 91, 0}, NOT_KNOWN},
+        {{C, 0, 3}, NUMBER(3)}, {{C, 0, 4}, NUMBER(4)}, {{MUL, 0, 0}, NUMBER(12)}, {{ADD, 0, 0}, NOT_KNOWN}, {{ADD, 0, 0}, NOT_KNOWN},
+        {{ST, N, 0}, NOT_KNOWN},
+        /* 97: a copy looks no further back than where two ways meet: the 9 lies just before the 1 in the instructions'
+         * order, and the way taken brought the 7 (b is false). n = n + 7 + (1 + 7) */
+        {{L, N, 0}, NOT_KNOWN}, {{L, B, 0}, NOT_KNOWN}, {{NOT_, 0, 0}, NOT_KNOWN}, {{JZ, 103, 0}, NOT_KNOWN}, {{C, 0, 7}, NUMBER(7)},
+        {{JMP, 104, 0}, NOT_KNOWN}, {{C, 0, 9}, NUMBER(9)},
+        {{C, 0, 1}, NUMBER(1)}, {{PICK_, 1, 0}, NOT_KNOWN}, {{ADD, 0, 0}, NOT_KNOWN}, {{ADD, 0, 0}, NOT_KNOWN}, {{ADD, 0, 0}, NOT_KNOWN},
+        {{ST, N, 0}, NOT_KNOWN},
+        /* 110: a constant is held under values that are none and past instructions that leave none (one of them the
+         * executor's step in the emitted code, which writes the constant to its slot first: a number's remainder):
+         * n = n % 1000, itself; i = 5 + 5 */
+        {IC(5), I64(5)}, {{L, N, 0}, NOT_KNOWN}, {{C, 0, 1000}, NUMBER(1000)}, {{MOD_, 0, 0}, NOT_KNOWN}, {{ST, N, 0}, NOT_KNOWN},
+        {{PICK_, 0, 0}, I64(5)}, {{IADD, 0, 0}, I64(10)}, {{ST, IV, 0}, NOT_KNOWN},
+        /* 118: a function's body written where it is called, its second argument a constant (sha256's rotr(x, n): the
+         * copies of n, what is made of them and their conversions are constants, the shifts of x are not):
+         * i = i >> 11 | i << (32 - 11), of 10 */
+        {{L, IV, 0}, NOT_KNOWN}, {{C, 0, 11}, NUMBER(11)}, {{PICK_, 1, 0}, NOT_KNOWN}, {{PICK_, 1, 0}, NUMBER(11)}, {{FROM, 0, 0}, I64(11)},
+        {{BITS, PURE_BITS_RIGHT, 0}, NOT_KNOWN}, {{PICK_, 2, 0}, NOT_KNOWN}, {{C, 0, 32}, NUMBER(32)}, {{PICK_, 3, 0}, NUMBER(11)},
+        {{SUB, 0, 0}, NUMBER(21)}, {{FROM, 0, 0}, I64(21)}, {{BITS, PURE_BITS_LEFT, 0}, NOT_KNOWN}, {{BITS, PURE_BITS_OR, 0}, NOT_KNOWN},
+        {{SLIDE_, 2, 0}, NOT_KNOWN}, {{ST, IV, 0}, NOT_KNOWN},
+    };
+    O code[LEN(noted)];
+    for (size_t i = 0; i < LEN(noted); ++i) code[i] = noted[i].op;
+    Ran ran = run_code(code, LEN(code));
+    for (uint32_t pc = 0; pc < LEN(noted); ++pc) {
+        int64_t bits = noted[pc].i64;
+        if (!noted[pc].integer) memcpy(&bits, &noted[pc].number, sizeof(bits));
+        if (pure_known_is(&module_b, pc) != WANTED(noted[pc]) || (WANTED(noted[pc]) && pure_known(&module_b, pc) != bits)) {
+            fprintf(stderr, "instruction %u: known %u, constant %lld\n", (unsigned)pc, (unsigned)pure_known_is(&module_b, pc),
+                    pure_known_is(&module_b, pc) ? (long long)pure_known(&module_b, pc) : 0LL);
+            abort();
+        }
+    }
+    CHECK(ran.fault == PURE_FAULT_NONE && ran.values[N].num == (97 + 1 + 8 + 10 + 2 + 4 + 5) + 2 + 12 + 15 && ran.values[IV].i64 == 10 << 21 &&
+          ran.values[B].num == 0);
+    pure_module_release(&module_b);
+    /* A loop (it is opened on an empty stack): the round's own number is none, what a round makes of constants is the
+     * same constant each round, and after the loop constants are known as before it.
+     * n = sum for r in 0..3 of (r + 2 * 3), + (5 + 1) */
+    const KnownAt looped[] = {
+        {{C, 0, 0}, NUMBER(0)}, {{ST, N, 0}, NOT_KNOWN}, {{C, 0, 0}, NUMBER(0)}, {{C, 0, 4}, NUMBER(4)},
+        {{PURE_OP_LOOP, 0 | 8u << 16, 0}, NOT_KNOWN},
+        {{PURE_OP_LOCAL_LOAD, 0, 0}, NOT_KNOWN}, {{C, 0, 2}, NUMBER(2)}, {{C, 0, 3}, NUMBER(3)}, {{MUL, 0, 0}, NUMBER(6)},
+        {{ADD, 0, 0}, NOT_KNOWN}, {{L, N, 0}, NOT_KNOWN}, {{ADD, 0, 0}, NOT_KNOWN}, {{ST, N, 0}, NOT_KNOWN},
+        {{C, 0, 5}, NUMBER(5)}, {{C, 0, 1}, NUMBER(1)}, {{ADD, 0, 0}, NUMBER(6)}, {{L, N, 0}, NOT_KNOWN}, {{ADD, 0, 0}, NOT_KNOWN},
+        {{ST, N, 0}, NOT_KNOWN},
+    };
+    O round[LEN(looped)];
+    for (size_t i = 0; i < LEN(looped); ++i) round[i] = looped[i].op;
+    ran = run_code(round, LEN(round));
+    for (uint32_t pc = 0; pc < LEN(looped); ++pc) {
+        int64_t bits = looped[pc].i64;
+        if (!looped[pc].integer) memcpy(&bits, &looped[pc].number, sizeof(bits));
+        if (pure_known_is(&module_b, pc) != WANTED(looped[pc]) || (WANTED(looped[pc]) && pure_known(&module_b, pc) != bits)) {
+            fprintf(stderr, "in a loop, instruction %u: known %u, constant %lld\n", (unsigned)pc, (unsigned)pure_known_is(&module_b, pc),
+                    pure_known_is(&module_b, pc) ? (long long)pure_known(&module_b, pc) : 0LL);
+            abort();
+        }
+    }
+    CHECK(ran.fault == PURE_FAULT_NONE && ran.values[N].num == (0 + 1 + 2 + 3) + 4 * 6 + (5 + 1));
+    pure_module_release(&module_b);
+    /* What constants make costs the emitted code nothing: the code of a product of two constants is as long as the code
+     * of a constant left in another's place (neither has code of its own, and the store writes the one constant 6). */
+    if (emitting()) {
+        const O product[] = {{C, 0, 2}, {C, 0, 3}, {MUL, 0, 0}, {ST, N, 0}}, left[] = {{C, 0, 2}, {C, 0, 6}, {SLIDE_, 1, 0}, {ST, N, 0}};
+        ran = run_code(product, LEN(product));
+        bool made = module_b.jit != NULL; /* (none where the emitter makes no code for the machine) */
+        size_t bytes = made ? (size_t)((const unsigned char *)module_b.jit->sites - module_b.jit->memory) : 0;
+        CHECK(ran.fault == PURE_FAULT_NONE && ran.values[N].num == 6);
+        pure_module_release(&module_b);
+        ran = run_code(left, LEN(left));
+        CHECK(ran.fault == PURE_FAULT_NONE && ran.values[N].num == 6 && made == (module_b.jit != NULL));
+        if (made && (size_t)((const unsigned char *)module_b.jit->sites - module_b.jit->memory) != bytes) {
+            fprintf(stderr, "a product of constants: %zu bytes of code, a constant in another's place: %zu\n", bytes,
+                    (size_t)((const unsigned char *)module_b.jit->sites - module_b.jit->memory));
+            abort();
+        }
+        pure_module_release(&module_b);
+    }
+    /* Where the meaning fails for its constants nothing is known, nor of what is made of the value it would have left,
+     * and the instruction fails as it runs, at its place. */
+    const struct { O code[4]; uint32_t count, at; PureFault fault; } failing[] = {
+        {{IC(INT64_MAX), IC(1), {IADD, 0, 0}, {ST, IV, 0}}, 4, 2, PURE_FAULT_OVERFLOW},
+        {{IC(INT64_MIN), {INEG, 0, 0}, {ST, IV, 0}}, 3, 1, PURE_FAULT_OVERFLOW},
+        {{IC(1), IC(0), {IDIV, 0, 0}, {ST, IV, 0}}, 4, 2, PURE_FAULT_DIVIDE},
+        {{IC(1), IC(64), {BITS, PURE_BITS_LEFT, 0}, {ST, IV, 0}}, 4, 2, PURE_FAULT_LIMIT},
+        {{{C, 0, 1}, {C, 0, 0}, {DIV, 0, 0}, {ST, N, 0}}, 4, 2, PURE_FAULT_DIVIDE},
+        {{{C, 0, 1e308}, {C, 0, 10}, {MUL, 0, 0}, {ST, N, 0}}, 4, 2, PURE_FAULT_NON_FINITE},
+        {{{C, 0, 0.5}, {FROM, 0, 0}, {ST, IV, 0}}, 3, 1, PURE_FAULT_LIMIT},
+        {{IC(INT64_C(1) << 60), {NUMF, 0, 0}, {ST, N, 0}}, 3, 1, PURE_FAULT_LIMIT},
+        {{{C, 0, 1}, {C, 0, 5}, {C, 0, 2}, {CL, 0, 0}}, 4, 3, PURE_FAULT_CLAMP},
+        {{{C, 0, 1}, {C, 0, 0}, {DIV, 0, 0}, {NEG, 0, 0}}, 4, 2, PURE_FAULT_DIVIDE},
+    };
+    for (size_t k = 0; k < LEN(failing); ++k) {
+        O with_store[5];
+        memcpy(with_store, failing[k].code, sizeof(failing[k].code));
+        uint32_t count = failing[k].count;
+        if (with_store[count - 1].op != ST) with_store[count++] = (O){ST, N, 0};
+        ran = run_code(with_store, count);
+        for (uint32_t pc = failing[k].at; pc < count; ++pc)
+            if (ran.fault != failing[k].fault || pure_known_is(&module_b, pc)) {
+                fprintf(stderr, "failing constants %zu: fault %d, instruction %u known %u\n", k, (int)ran.fault, (unsigned)pc,
+                        (unsigned)pure_known_is(&module_b, pc));
+                abort();
+            }
+        for (uint32_t pc = 0; pc < failing[k].at; ++pc) CHECK(pure_known_is(&module_b, pc)); /* (its operands are constants) */
+        pure_module_release(&module_b);
+    }
+#undef NUMBER
+#undef I64
+#undef NOT_KNOWN
+#undef WANTED
+    puts("{\"verifier\":\"known-constants-copies-meanings-straight-runs-loops-failing\"}");
+}
+
 /* The step of each kind of instruction (pure_step_as: what the emitted code calls where an instruction has no code of its
  * own): every kind has its own but the flow's, which the emitted code does itself and never calls a step for. (That a
  * kind's step is called for instructions of that kind alone is held where the code runs: the test builds stop there.) */
@@ -9070,6 +9240,7 @@ int main(void) {
     blocks_apart();
     scalar_ops();
     stack_notes();
+    known_constants();
     step_kinds();
     emitted_flow();
     emitted_values();
