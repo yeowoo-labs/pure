@@ -72,9 +72,9 @@ static inline int stencil_takes(const Stencil *s, unsigned hole, int64_t value) 
     if (!hole && s->plain) return (uint64_t)value - least[s->plain] <= span[s->plain];
     const StencilConst *c = &stencil_consts[s->first_const + hole];
     if ((uint64_t)value - least[c->cls] > span[c->cls]) return 0;
-    for (unsigned k = 0; k < c->excepts; ++k)
+    for (unsigned k = 0; k < c->excepts; ++k) /* (a table's amounts that have no words are among them: the generator holds it) */
         if (stencil_excepts[c->first_except + k] == value) return 0;
-    return !c->table || stencil_shifts[c->first + (unsigned)value - 1].count != 255;
+    return 1;
 }
 
 /* A stencil's words at out, its registers and constants filled in (each constant one its hole takes). How many words. */

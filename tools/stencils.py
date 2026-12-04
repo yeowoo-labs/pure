@@ -850,6 +850,9 @@ def write(lib, singles, named, report, out):
             first_except = len(excepts)
             excepts += sorted(k['except'])
             if 'table' in k:  # a shift's amount with no field: each value's words as differences
+                # (the reader refuses an amount by the hole's exceptions alone: the amounts with no words are those)
+                if set(range(1, 64)) - set(k['table']) != set(k['except']):
+                    raise SystemExit(f'{key}: a table\'s amounts with no words are not its hole\'s exceptions')
                 first = len(tables)
                 # (bits a register's number fills, or a later constant's field, are theirs: whatever an amount changes
                 # there is written over)
