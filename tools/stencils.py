@@ -74,7 +74,7 @@ def places(kinds, placement):
 CHUNK = 2000
 
 # ---- What an instruction means: the function of core/module-ops.h, and the faults it may give (core/module.h's PureFault)
-FAULT = {'DIVIDE': 1, 'NON_FINITE': 2, 'CLAMP': 3, 'LIMIT': 4, 'NOT_FOUND': 5, 'OVERFLOW': 9, 'WORK': 10}
+FAULT = {'DIVIDE': 1, 'NON_FINITE': 2, 'CLAMP': 3, 'LIMIT': 4, 'NOT_FOUND': 5, 'MEMORY': 8, 'OVERFLOW': 9, 'WORK': 10}
 QUIET = {'cmp', 'cmn', 'tst', 'fcmp', 'fcmpe', 'ccmp', 'ccmn', 'fccmp', 'fccmpe', 'cbz', 'cbnz', 'tbz', 'tbnz', 'str', 'strb', 'strh', 'stur', 'stp', 'nop', 'ret', 'br'}  # what writes no register
 OTHER = 15  # no fault: the exit of what a stencil leaves to the executor's step (the emitter writes the step's code there)
 OPS = ('+', '-', '*', '&', '|', '^', '<<', '>>')
@@ -668,6 +668,13 @@ def shapes():
         'ROUND_COUNT': spec('store', ('raw', '(void)0', ('x',), (), f'Loop *loop = (Loop *)p0; if (++loop->k >= loop->count) {{ lose2_{OTHER}(); return; }}')),
         'ROUND_WORK': spec('store', ('raw', 'app->work += kI0', ('x', 'x'), ('I',),
                                      f'PureApp *app = (PureApp *)p0; if (__builtin_expect((uint64_t)kI0 > (uint64_t)p1 - app->work, 0)) {{ lose2_{FAULT["WORK"]}(); return; }}')),
+        # a call written in where it is opens no frame: what the executor's call counts for one (enter_call's grows) is
+        # held here against the event's room, and not added (the body has no step that reads the count). grows holds the
+        # event's growth against the budget too: that is as the last step that grew a state left it, which faulted if it
+        # was over, so at a call it is never over
+        'CALL_ROOM': spec('store', ('raw', '(void)0', ('x',), ('I',),
+                                    f'const PureApp *app = (const PureApp *)p0; if (__builtin_expect(app->spent + (int64_t)kI0 > (int64_t)app->room, 0)) {{ lose2_{FAULT["MEMORY"]}(); return; }}')),
+        'CALL_SPENT': spec('store', ('raw', 'app->spent += (int64_t)kI0', ('x',), ('I',), 'PureApp *app = (PureApp *)p0;')),
         'ROUND_NUM': spec('store', ('raw', 'loop->slot->num = loop->low.num + (double)loop->k', ('x',), (), 'Loop *loop = (Loop *)p0;')),
         'ROUND_I64': spec('store', ('raw', 'loop->slot->i64 = (int64_t)((uint64_t)loop->low.i64 + loop->k)', ('x',), (), 'Loop *loop = (Loop *)p0;')),
         'LOOP_DONE': spec('store', ('raw', '(frame->end = loop->outer, --frame->depth)', ('x', 'x'), (), 'Frame *frame = (Frame *)p0; const Loop *loop = (const Loop *)p1;')),
