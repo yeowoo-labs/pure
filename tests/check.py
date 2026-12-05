@@ -378,7 +378,9 @@ def server_lent_views(aup, pure, work, threads=1):
             write(chr(ord('A') + round_) * size)
         held = replaced()
         data = b''
-        while data.count(b'HTTP/1.1 200') < 32 or len(data) < 32 * size:
+        # (Until the last answer is whole: the answers' heads are bytes too,
+        # and a read may end anywhere.)
+        while data.count(b'\r\n\r\n') < 32 or len(data.rsplit(b'\r\n\r\n', 1)[1]) < size:
             chunk = sock.recv(1 << 20)
             assert chunk, len(data)
             data += chunk
