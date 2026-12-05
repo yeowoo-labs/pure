@@ -443,7 +443,35 @@ PureLinkListener *pure_link_listen(PureLinkReceiver *r, unsigned port, char *err
     }
     s->receiver = r;
     s->port = port;
-    s->fd = s->wake = -1;
+    s->wake = -1;
+    struct sockaddr_in6 six = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)s->port), .sin6_addr = in6addr_any};
+    int off = 0, buffer = 4 << 20;
+    s->fd = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    bool bound = s->fd >= 0 && !setsockopt(s->fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off)) &&
+                 !bind(s->fd, (struct sockaddr *)&six, sizeof(six));
+    if (!bound) { /* no IPv6 here */
+        if (s->fd >= 0) close(s->fd);
+        struct sockaddr_in four = {.sin_family = AF_INET, .sin_port = htons((uint16_t)s->port), .sin_addr = {INADDR_ANY}};
+        s->fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        bound = s->fd >= 0 && !bind(s->fd, (struct sockaddr *)&four, sizeof(four));
+    }
+    if (!bound) {
+        snprintf(error, size, "--link-port %u: %s", s->port, strerror(errno));
+        if (s->fd >= 0) close(s->fd);
+        pthread_mutex_destroy(&s->lock);
+        free(s);
+        return NULL;
+    }
+    setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
+    setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer));
+    int one = 1; /* without GRO, a buffer is a datagram */
+    setsockopt(s->fd, SOL_UDP, UDP_GRO, &one, sizeof(one));
+    /* The address each packet came to, answered from (IPv4 too, as ::ffff:a.b.c.d, on a socket of both). */
+    struct sockaddr_storage own;
+    socklen_t own_size = sizeof(own);
+    s->family = getsockname(s->fd, (struct sockaddr *)&own, &own_size) ? AF_INET : own.ss_family;
+    if (s->family == AF_INET6) setsockopt(s->fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one));
+    else setsockopt(s->fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one));
     return s;
 }
 
@@ -525,31 +553,6 @@ static void *run_listener(void *context) {
 }
 
 bool pure_link_serve(PureLinkListener *s, char *error, size_t size) {
-    struct sockaddr_in6 six = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)s->port), .sin6_addr = in6addr_any};
-    int off = 0, buffer = 4 << 20;
-    s->fd = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    bool bound = s->fd >= 0 && !setsockopt(s->fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off)) &&
-                 !bind(s->fd, (struct sockaddr *)&six, sizeof(six));
-    if (!bound) { /* no IPv6 here */
-        if (s->fd >= 0) close(s->fd);
-        struct sockaddr_in four = {.sin_family = AF_INET, .sin_port = htons((uint16_t)s->port), .sin_addr = {INADDR_ANY}};
-        s->fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        bound = s->fd >= 0 && !bind(s->fd, (struct sockaddr *)&four, sizeof(four));
-    }
-    if (!bound) {
-        snprintf(error, size, "--link-port %u: %s", s->port, strerror(errno));
-        return false;
-    }
-    setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
-    setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer));
-    int one = 1; /* without GRO, a buffer is a datagram */
-    setsockopt(s->fd, SOL_UDP, UDP_GRO, &one, sizeof(one));
-    /* The address each packet came to, answered from (IPv4 too, as ::ffff:a.b.c.d, on a socket of both). */
-    struct sockaddr_storage own;
-    socklen_t own_size = sizeof(own);
-    s->family = getsockname(s->fd, (struct sockaddr *)&own, &own_size) ? AF_INET : own.ss_family;
-    if (s->family == AF_INET6) setsockopt(s->fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one));
-    else setsockopt(s->fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one));
     s->wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (s->wake < 0 || pthread_create(&s->thread, NULL, run_listener, s)) {
         snprintf(error, size, "--link-port %u: cannot start", s->port);

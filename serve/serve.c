@@ -4928,6 +4928,32 @@ int main(int argc, char **argv) {
     if ((sealed_only || named_count) && !seal_key) { fputs("--sealed-only and --sender need --key\n", stderr); return 2; }
     if (!name_senders(named, named_count)) return 2;
     if (seal_key && !pure_seal_peer(public_key, own_public)) return 2;
+    /* The link's port is the node's before any of its links starts: a link's
+     * socket names no port (look, link/link.c), and the system gives it any
+     * free one of its range, which this port may be: the node would then be
+     * refused its own port. Its packets are taken once the apps run (below). */
+    PureLinkListener *listening = NULL;
+    if (link_port) { /* records from the senders named, over UDP */
+        char error[256];
+        if ((!named_apps && !apps[0].owned) || !seal_key) {
+            fputs("--link-port needs an app with states and the node's --key\n", stderr);
+            return 2;
+        }
+        PureLinkReceiver *receiver =
+            pure_link_receiver(seal_key, own_public, &(PureLinkHost){link_input, link_deliver, NULL}, error, sizeof(error));
+        bool allowed = receiver != NULL && allow_senders(receiver, senders_path, error, sizeof(error));
+        for (unsigned i = 0; allowed && i < sender_count; ++i)
+            allowed = pure_link_allow(receiver, senders[i].name, senders[i].key, error, sizeof(error));
+        if (allowed && link_idle_ms) pure_link_idle(receiver, link_idle_ms);
+        char memo[4096];
+        snprintf(memo, sizeof(memo), "%s.links", key_path); /* beside the key the secrets come from */
+        allowed = allowed && pure_link_remember(receiver, memo, error, sizeof(error)) &&
+                  (listening = pure_link_listen(receiver, link_port, error, sizeof(error)));
+        if (!allowed) {
+            fprintf(stderr, "--link-port: %s\n", error);
+            return 2;
+        }
+    }
     signal(SIGPIPE, SIG_IGN);
     struct sigaction stop_action = {.sa_handler = stop};
     sigemptyset(&stop_action.sa_mask);
@@ -5017,23 +5043,10 @@ int main(int argc, char **argv) {
     workers_asked = workers;
     if (!more_workers()) { fputs("Cannot start a worker\n", stderr); return 1; }
     if (!named_apps && apps[0].owned) schedule(owner); /* a first turn: its timers begin (an app of --apps had its) */
-    if (link_port) { /* records from the senders named, over UDP */
+    if (listening) { /* its packets are taken from here on (those that came meanwhile waited in its socket) */
         char error[256];
-        if ((!named_apps && !apps[0].owned) || !seal_key) {
-            fputs("--link-port needs an app with states and the node's --key\n", stderr);
-            return 2;
-        }
-        PureLinkReceiver *receiver =
-            pure_link_receiver(seal_key, own_public, &(PureLinkHost){link_input, link_deliver, NULL}, error, sizeof(error));
-        bool allowed = receiver != NULL && allow_senders(receiver, senders_path, error, sizeof(error));
-        for (unsigned i = 0; allowed && i < sender_count; ++i)
-            allowed = pure_link_allow(receiver, senders[i].name, senders[i].key, error, sizeof(error));
-        if (allowed && link_idle_ms) pure_link_idle(receiver, link_idle_ms);
-        char memo[4096];
-        snprintf(memo, sizeof(memo), "%s.links", key_path); /* beside the key the secrets come from */
-        allowed = allowed && pure_link_remember(receiver, memo, error, sizeof(error)) &&
-                  (link_listener = pure_link_listen(receiver, link_port, error, sizeof(error)));
-        if (!allowed || !pure_link_serve(link_listener, error, sizeof(error))) {
+        link_listener = listening;
+        if (!pure_link_serve(link_listener, error, sizeof(error))) {
             fprintf(stderr, "--link-port: %s\n", error);
             return 2;
         }

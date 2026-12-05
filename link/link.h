@@ -45,7 +45,12 @@ void pure_link_close(PureLink *);
 /* The receiving side: a receiver's packets on a UDP port, taken on a thread
  * of the listener's own, where the host's input and deliver are called. The
  * listener takes the receiver: closing it frees the receiver, and gives its
- * counts. pure_link_done (any thread) says how a delivery's save went. */
+ * counts. pure_link_done (any thread) says how a delivery's save went.
+ * pure_link_listen holds the port (NULL where it cannot be had: the receiver
+ * is then the caller's still), and packets to it wait in its socket;
+ * pure_link_serve starts the thread that takes them. A node that also sends
+ * listens before it starts a link: a link's socket names no port, and the
+ * system may give it any free one, this one too. */
 typedef struct PureLinkListener PureLinkListener;
 PureLinkListener *pure_link_listen(PureLinkReceiver *, unsigned port, char *error, size_t size);
 bool pure_link_serve(PureLinkListener *, char *error, size_t size);

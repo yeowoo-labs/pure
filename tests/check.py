@@ -1218,6 +1218,108 @@ print(json.dumps(check.server_links_udp(Path({str(aup)!r}), Path({str(pure)!r}),
     return json.loads(done.stdout.strip().splitlines()[-1])
 
 
+PORT_FIRST = """state heard = 0
+input ask = message {
+  n: u32
+}
+input take = message {
+  n: u32
+}
+output gave = message {
+  n: u32
+}
+on ask {
+  send gave { n: ask.n }
+}
+on take {
+  heard = heard + take.n
+}
+view sum = heard
+"""
+
+
+def server_link_port_first(aup, pure, work):
+    """A node has its own --link-port before any of its links opens a socket.
+    A link's socket names no port, and the system gives it any free port of
+    its range, which the node's own port may be (a node told to listen on a
+    port of that range: 32768 to 60999 as Linux has it); the node was then
+    refused its own port ("Address already in use"), its own link having
+    it. build/port-given.so (LD_PRELOAD) makes the system's choice the worst
+    one: such a socket is given the port PORT_GIVEN names where that port is
+    free, and the node says how it went. Given a port no one has, a link's
+    first socket takes it (the choice is made as told). Given the node's
+    own, two nodes that each listen and send to the other start all the
+    same, the port being theirs already, and each takes what the other
+    sends; and so starts a host of apps (--apps), whose links start with
+    its apps. A node told to listen on a port another node has says so and
+    stops."""
+    import socket
+    import time
+    source, module = work / 'port-first.aup', work / 'port-first.pmod'
+    source.write_text(PORT_FIRST)
+    compile_module(aup, source, module)
+    serve, shim = pure / 'build/pure-serve', pure / 'build/port-given.so'
+    ports = {name: free_port(socket.SOCK_DGRAM) for name in ('a', 'b', 'apps', 'other')}
+    keys = {}
+    for name in ('a', 'b', 'apps'):
+        host = HttpHost([serve, '--module', module, '--store', work / 'port-first-keys', '--key', work / f'port-first-{name}.key'])
+        keys[name] = host.info['public_key']
+        host.stop()
+
+    def given(port):
+        return {**os.environ, 'LD_PRELOAD': str(shim), 'PORT_GIVEN': str(port)}
+
+    def node(name, to, port):
+        return HttpHost([serve, '--module', module, '--store', work / f'port-first-{name}', '--key', work / f'port-first-{name}.key',
+                         '--name', name, '--link-port', ports[name], '--send', f'gave=pure://127.0.0.1:{ports[to]}/take',
+                         '--seal', f'gave={keys[to]}', '--sender', f'{to}.gave={keys[to]}'], env=given(port))
+
+    def said(host):  # stopped: how each of its sockets that named no port went, in order
+        return [line['given'] for line in host.stop() if 'port_given' in line]
+
+    def ask(host, n):
+        import http.client
+        connection = http.client.HTTPConnection('127.0.0.1', host.port, timeout=30)
+        try:
+            body = json.dumps({'n': n}).encode()
+            connection.request('POST', '/inputs/ask', body, {'Content-Length': str(len(body)), 'Content-Type': 'application/json'})
+            response = connection.getresponse()
+            response.read()
+            return response.status
+        finally:
+            connection.close()
+
+    def heard(host):
+        return int(http(host.port, 'GET', '/views/sum')[3])
+
+    taken = said(node('a', 'b', ports['other']))
+    assert taken[:1] == [True], taken  # a link's first socket has the port it was given
+    a, b = node('a', 'b', ports['a']), node('b', 'a', ports['b'])
+    try:
+        assert ask(a, 3) == 200 and ask(b, 4) == 200
+        deadline = time.time() + 30
+        while time.time() < deadline and (heard(a), heard(b)) != (4, 3):
+            time.sleep(0.05)
+        sums = [heard(a), heard(b)]
+        second = subprocess.run([str(word) for word in (serve, '--module', module, '--store', work / 'port-first-keys', '--key',
+                                                        work / 'port-first-a.key', '--port', 0, '--link-port', ports['a'])],
+                                capture_output=True, text=True, timeout=30)
+    finally:
+        refused = [said(a), said(b)]
+    assert sums == [4, 3], sums
+    assert second.returncode == 2 and not second.stdout and \
+        second.stderr == f"--link-port: --link-port {ports['a']}: Address already in use\n", second
+    conf = work / 'port-first.conf'
+    conf.write_text(f"x {module} {work / 'port-first-x'} send=gave=pure://127.0.0.1:{ports['other']}/x/take seal=gave={keys['a']}\n")
+    apps = HttpHost([serve, '--apps', conf, '--key', work / 'port-first-apps.key', '--link-port', ports['apps']],
+                    env=given(ports['apps']))
+    running = apps.info['apps']
+    refused.append(said(apps))
+    assert running == [{'name': 'x', 'running': True}], running
+    assert all(tries and not any(tries) for tries in refused), refused  # each link asked for the port and none had it
+    return {'heard': sums, 'links_refused_the_port': len(refused)}
+
+
 RANGES_SOURCE = """record Item { id = 0 }
 state rows: list of Item by id
 state other: list of Item by id
@@ -7615,6 +7717,7 @@ def main():
         report['server_links_udp'] = needing('crypto', server_links_udp, aup, pure, work)
         report['server_links_udp_lossy'] = needing('crypto', server_links_udp_lossy, aup, pure, work)
         report['server_links_refused'] = needing('crypto', server_links_refused, aup, pure, work)
+        report['server_link_port_first'] = needing('crypto', server_link_port_first, aup, pure, work)
         report['server_memory'] = needing('crypto', server_memory, aup, pure, work)
         report['server_windows'] = needing('crypto', server_windows, aup, pure, work)
         report['server_upgrade'] = needing('crypto', server_upgrade, aup, pure, work)

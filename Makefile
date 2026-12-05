@@ -122,6 +122,10 @@ $(BUILD)/test-message-json: serve/test-message-json.c serve/message-json.c $(BUI
 $(BUILD)/clock-back.so: tests/clock-back.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared tests/clock-back.c $(LDFLAGS) -ldl $(LDLIBS) -o $@
 
+# LD_PRELOAD: a socket that names no port given the port a check names, to see a node hold its own first (tests/check.py).
+$(BUILD)/port-given.so: tests/port-given.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared tests/port-given.c $(LDFLAGS) -ldl $(LDLIBS) -o $@
+
 # A module run ranged and not from the same inputs, compared (tests/check.py).
 $(BUILD)/module-probe: tests/module-probe.c $(BUILD)/libpure.a $(HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) tests/module-probe.c $(BUILD)/libpure.a $(LDFLAGS) -lm $(LDLIBS) -o $@
@@ -183,7 +187,8 @@ stencils-verify: $(BUILD)/stencil-probe
 	python3 tools/stencils.py probe $(BUILD)/stencil-probe
 
 check: all $(BUILD)/test-module $(BUILD)/test-module-sanitized $(BUILD)/test-tree-store $(BUILD)/test-tree-store-sanitized \
-		$(BUILD)/test-log $(if $(OPENSSL),$(BUILD)/test-link) $(BUILD)/test-message-json $(BUILD)/module-probe $(BUILD)/clock-back.so
+		$(BUILD)/test-log $(if $(OPENSSL),$(BUILD)/test-link) $(BUILD)/test-message-json $(BUILD)/module-probe $(BUILD)/clock-back.so \
+		$(BUILD)/port-given.so
 	$(BUILD)/test-tree-store
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD)/test-tree-store-sanitized > /dev/null
 	$(BUILD)/test-log
