@@ -346,6 +346,9 @@ class Compiler:
                 f'extern void next({PARAMS}); extern void head({PARAMS}); extern void fail({PARAMS}); extern void callee(void);',
                 'static inline double number_of(i64 bits) { double d; memcpy(&d, &bits, 8); return d; }',
                 'static inline i64 bits_of(double d) { i64 bits; memcpy(&bits, &d, 8); return bits; }',
+                # the runtime's reader of a number, within what calls it whatever else the unit holds: read_double the
+                # compiler only may inline, and it left a call where many functions of one unit call it
+                'static inline __attribute__((always_inline, flatten)) double number_at(const unsigned char *p) { return read_double(p); }',
                 *[f'extern void {e}(void);' for e in exits]]
         source.write_text('\n'.join(head + bodies) + '\n')
         subprocess.run([CC, *FLAGS, f'-I{ROOT / "core"}', '-S', str(source), '-o', str(text)], check=True)
@@ -504,6 +507,13 @@ def derive(s, alias, base, variants, cross):
         holes += [(w, p, role) for p, role in fields]
     st = {'words': list(a['words']), 'relocs': [list(r) for r in a['relocs']], 'holes': holes, 'consts': [], 'n': n}
     for h, cls in enumerate(s['classes']):
+        # A value the compiler treats apart is other code of the stencil's own, and the constant is no field there. A
+        # call left in a value's code is not that: a function the compiler only may inline, left a call in that value's
+        # unit (the unit's growth): the text is to call what is always within it.
+        for v, f in variants[h]:
+            for _, typ, sym in f['relocs']:
+                if typ not in (JUMP26, CONDBR19, TSTBR14) or not exit_of(sym):
+                    return None, f'a call is left (relocation {typ} to {sym or "a function of its unit"}) where a constant of class {cls} is {v}'
         breaks = [v for v, f in variants[h] if not same(a, f)]
         good = [(v, f) for v, f in variants[h] if same(a, f)]
         fields, bad = None, set()
@@ -710,6 +720,14 @@ def shapes():
         'BIND_SET': spec('store', ('raw', '((PureList **)p2)[kO0] = app->nested.list[(uint64_t)p1 - 1]', ('x', 'x', 'x'), ('O',),
                                    'const PureApp *app = (const PureApp *)p0;')),
         'BIND_SHARE': spec('store', ('raw', '++app->nested.shared[(uint64_t)p1 - 1]', ('x', 'x'), (), 'PureApp *app = (PureApp *)p0;')),
+        # a field the message or the arguments give at a fixed place (p0: the bytes given; the place in the field's
+        # size), as the executor's step reads it, the bytes in a message's order whatever the machine's: a number's 8,
+        # an i64's 8, a u32 as a number, a bool's byte as a number
+        'FIELD_NUM': spec('set', ('raw', 'number_at((const unsigned char *)p0 + 8 * kO0)', ('x',), ('O',)), out='d'),
+        'FIELD_I64': spec('set', ('raw', '(int64_t)(read32(at) | (uint64_t)read32(at + 4) << 32)', ('x',), ('O',),
+                                  'const unsigned char *at = (const unsigned char *)p0 + 8 * kO0;')),
+        'FIELD_U32': spec('set', ('raw', '(double)read32((const unsigned char *)p0 + 4 * kO0)', ('x',), ('O',)), out='d'),
+        'FIELD_BOOL': spec('set', ('raw', '(double)((const unsigned char *)p0)[kO0]', ('x',), ('O',)), out='d'),
     }
     for name, sym in (('ADD', '+'), ('SUB', '-'), ('MUL', '*'), ('DIV', '/'), ('MIN', 'min'), ('MAX', 'max'), ('LT', '<'), ('LE', '<='),
                       ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!='), ('AND', 'and'), ('OR', 'or')):

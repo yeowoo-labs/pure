@@ -181,6 +181,8 @@ typedef struct {
     uint32_t blocks, loops; /* serials */
     uint32_t leave, lost, veneer[VENEERS];
     uint32_t stepped[PURE_OP_STEPS]; /* the step of each kind of instruction a step is called for: its label + 1 (0: none) */
+    const PureField *fields; /* the fields FIELD reads in the block that is given code: its handler's message's, its view's arguments' (NULL: not known here) */
+    uint16_t given;          /* where the app has the address of those bytes, in 8 bytes */
     Value stack[PURE_MODULE_STACK];
     unsigned height;       /* how many values the stack holds here, from where the run began */
     int synced;            /* what frame->sp is here (-1: not known) */
@@ -807,7 +809,7 @@ static uint32_t keep_locals(Emit *e, uint32_t pc) {
             if (op->op == PURE_OP_LOCAL_STORE) set |= UINT64_C(1) << slot;
             else if (reads[slot] < UINT16_MAX) ++reads[slot];
             break;
-        case PURE_OP_LOAD: calls += at >= fold && !simple(m->pushed[at], &is_d); break;
+        case PURE_OP_LOAD: case PURE_OP_FIELD: calls += at >= fold && !simple(m->pushed[at], &is_d); break;
         default: calls += at >= fold && !owned[op->op]; break;
         }
     }
@@ -1157,6 +1159,21 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         place_with(e, d ? ST_LOAD_NUM_AT : ST_LOAD_AT, registers, at, pc);
         push_in(e, d, registers[1], m->pushed[pc], to);
         if (index) e->stack[e->height - 1].owner = (uint16_t)(arg >> 16);
+        return true;
+    }
+    case PURE_OP_FIELD: { /* a field held in the prefix of the block's message or arguments (a number, an i64, a u32, a bool): read at its place there, as the step reads it */
+        static const uint16_t reads[] = {[PURE_FIELD_NUMBER] = ST_FIELD_NUM, [PURE_FIELD_I64] = ST_FIELD_I64, [PURE_FIELD_U32] = ST_FIELD_U32, [PURE_FIELD_BOOL] = ST_FIELD_BOOL};
+        const PureField *field = e->fields ? &e->fields[arg] : NULL;
+        if (!field || !pure_field_fixed(field->type) || h == PURE_MODULE_STACK) return false; /* (bytes and a text are a step's) */
+        const unsigned size = pure_field_size(field->type); /* (its place is 8 * PURE_MESSAGE_FIELDS at most: a load's offset) */
+        d = field->type != PURE_FIELD_I64;
+        unsigned to;
+        uint8_t given[2] = {X_APP, X_TEMP}, address[2] = {X_TEMP, X_TEMP}, registers[2] = {X_TEMP, (uint8_t)result_in(e, pc, d, 0, NULL, NULL, 0, &to)};
+        bool even = !(field->offset % size); /* at a multiple of its size: the load's own offset; else the address first */
+        place_with(e, ST_LOAD_AT, given, e->given, pc);
+        if (!even) place_with(e, ST_OFFSET, address, field->offset, pc);
+        place_with(e, reads[field->type], registers, even ? field->offset / size : 0, pc);
+        push_in(e, d, registers[1], m->pushed[pc], to);
         return true;
     }
     case PURE_OP_LIST_COUNT: { /* how many items a list has, as a number */
@@ -2010,7 +2027,8 @@ struct PureJit *pure_emit_make(const PureModule *m) {
                    sizeof(PureValue) == 8 && PURE_MODULE_STACK * sizeof(Slot) / 8 <= 4096 && sizeof(((Frame *)0)->sp) == 8 &&
                    offsetof(Frame, kind) % 4 == 0 && offsetof(Frame, fault_pc) % 4 == 0 && sizeof(((Frame *)0)->kind) == 4 &&
                    offsetof(Frame, app) % 8 == 0 && offsetof(PureApp, lists) % 8 == 0 && offsetof(PureApp, lists) / 8 < 4096 &&
-                   offsetof(Frame, loops) % 8 == 0 &&
+                   offsetof(Frame, loops) % 8 == 0 && offsetof(PureApp, payload.data) % 8 == 0 && offsetof(PureApp, arguments.data) % 8 == 0 &&
+                   offsetof(PureApp, payload.data) / 8 < 4096 && offsetof(PureApp, arguments.data) / 8 < 4096 && PURE_MESSAGE_FIELDS * 8 <= 4096 &&
                    (offsetof(Slot, bytes) + offsetof(PureBytes, owner)) % 2 == 0 && sizeof(((PureBytes *)0)->owner) == 2,
                    "the frame is read and written by 8 bytes at places a stencil's constant holds");
     static const uintptr_t helpers[VENEERS] = {
@@ -2056,9 +2074,14 @@ struct PureJit *pure_emit_make(const PureModule *m) {
         for (uint32_t k = 0; k < m->handlers + m->views; ++k) {
             PureBlock block = k < m->handlers ? m->handler[k].code : m->view_code[k - m->handlers];
             if (!block.length) continue;
+            /* What its FIELDs read: a handler's the message of its input, a view's the arguments given for it (argue). */
+            uint32_t input = k < m->handlers ? m->handler[k].event + 1 : m->view_arguments[k - m->handlers];
+            e->fields = input ? &m->field[m->input[input - 1].field_start] : NULL;
+            e->given = (uint16_t)((k < m->handlers ? offsetof(PureApp, payload.data) : offsetof(PureApp, arguments.data)) / 8);
             entries[entry_count].start = block.start, entries[entry_count].word = (uint32_t)e->count, entries[entry_count++].length = block.length;
             emit_entry(e, block);
         }
+        e->fields = NULL; /* (a fold's block and a function's: a FIELD there is a step) */
         for (uint32_t pc = first_fold; folds && pc <= last_fold; ++pc) {
             if (m->code[pc].op != PURE_OP_FOLD || !(m->code[pc].arg >> 16)) continue;
             PureBlock block = {pc + 1, m->code[pc].arg >> 16};

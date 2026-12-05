@@ -9499,6 +9499,245 @@ static void emitted_binds(void) {
     printf("{\"emitted_binds\":{\"cases\":%u,\"passed\":%u}}\n", (unsigned)BINDS_CASES, passed);
 }
 
+/* What the emitted code reads itself of the fields a handler's message gives, and of those a view's arguments give: a
+ * number's and an i64's 8 bytes, a u32 and a bool's byte as numbers, each at its fixed place among the bytes given; at a
+ * multiple of its size the load's own offset, elsewhere the address made first. Bytes are the step's, and so is any
+ * field read in a fold's block (its code is made with no message known). Each handler on the emitted code and on the
+ * executor alone over twelve messages (zeros of either sign, the least and the most numbers and i64s, a u32's every
+ * bit): the same result, fault and its place, work, growth, what is spent and states, and the answer C computes here;
+ * then the same under every work budget. The inputs are of two shapes in turn (a number first, an i64 first), so a
+ * handler given the fields of the input beside its own reads another kind at another place; the view's arguments lie
+ * elsewhere than the message does, hold other bytes and are of a third shape. */
+enum { FIELDS_CASES = 5 };
+static unsigned fields_build(O *code, H *handlers, V *views, int statement, unsigned times) {
+    enum { N, X, Y, A, C_, IV, JV, OK_, NO_, ROWS, LS_ = PURE_OP_LOCAL_STORE, LL_ = PURE_OP_LOCAL_LOAD };
+    enum { F_X, F_BIG, F_A, F_FLAG, F_Y, F_FAR, F_C, F_OFF, F_TAIL, G_BIG = 0, G_X = 1 }; /* (G: the second and fourth inputs', whose first two fields lie the other way round) */
+    unsigned count = 0;
+#define P(...) (code[count++] = (O){__VA_ARGS__})
+    /* the view: q + p of its arguments, a u32 and then a number (at 4: no multiple of 8); as statement 8, p added so
+     * many times */
+    const unsigned adds = statement == 8 ? times : 1;
+    views[0] = (V){"v", count, 1 + 2 * adds};
+    P(FIELD, 0, 0);
+    for (unsigned t = 0; t < adds; ++t) P(FIELD, 1, 0), P(ADD, 0, 0);
+    if (statement >= 0) { /* one statement so many times over, for its code's length */
+        handlers[0].event = 1, handlers[0].start = count;
+        if (statement == 5 || statement == 6) P(C, 0, 0), P(LS_, 1, 0), P(C, 0, 0), P(C, 0, 2), P(PURE_OP_LOOP, 0 | ((statement == 5 ? 4 : 6) * times) << 16, 0);
+        if (statement == 8) P(C, 0, 0), P(ST, N, 0); /* (the view's: the handler is nothing) */
+        for (unsigned t = 0; t < times; ++t)
+            switch (statement) {
+            case 0: P(FIELD, F_X, 0), P(ST, X, 0); break;      /* x = m.x: a number at 0 */
+            case 1: P(FIELD, F_Y, 0), P(ST, Y, 0); break;      /* y = m.y: a number at 21 */
+            case 2: P(FIELD, F_A, 0), P(ST, A, 0); break;      /* a = m.a: a u32 at 16 */
+            case 3: P(FIELD, F_C, 0), P(ST, C_, 0); break;     /* c = m.c: a u32 at 37 */
+            case 4: P(FIELD, F_FLAG, 0), P(ST, OK_, 0); break; /* ok = m.flag: a bool at 20 */
+            case 7: P(FIELD, F_BIG, 0), P(ST, IV, 0); break;   /* i = m.big: an i64 at 8 */
+            case 8: break;
+            case 5: P(LL_, 1, 0), P(FIELD, F_A, 0), P(ADD, 0, 0), P(LS_, 1, 0); break; /* t = t + m.a, in a loop */
+            default: P(LL_, 1, 0), P(FIELD, F_TAIL, 0), P(FIELD, F_A, 0), P(SLIDE, 1, 0), P(ADD, 0, 0), P(LS_, 1, 0); break; /* the same with the bytes read and let go */
+            }
+        if (statement == 5 || statement == 6) P(LL_, 1, 0), P(ST, N, 0);
+        handlers[0].length = count - handlers[0].start;
+        return count;
+    }
+    unsigned k = 0;
+#define CASE() (k ? (void)(handlers[k - 1].length = count - handlers[k - 1].start) : (void)0, handlers[k].event = 2 * k + 1, handlers[k++].start = count)
+    /* 0 each: every fixed field read alone and stored */
+    CASE(), P(FIELD, F_X, 0), P(ST, X, 0), P(FIELD, F_Y, 0), P(ST, Y, 0), P(FIELD, F_A, 0), P(ST, A, 0), P(FIELD, F_C, 0), P(ST, C_, 0);
+    P(FIELD, F_BIG, 0), P(ST, IV, 0), P(FIELD, F_FAR, 0), P(ST, JV, 0), P(FIELD, F_FLAG, 0), P(ST, OK_, 0), P(FIELD, F_OFF, 0), P(ST, NO_, 0);
+    /* 1 sum: n = x + y + a + c, the four in registers at once; i = big ^ far; c = a where off, then a = c where flag:
+     * a bool's field is what a branch takes */
+    CASE(), P(FIELD, G_X, 0), P(FIELD, F_Y, 0), P(FIELD, F_A, 0), P(FIELD, F_C, 0), P(ADD, 0, 0), P(ADD, 0, 0), P(ADD, 0, 0), P(ST, N, 0);
+    P(FIELD, G_BIG, 0), P(FIELD, F_FAR, 0), P(BITS, PURE_BITS_XOR, 0), P(ST, IV, 0);
+    const unsigned first = count + 4, second = count + 8;
+    P(FIELD, F_OFF, 0), P(JZ, first, 0), P(FIELD, F_A, 0), P(ST, C_, 0);
+    P(FIELD, F_FLAG, 0), P(JZ, second, 0), P(FIELD, F_C, 0), P(ST, A, 0);
+    /* 2 loop: t = 0; five times t = t + a * i + y; n = t. The loop keeps t and i in registers: a field's read is no step */
+    CASE(), P(C, 0, 0), P(LS_, 1, 0), P(C, 0, 0), P(C, 0, 5), P(PURE_OP_LOOP, 0 | 8u << 16, 0);
+    P(LL_, 1, 0), P(FIELD, F_A, 0), P(LL_, 0, 0), P(MUL, 0, 0), P(ADD, 0, 0), P(FIELD, F_Y, 0), P(ADD, 0, 0), P(LS_, 1, 0);
+    P(LL_, 1, 0), P(ST, N, 0);
+    /* 3 tail: n = x + len(tail) + a and i = big ^ len(tail): the bytes are a step's, with a number's and an i64's field
+     * in registers under it around the step */
+    CASE(), P(FIELD, G_X, 0), P(FIELD, F_TAIL, 0), P(LEN_, 0, 0), P(ADD, 0, 0), P(FIELD, F_A, 0), P(ADD, 0, 0), P(ST, N, 0);
+    P(FIELD, G_BIG, 0), P(FIELD, F_TAIL, 0), P(LEN_, 0, 0), P(IFROM, 0, 0), P(BITS, PURE_BITS_XOR, 0), P(ST, IV, 0);
+    /* 4 fold: three rows made, and i = the sum of big over them as an integer (such a fold runs its block a row at a
+     * time): a field read in a fold's block, whose code is made with no message known, so it is a step there (the
+     * view's arguments, whose code is made last before it, have a number at 4 where the message has this i64 at 8) */
+    CASE(), P(C, 2, integer_bits(7)), P(LA, ROWS, 0), P(C, 2, integer_bits(9)), P(LA, ROWS, 0), P(C, 2, integer_bits(1)), P(LA, ROWS, 0);
+    P(FOLD, FOLDING(PURE_FOLD_SUM | PURE_FOLD_INTEGER, ROWS, 2), 0), P(FIELD, F_BIG, 0), P(C, 1, 1), P(ST, IV, 0);
+    handlers[k - 1].length = count - handlers[k - 1].start;
+    if (k != FIELDS_CASES) abort();
+#undef CASE
+#undef P
+    return count;
+}
+
+static void emitted_fields(void) {
+    enum { N, X, Y, A, C_, IV, JV, OK_, NO_, STATES };
+    static const S nums[] = {{"n", 0}, {"x", 0}, {"y", 0}, {"a", 0}, {"c", 0}};
+    static const RF row_fields[] = {{"v", 3, 0}};
+    static const R records[] = {{"Row", row_fields, 1}};
+    static const T others[] = {{"i", PURE_STATE_I64, 0}, {"j", PURE_STATE_I64, 0}, {"ok", PURE_STATE_BOOL, 0}, {"no", PURE_STATE_BOOL, 0},
+                               {"let.rows", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}};
+    static const F put_fields[] = {{"x", PURE_FIELD_NUMBER}, {"big", PURE_FIELD_I64}, {"a", PURE_FIELD_U32}, {"flag", PURE_FIELD_BOOL},
+                                   {"y", PURE_FIELD_NUMBER}, {"far", PURE_FIELD_I64}, {"c", PURE_FIELD_U32}, {"off", PURE_FIELD_BOOL},
+                                   {"tail", PURE_FIELD_BYTES}};
+    static const F alt_fields[] = {{"big", PURE_FIELD_I64}, {"x", PURE_FIELD_NUMBER}, {"a", PURE_FIELD_U32}, {"flag", PURE_FIELD_BOOL},
+                                   {"y", PURE_FIELD_NUMBER}, {"far", PURE_FIELD_I64}, {"c", PURE_FIELD_U32}, {"off", PURE_FIELD_BOOL},
+                                   {"tail", PURE_FIELD_BYTES}}; /* the i64 first: the input after or before is of another shape */
+    static const F arg_fields[] = {{"q", PURE_FIELD_U32}, {"p", PURE_FIELD_NUMBER}};
+    static const I inputs[] = {{"each", NULL, PURE_KIND_MESSAGE, put_fields, 9}, {"sum", NULL, PURE_KIND_MESSAGE, alt_fields, 9},
+                               {"loop", NULL, PURE_KIND_MESSAGE, put_fields, 9}, {"tail", NULL, PURE_KIND_MESSAGE, alt_fields, 9},
+                               {"fold", NULL, PURE_KIND_MESSAGE, put_fields, 9}, {"v.args", "0", PURE_KIND_ARGUMENTS, arg_fields, 2}};
+    static const double numbers[] = {0.0, -0.0, 1.5, -2.25e10, 1.7976931348623157e308, 5e-324};
+    static const int64_t wholes[] = {0, 1, -1, INT64_MIN, INT64_MAX, INT64_C(0x0123456789ABCDEF)};
+    static const uint32_t smalls[] = {0, 1, 7, UINT32_MAX, UINT32_C(0x80000000)};
+    static const char *const tails[] = {"", "abc", "0123456789"};
+    static O code[256];
+    H handlers[FIELDS_CASES];
+    V views[1];
+    unsigned count = fields_build(code, handlers, views, -1, 0);
+    CHECK(count <= LEN(code));
+    Spec spec = {nums, LEN(nums), inputs, LEN(inputs), views, 1, handlers, FIELDS_CASES, code, count, NULL, 0, others, LEN(others), NULL, 0,
+                 NULL, 0, records, 1, NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load(spec, &module_a) != PURE_OK) { fprintf(stderr, "emitted fields: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load(spec, &module_b) == PURE_OK && !module_b.jit);
+    bool made = module_a.jit != NULL; /* (none where the emitter makes no code for the machine) */
+#if defined(__aarch64__) && defined(__linux__)
+    CHECK(made);
+#endif
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    unsigned passed = 0;
+    for (uint64_t budget = 0; budget <= 80; ++budget) {
+        pure_app_work(&a, budget), pure_app_work(&b, budget);
+        for (unsigned v = 0; v < 12; ++v) {
+            const double x = numbers[v % 6], y = numbers[(v + 2) % 6];
+            const int64_t big = wholes[(v + 1) % 6], far_ = wholes[(v + 3) % 6];
+            const uint32_t small = smalls[v % 5], c = smalls[(v + 2) % 5];
+            const bool flag = v & 1, off = v >> 1 & 1;
+            const char *tail = tails[v % 3];
+            const size_t length = strlen(tail);
+            unsigned char payload[64], other[64], given[12];
+            put_double(payload, x), put32(payload + 8, (uint32_t)(uint64_t)big), put32(payload + 12, (uint32_t)((uint64_t)big >> 32));
+            put32(payload + 16, small), payload[20] = flag, put_double(payload + 21, y);
+            put32(payload + 29, (uint32_t)(uint64_t)far_), put32(payload + 33, (uint32_t)((uint64_t)far_ >> 32)), put32(payload + 37, c);
+            payload[41] = off, memcpy(payload + 42, tail, length);
+            memcpy(other, payload, sizeof(other)), memcpy(other, payload + 8, 8), memcpy(other + 8, payload, 8); /* big, then x */
+            for (unsigned k = 0; k < FIELDS_CASES; ++k) {
+                for (PureApp *app = &a; app; app = app == &a ? &b : NULL) {
+                    for (unsigned s = N; s <= C_; ++s) app->values[s].num = 3;
+                    app->values[IV].i64 = app->values[JV].i64 = 4, app->values[OK_].num = app->values[NO_].num = 0;
+                }
+#ifdef PURE_STACK_TEST
+                const uint64_t steps = pure_emit_steps;
+#endif
+                PureResult ra = pure_app_message(&a, k, (PureSpan){k & 1 ? other : payload, 42 + length});
+#ifdef PURE_STACK_TEST
+                const uint64_t stepped = pure_emit_steps - steps;
+#endif
+                PureResult rb = pure_app_message(&b, k, (PureSpan){k & 1 ? other : payload, 42 + length});
+                bool same = ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.grown == b.grown && a.spent == b.spent &&
+                            !memcmp(a.values, b.values, STATES * sizeof(*a.values));
+                double n = 3, sx = 3, sy = 3, sa = 3, sc = 3, ok = 0, no = 0;
+                int64_t i = 4, j = 4;
+                bool finite = true, over = false;
+                if (k == 0) sx = x, sy = y, sa = small, sc = c, i = big, j = far_, ok = flag, no = off;
+                else if (k == 1) {
+                    n = x + (y + ((double)small + (double)c)), i = big ^ far_;
+                    if (off) sc = small;
+                    if (flag) sa = c;
+                } else if (k == 2) {
+                    double t = 0;
+                    for (unsigned r = 0; r < 5; ++r) t = t + (double)small * r + y, finite = finite && isfinite(t);
+                    n = t;
+                } else if (k == 3) n = x + (double)length + small, i = big ^ (int64_t)length;
+                else if (__builtin_mul_overflow(big, (int64_t)3, &i)) over = true;
+                finite = finite && isfinite(n);
+                bool right = budget || (over ? rb != PURE_OK && b.fault == PURE_FAULT_OVERFLOW : finite ? rb == PURE_OK && !memcmp(&b.values[N].num, &n, 8) && !memcmp(&b.values[X].num, &sx, 8) &&
+                                                 !memcmp(&b.values[Y].num, &sy, 8) && b.values[A].num == sa && b.values[C_].num == sc &&
+                                                 b.values[IV].i64 == i && b.values[JV].i64 == j && b.values[OK_].num == ok && b.values[NO_].num == no
+                                               : rb != PURE_OK && b.fault == PURE_FAULT_NON_FINITE);
+                if (!same || !right) {
+                    fprintf(stderr, "emitted fields: case %u, message %u with %llu of work: result %d and %d, fault %d at %u and %d at %u, work %llu and %llu, "
+                                    "n %.17g and %.17g (wanted %.17g), i %lld and %lld (wanted %lld)\n",
+                            k, v, (unsigned long long)budget, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc,
+                            (unsigned long long)a.work, (unsigned long long)b.work, a.values[N].num, b.values[N].num, n,
+                            (long long)a.values[IV].i64, (long long)b.values[IV].i64, (long long)i);
+                    abort();
+                }
+#ifdef PURE_STACK_TEST
+                /* the steps the emitted code calls: of the bytes' field and its length (two of each where the bytes are
+                 * read), and of the rows' appends, their fold and the field read in its block, a row a time */
+                if (made && !budget && finite && !over && stepped != (k == 3 ? 4u : k == 4 ? 3u + 1u + 3u : 0u)) {
+                    fprintf(stderr, "emitted fields: case %u: %llu steps\n", k, (unsigned long long)stepped);
+                    abort();
+                }
+#endif
+                passed += budget && ra == PURE_OK;
+            }
+            /* the view: its arguments' own bytes (the message's lie elsewhere and are others) */
+            double va = -1, vb = -1;
+            put32(given, c), put_double(given + 4, x);
+            bool ga = pure_app_arguments(&a, 0, (PureSpan){given, 12}, NULL) == PURE_OK && pure_app_view(&a, 0, &va);
+            bool gb = pure_app_arguments(&b, 0, (PureSpan){given, 12}, NULL) == PURE_OK && pure_app_view(&b, 0, &vb);
+            const double sum = (double)c + x;
+            if (ga != gb || memcmp(&va, &vb, 8) || (!budget && (!gb || memcmp(&vb, &sum, 8)))) {
+                fprintf(stderr, "emitted fields: the view, message %u with %llu of work: %d and %d, %.17g and %.17g (wanted %.17g)\n", v,
+                        (unsigned long long)budget, ga, gb, va, vb, sum);
+                abort();
+            }
+        }
+    }
+    CHECK(passed > 80);
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_a);
+    pure_module_release(&module_b);
+    /* What it is for, counted in the code's length: a statement written five times over is four times its words longer.
+     * The bytes' address read from the app, 1; a number at 0, its load 1, and its store 1; a number at 21, its address
+     * made first, 1 more; a u32 at 16, its load and its number 2; at 37, the address first; a bool's byte and its
+     * number 2. And in a loop that keeps t in a register, `t = t + m.a`: the address 1, the u32 2, the sum made in t's
+     * register 6 and its fault's exit 3 (were a field's read a step there, t would lie in memory: 2 more). The same
+     * with the message's bytes read too and let go (their field is a step, so the loop keeps nothing: t's read 1 and
+     * its store 1, the u32's 3, the sum 9, and the step's way). An i64 at 8: its load and its store, as a number's.
+     * And in the view, `+ p` of its arguments' number at 4: the arguments' address 1, the number's made first 1, its
+     * load 1, the sum 9. */
+#ifdef PURE_STACK_TEST
+    enum { STEP_WAY = 33 }; /* (the checking builds note the stack around a step) */
+#else
+    enum { STEP_WAY = 9 };
+#endif
+    static const unsigned statements[] = {3, 4, 4, 5, 4, 12, 14 + STEP_WAY, 3, 12};
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    for (int f = 0; made && f < (int)LEN(statements); ++f) {
+        size_t bytes[2];
+        H one[1];
+        for (unsigned times = 1; times <= 5; times += 4) {
+            Spec lengths = spec;
+            lengths.no = fields_build(code, one, views, f, times), lengths.h = one, lengths.ni = LEN(inputs), lengths.nh = 1;
+            if (load(lengths, &module_a) != PURE_OK || !module_a.jit) { fprintf(stderr, "emitted fields: statement %d: %s\n", f, error); abort(); }
+            bytes[times > 1] = (size_t)((const unsigned char *)module_a.jit->sites - module_a.jit->memory);
+            pure_module_release(&module_a);
+        }
+        if (bytes[1] - bytes[0] != 4 * statements[f] * sizeof(uint32_t)) {
+            fprintf(stderr, "emitted fields: statement %d is %zu words of code a time, not %u\n", f, (bytes[1] - bytes[0]) / 16, statements[f]);
+            abort();
+        }
+    }
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"emitted_fields\":{\"cases\":%u,\"passed\":%u}}\n", (unsigned)FIELDS_CASES, passed);
+}
+
 /* A count's rounds in the emitted code (its own code, core/module-emit.c) put the event's arena back where the loop
  * began, as the executor's do: 20,000 rounds that each make a text leave the arena no larger than one round needs. */
 static void emitted_rounds(void) {
@@ -12436,6 +12675,7 @@ int main(void) {
     emitted_values();
     emitted_lists();
     emitted_binds();
+    emitted_fields();
     emitted_rounds();
     emitted_locals();
     emitted_wholes();
