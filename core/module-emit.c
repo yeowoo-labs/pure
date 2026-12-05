@@ -22,8 +22,9 @@
  * (an i64's in an x register; a number's or a bool's, which is a number, in a d register). A stencil takes its operands
  * from registers and leaves its result in one; nothing is written to a slot until something needs it there. That is
  * a step (it reads the frame's stack, and frame->sp), a place two ways meet (a branch's target: there every value is
- * in its slot), a loop's edge and a call. A value of any other kind (a text, bytes, an index, a list) stays in its slot,
- * and what takes it is a step.
+ * in its slot), a loop's edge and a call. An index is a number's 8 bytes in a d register with its list known beside it,
+ * and a list (the 8 bytes that name it) is in an x register. A value of any other kind (a text, bytes, a cursor) stays
+ * in its slot: a copy of it (PICK, SLIDE) is the slot whole copied to another, and what else takes it is a step.
  *
  * The flow is the emitter's:
  *
@@ -685,7 +686,7 @@ static const uint8_t owned[PURE_OP_STEPS] = {
     [PURE_OP_I64_COMPARE] = 2, [PURE_OP_ADD] = 2, [PURE_OP_SUB] = 2, [PURE_OP_MUL] = 2, [PURE_OP_DIV] = 2, [PURE_OP_MIN] = 2, [PURE_OP_MAX] = 2,
     [PURE_OP_LT] = 2, [PURE_OP_LE] = 2, [PURE_OP_GT] = 2, [PURE_OP_GE] = 2, [PURE_OP_EQ] = 2, [PURE_OP_NE] = 2, [PURE_OP_AND] = 2, [PURE_OP_OR] = 2,
     [PURE_OP_NEG] = 2, [PURE_OP_NOT] = 2, [PURE_OP_FLOOR] = 2, [PURE_OP_I64_FROM] = 2, [PURE_OP_NUM_FROM] = 2, [PURE_OP_JZ] = 1, [PURE_OP_JMP] = 1,
-    [PURE_OP_BREAK] = 1, [PURE_OP_MOD] = 1, [PURE_OP_FLOORDIV] = 1, [PURE_OP_CLAMP] = 2};
+    [PURE_OP_BREAK] = 1, [PURE_OP_MOD] = 1, [PURE_OP_FLOORDIV] = 1, [PURE_OP_CLAMP] = 2, [PURE_OP_LIST_BIND] = 1};
 
 static bool simple(unsigned kind, bool *d);
 
@@ -773,7 +774,8 @@ static bool fits(Emit *e, uint32_t function) {
  * (its Kept + 1; 0: none). The block of an innermost loop alone (no loop, walk or call within it), its rounds the
  * code's own. A local is kept where that saves: each read of it in the block is then no code, against a read as the
  * block is entered, a write as it is left where the block writes it, and, the registers being ones a call does not keep,
- * a write and a read around each step of the block. Not kept: a list's local (a step reads it). A local is of one kind
+ * a write and a read around each step of the block. Not kept: a list's local (it is read to be bound, or handed to a
+ * call: seldom more than once a round). A local is of one kind
  * in a block (the verifier holds it to that): an i64's register or a number's. What a fold's block reads of the locals
  * around it is its step's reading of memory, which holds what the block wrote before every step: not counted. The
  * loop's own local is written by its rounds: kept, a round leaves its value in the register and not in memory. */
@@ -799,7 +801,7 @@ static uint32_t keep_locals(Emit *e, uint32_t pc) {
         case PURE_OP_LOCAL_LOAD: case PURE_OP_LOCAL_STORE:
             if (slot >= PURE_MODULE_LOCALS) return 0;
             if (at < fold) break;
-            if (kind > 3) { no |= UINT64_C(1) << slot, calls += op->op == PURE_OP_LOCAL_LOAD; break; }
+            if (kind > 3) { no |= UINT64_C(1) << slot; break; }
             if (kind == 3) x |= UINT64_C(1) << slot;
             else d |= UINT64_C(1) << slot;
             if (op->op == PURE_OP_LOCAL_STORE) set |= UINT64_C(1) << slot;
@@ -1099,6 +1101,27 @@ static unsigned joined(unsigned how, unsigned left, unsigned right, const int64_
     return stencil;
 }
 
+/* A slot of the stack copied whole to another, as the executor copies a value of any kind (48 bytes: what the value
+ * is of them is the kind's to say). The two slots' addresses are in the emitter's register and, where neither slot is
+ * the stack's first (whose address the stack's register is), in one taken for these words: taken first, since a value
+ * that gives its register up may go to its slot through the emitter's. */
+static void slot_copy(Emit *e, unsigned from, unsigned to, uint32_t pc) {
+    uint8_t address[2] = {X_STACK, X_TEMP}, slots[2] = {X_STACK, X_STACK};
+    bool taken = from && to;
+    if (taken) slots[1] = (uint8_t)take(e, false);
+    else if (to) slots[1] = X_TEMP;
+    if (from) {
+        place_with(e, ST_OFFSET, address, (int64_t)(from * sizeof(Slot)), pc);
+        slots[0] = X_TEMP;
+    }
+    if (to) {
+        address[1] = slots[1];
+        place_with(e, ST_OFFSET, address, (int64_t)(to * sizeof(Slot)), pc);
+    }
+    place(e, ST_SLOT_COPY, slots, NULL, 0, pc);
+    if (taken) e->used_x &= (uint16_t)~(1u << slots[1]);
+}
+
 /* An instruction's own code, where it has a stencil and its operands are what a stencil takes: false leaves it to a
  * step. */
 static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
@@ -1117,8 +1140,8 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         return true;
     }
     switch (op->op) {
-    case PURE_OP_LOCAL_LOAD: case PURE_OP_LOAD: { /* a local's or a state's 8 bytes: a number's, a bool's, an i64's; a local index's (its list the instruction's) */
-        bool local = op->op == PURE_OP_LOCAL_LOAD, index = local && m->pushed[pc] == STACK_INDEX, kept;
+    case PURE_OP_LOCAL_LOAD: case PURE_OP_LOAD: { /* a local's or a state's 8 bytes: a number's, a bool's, an i64's; a local index's (its list the instruction's); a local list's */
+        bool local = op->op == PURE_OP_LOCAL_LOAD, index = local && m->pushed[pc] == STACK_INDEX, list = local && m->pushed[pc] == STACK_LIST, kept;
         int64_t at = local ? arg & 0xFF : arg;
         unsigned reg;
         if (local && kept_in(e, (unsigned)at, &kept, &reg)) { /* a local kept in a register: the value is that register, with no code */
@@ -1127,7 +1150,7 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
                                             .owner = index ? (uint16_t)(arg >> 16) : 0};
             return true;
         }
-        if (!(simple(m->pushed[pc], &d) || index) || at > 4095 || h == PURE_MODULE_STACK) return false;
+        if (!(simple(m->pushed[pc], &d) || index || list) || at > 4095 || h == PURE_MODULE_STACK) return false;
         d = d || index;
         unsigned to;
         uint8_t registers[2] = {local ? X_LOCALS : X_VALUES, (uint8_t)result_in(e, pc, d, 0, NULL, NULL, 0, &to)};
@@ -1196,6 +1219,29 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         pop(e, 2);
         return true;
     }
+    case PURE_OP_LIST_BIND: { /* a list's name made to read the list on top, as the executor's step does: the list the name read before is kept
+                               * the first time in an event (and the name noted), the name reads the list given, and that list is
+                               * shared by one more; the step where no list is given (the name reads what it read before) */
+        int64_t name = arg;
+        bool written;
+        unsigned bound = taking(ST_BIND_BOUND, name, &written);
+        if (arg > 4095 || !h || bound == STENCIL_NONE) return false;
+        ripen_all(e);
+        uint8_t registers[3] = {X_APP, (uint8_t)in_register(e, h - 1, false), X_LISTS}, keep[2] = {X_APP, X_LISTS}, note[2] = {X_APP, X_TEMP};
+        uint32_t back = new_label(e), slow = slow_step(e, pc, below, 1, false, false, 0, back), kept = new_label(e);
+        place(e, ST_LIST_NONE, &registers[1], NULL, slow, pc);
+        place(e, bound, registers, written ? NULL : &name, kept, pc);
+        place_with(e, ST_BIND_KEEP, keep, name, pc);
+        set_bits(e, X_TEMP, name);
+        place(e, ST_BIND_NOTE, note, NULL, 0, pc);
+        bind(e, kept);
+        place_with(e, ST_BIND_SET, registers, name, pc);
+        place(e, ST_BIND_SHARE, registers, NULL, 0, pc);
+        bind(e, back);
+        release(e);
+        pop(e, 1);
+        return true;
+    }
     case PURE_OP_LOCAL_STORE: case PURE_OP_STORE: { /* the top's 8 bytes to a local or a state, whatever it is */
         bool local = op->op == PURE_OP_LOCAL_STORE, kept;
         int64_t at = local ? arg & 0xFF : arg;
@@ -1231,10 +1277,14 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         pop(e, 1);
         return true;
     }
-    case PURE_OP_PICK: { /* a copy of a value below: of one a register holds */
+    case PURE_OP_PICK: { /* a copy of a value below: of one a register holds, or its slot whole where it lies there and is of no kind a register holds */
         if (arg >= h || h == PURE_MODULE_STACK) return false;
         Value *from = &e->stack[h - 1 - arg];
-        if (from->where == IN_SLOT && !simple(from->kind, &d)) return false;
+        if (from->where == IN_SLOT && !simple(from->kind, &d)) {
+            slot_copy(e, h - 1 - arg, h, pc);
+            e->stack[e->height++] = (Value){.where = IN_SLOT, .kind = m->pushed[pc]};
+            return true;
+        }
         if (from->where == IN_CONST || from->local) { e->stack[e->height++] = *from; return true; } /* (a constant, a kept local: no code) */
         d = from->where == IN_D || (from->where == IN_SLOT && d);
         unsigned to;
@@ -1247,11 +1297,16 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         e->stack[e->height - 1].owner = owner; /* (an index's copy is of its list) */
         return true;
     }
-    case PURE_OP_SLIDE: { /* the top in the place of the values under it: of one a register holds, or a constant */
+    case PURE_OP_SLIDE: { /* the top in the place of the values under it: of one a register holds, or a constant; or its slot whole, as PICK's */
         if (arg >= h) return false;
         Value *top = &e->stack[h - 1];
+        if (top->where == IN_SLOT && !simple(top->kind, &d)) {
+            slot_copy(e, h - 1, h - 1 - arg, pc); /* (arg is 1 at least: the verifier's) */
+            pop(e, arg + 1);
+            e->stack[e->height++] = (Value){.where = IN_SLOT, .kind = m->pushed[pc]};
+            return true;
+        }
         if (top->where == IN_SLOT) {
-            if (!simple(top->kind, &d)) return false;
             (void)in_register(e, h - 1, d);
             release(e);
         }

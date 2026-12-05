@@ -9249,6 +9249,256 @@ static void emitted_lists(void) {
     puts("{\"emitted_lists\":\"an index's list\"}");
 }
 
+/* What the emitted code does itself of lists and of values that lie in their slots: a list's local read (its 8 bytes
+ * in a register), a copy of a value no register holds (PICK, SLIDE: the slot whole, of a list, a text, bytes, an index
+ * with its list beside it), and LIST_BIND: the name's own list kept the first time in an event and the name noted, the
+ * name reading the list given, that list shared by one more; where no list is given (0: an empty list's value) the
+ * executor's step. Each handler on the emitted code and on the executor alone: the same result, fault and its place,
+ * work, growth, what is spent and states, the answer written here, and after every event the names their own lists'
+ * again; then the same under every work budget. Two names, so that one's first bind is not the other's. */
+enum { BINDS_CASES = 11 };
+static unsigned binds_build(O *code, H *handlers, FN *fns, int statement, unsigned times) {
+    enum { N, IV, SAID, LEAVES, NODES, R_, Q_, NONE, LS_ = PURE_OP_LOCAL_STORE, LL_ = PURE_OP_LOCAL_LOAD, BF_ = PURE_OP_BYTES_FROM };
+    unsigned count = 0;
+#define P(...) (code[count++] = (O){__VA_ARGS__})
+#define FILL() (P(C, 2, integer_bits(7)), P(LA, LEAVES, 0), P(C, 2, integer_bits(9)), P(LA, LEAVES, 0), P(C, 2, integer_bits(1)), P(LV, LEAVES, 0), \
+                P(LA, NODES, 0), P(C, 2, integer_bits(11)), P(LA, LEAVES, 0), P(C, 2, integer_bits(2)), P(LV, LEAVES, 0), P(LA, NODES, 0))
+#define KIDS(k) (P(C, 0, k), P(XAT, NODES, 0), P(IG, ITEM(NODES, 1), 0))
+#define DIGIT(list) (P(L, N, 0), P(C, 0, 10), P(MUL, 0, 0), P(LC, list, 0), P(ADD, 0, 0), P(ST, N, 0))
+    /* both(xs): xs bound to both names from its local; r.count + q.count */
+    fns[0] = (FN){count, 10, 1, 1, {FN_LIST, FN_I64}, {0, 0}};
+    P(LS_, LIST_LOCAL(0, 0), 0), P(LL_, LIST_LOCAL(0, 0), 0), P(BIND, R_, 0), P(LL_, LIST_LOCAL(0, 0), 0), P(BIND, Q_, 0);
+    P(LC, R_, 0), P(LC, Q_, 0), P(ADD, 0, 0), P(IFROM, 0, 0), P(RET, 0, 0);
+    /* first(xs): xs bound from where a call leaves its argument; r.count */
+    fns[1] = (FN){count, 4, 1, 1, {FN_LIST, FN_I64}, {0, 0}};
+    P(BIND, R_, 0), P(LC, R_, 0), P(IFROM, 0, 0), P(RET, 1, 0);
+    if (statement >= 0) { /* one statement so many times over, for its code's length */
+        handlers[0].event = 1, handlers[0].start = count;
+        FILL(), KIDS(0), P(LS_, LIST_LOCAL(0, 0), 0);
+        if (statement == 4) P(C, 0, 0), P(LS_, 3, 0), P(C, 0, 0), P(C, 0, 2), P(PURE_OP_LOOP, 2 | (6 * times) << 16, 0); /* (a loop has no value under it) */
+        else P(TK, 1, 0);
+        for (unsigned t = 0; t < times; ++t)
+            switch (statement) {
+            case 0: P(LL_, LIST_LOCAL(0, 0), 0), P(BIND, R_, 0); break;           /* r = xs */
+            case 1: P(PICK, 0, 0), P(SLIDE, 1, 0); break;                         /* a text's copy in the text's place: slot 0 to 1, and back */
+            case 2: P(L, N, 0), P(PICK, 1, 0), P(SLIDE, 2, 0); break;            /* the copy made over a number: slot 0 to 2, and back */
+            case 3: P(PICK, 0, 0), P(PICK, 0, 0), P(SLIDE, 1, 0), P(SLIDE, 1, 0); break; /* slot 0 to 1, 1 to 2, and 2 to 1, 1 to 0 */
+            default: P(LL_, LIST_LOCAL(0, 0), 0), P(BIND, R_, 0), P(LL_, 3, 0), P(LC, R_, 0), P(ADD, 0, 0), P(LS_, 3, 0); break; /* r = xs; t = t + r.count, in a loop */
+            }
+        if (statement == 4) P(TK, 1, 0);
+        P(PURE_OP_TEXT_SET, SAID, 0);
+        handlers[0].length = count - handlers[0].start;
+        return count;
+    }
+    unsigned k = 0;
+#define CASE() (k ? (void)(handlers[k - 1].length = count - handlers[k - 1].start) : (void)0, handlers[k].event = 2 * k + 1, handlers[k++].start = count)
+    /* 0 bind: r = nodes[0].kids (2), r = nodes[1].kids (3), q = nodes[0].kids (2), and r as it was (3): each list
+     * read from a cell by a step, so bound from its slot; r's first bind, r bound already, q's first */
+    CASE(), FILL(), KIDS(0), P(BIND, R_, 0), DIGIT(R_), KIDS(1), P(BIND, R_, 0), DIGIT(R_), KIDS(0), P(BIND, Q_, 0), DIGIT(Q_), DIGIT(R_);
+    /* 1 local: xs = nodes[1].kids; r = xs (3); ys = nodes[0].kids; ys and xs read, then r = xs (3), q = ys (2): two
+     * lists in registers at once, the one read last bound first; under them i | i, an operation not yet made where
+     * the binds are (it is made before a bind leaves its step to be written); i = (i | i) + 3 */
+    CASE(), FILL(), KIDS(1), P(LS_, LIST_LOCAL(0, 0), 0), P(LL_, LIST_LOCAL(0, 0), 0), P(BIND, R_, 0), DIGIT(R_);
+    KIDS(0), P(LS_, LIST_LOCAL(1, 0), 0), P(L, IV, 0), P(L, IV, 0), P(BITS, PURE_BITS_OR, 0), P(LL_, LIST_LOCAL(1, 0), 0), P(LL_, LIST_LOCAL(0, 0), 0);
+    P(BIND, R_, 0), P(BIND, Q_, 0), P(C, 2, integer_bits(3)), P(IADD, 0, 0), P(ST, IV, 0), DIGIT(R_), DIGIT(Q_);
+    /* 2 none: r = no list (its own: 0), the step's, which is r's first bind; r = nodes[0].kids (2), bound already;
+     * r = no list (0); q = nodes[1].kids (3), q's first bind and the code's own; q = no list read from a local (0),
+     * with i + 2 in a register under it around the step; i = that */
+    CASE(), FILL(), P(LV, NONE, 0), P(BIND, R_, 0), DIGIT(R_), KIDS(0), P(BIND, R_, 0), DIGIT(R_), P(LV, NONE, 0), P(BIND, R_, 0), DIGIT(R_);
+    KIDS(1), P(BIND, Q_, 0), DIGIT(Q_), P(LV, NONE, 0), P(LS_, LIST_LOCAL(0, 0), 0), P(L, IV, 0), P(C, 2, integer_bits(2)), P(IADD, 0, 0);
+    P(LL_, LIST_LOCAL(0, 0), 0), P(BIND, Q_, 0), P(ST, IV, 0), DIGIT(Q_);
+    /* 3 loop: xs = nodes[0].kids, ys = no list, t = 1; five times r = (i < 2 ? xs : ys), t = t * 10 + r.count + i;
+     * n = t (123234). The loop keeps t and i in registers, around the bind and around its step (the rounds from the
+     * third: no list); the list comes to the bind by two ways, in a register */
+    CASE(), FILL(), KIDS(0), P(LS_, LIST_LOCAL(0, 0), 0), P(LV, NONE, 0), P(LS_, LIST_LOCAL(1, 0), 0), P(C, 0, 1), P(LS_, 3, 0);
+    P(C, 0, 0), P(C, 0, 5), P(PURE_OP_LOOP, 2 | 16u << 16, 0);
+    const unsigned other = count + 6, bound = count + 7;
+    P(LL_, 2, 0), P(C, 0, 2), P(LT, 0, 0), P(JZ, other, 0), P(LL_, LIST_LOCAL(0, 0), 0), P(JMP, bound, 0), P(LL_, LIST_LOCAL(1, 0), 0);
+    P(BIND, R_, 0), P(LL_, 3, 0), P(C, 0, 10), P(MUL, 0, 0), P(LC, R_, 0), P(ADD, 0, 0), P(LL_, 2, 0), P(ADD, 0, 0), P(LS_, 3, 0);
+    P(LL_, 3, 0), P(ST, N, 0);
+    /* 4 call: r = nodes[1].kids; i = both(nodes[0].kids) + first(nodes[1].kids) + first(no list); and r as it was (3):
+     * a call's names are its own. first(no list) is r's own list in the call: 0 */
+    CASE(), FILL(), KIDS(1), P(BIND, R_, 0), KIDS(0), P(CALL, 0, 0), KIDS(1), P(CALL, 1, 0), P(IADD, 0, 0), P(LV, NONE, 0), P(CALL, 1, 0), P(IADD, 0, 0);
+    P(ST, IV, 0), DIGIT(R_);
+    /* 5 copies: a list in its slot copied (PICK) and both bound (2, 2); one put in a number's place (SLIDE) at the
+     * stack's first slot (3) and at its second (2); a copy made over a number, the two bound (3, 3); a copy from under a
+     * number, bound, and the list under it (2, 2) */
+    CASE(), FILL(), KIDS(0), P(PICK, 0, 0), P(BIND, R_, 0), P(BIND, Q_, 0), DIGIT(R_), DIGIT(Q_);
+    P(L, N, 0), KIDS(1), P(SLIDE, 1, 0), P(BIND, R_, 0), DIGIT(R_);
+    P(L, N, 0), P(L, N, 0), KIDS(0), P(SLIDE, 1, 0), P(BIND, Q_, 0), P(C, 0, 10), P(MUL, 0, 0), P(LC, Q_, 0), P(ADD, 0, 0), P(ST, N, 0);
+    P(L, N, 0), KIDS(1), P(PICK, 0, 0), P(BIND, R_, 0), P(BIND, Q_, 0), P(C, 0, 10), P(MUL, 0, 0), P(LC, R_, 0), P(ADD, 0, 0);
+    P(C, 0, 10), P(MUL, 0, 0), P(LC, Q_, 0), P(ADD, 0, 0), P(ST, N, 0);
+    KIDS(0), P(L, N, 0), P(PICK, 1, 0), P(BIND, R_, 0), P(C, 0, 10), P(MUL, 0, 0), P(LC, R_, 0), P(ADD, 0, 0), P(ST, N, 0), P(BIND, Q_, 0), DIGIT(Q_);
+    /* 6 texts: said = "x-" + ("abc" + "abc"), by a text's copy joined to it, a copy from under another text, and the
+     * result put in the first's place; i = "abc"'s bytes at 0 and at 1, each read of a copy of the bytes; n = the
+     * length of bytes put in a constant's place (3). Then "x-" over two numbers, copied and put back thirty times (the
+     * register a copy between two slots that are not the first takes is let go each time) and put in the first
+     * number's place, two slots down; n = n + its length (5) */
+    CASE(), P(TK, 1, 0), P(PICK, 0, 0), P(CAT, 0, 0), P(TK, 0, 0), P(PICK, 1, 0), P(CAT, 0, 0), P(SLIDE, 1, 0), P(PURE_OP_TEXT_SET, SAID, 0);
+    P(TK, 1, 0), P(BF_, 0, 0), P(PICK, 0, 0), P(C, 0, 0), P(BAT, 0, 0), P(PICK, 1, 0), P(C, 0, 1), P(BAT, 0, 0), P(IADD, 0, 0), P(SLIDE, 1, 0), P(ST, IV, 0);
+    P(C, 0, 5), P(TK, 1, 0), P(BF_, 0, 0), P(SLIDE, 1, 0), P(PURE_OP_LEN, 0, 0), P(ST, N, 0);
+    P(L, N, 0), P(L, N, 0), P(TK, 0, 0);
+    for (unsigned t = 0; t < 30; ++t) P(PICK, 0, 0), P(SLIDE, 1, 0);
+    P(SLIDE, 2, 0), P(BF_, 0, 0), P(PURE_OP_LEN, 0, 0), P(L, N, 0), P(ADD, 0, 0), P(ST, N, 0);
+    /* 7, 8 index: the index of leaves' (of nodes') first item, a step's, so in its slot; a copy of it moved on by 5,
+     * held within its list's three (two) items, put in the first's place; n = its position (2, 1). The copy's slot
+     * holds its list beside it, as the slot copied did */
+    for (unsigned list = LEAVES; list <= NODES; ++list)
+        CASE(), FILL(), P(XF, list, 0), P(PICK, 0, 0), P(C, 0, 5), P(XM, list, 0), P(SLIDE, 1, 0), P(XN, list, 0), P(ST, N, 0);
+    /* 9 shared: nodes[0].kids += 5 (the cell's own: 3); r = nodes[0].kids; nodes[0].kids += 8: r holds the list, so
+     * the 8 goes to a copy and r reads 3 still; r = nodes[0].kids (4) */
+    CASE(), FILL(), P(XF, NODES, 0), P(C, 2, integer_bits(5)), P(AIN, ITEM(NODES, 1), 0), KIDS(0), P(BIND, R_, 0);
+    P(XF, NODES, 0), P(C, 2, integer_bits(8)), P(AIN, ITEM(NODES, 1), 0), DIGIT(R_), KIDS(0), P(BIND, R_, 0), DIGIT(R_);
+    /* 10 full: a text under seven operations not yet made, i | i each, which hold every register the values have; a
+     * copy of the text from under them: the register its slot's address takes is given up by the lowest of the seven,
+     * made and written to its slot by way of the emitter's own register, before the other slot's address is put
+     * there. said = the copy; i = the seven's sum; n = the text's length, the text put in a number's place */
+    CASE(), P(L, N, 0), P(TK, 1, 0);
+    for (unsigned t = 0; t < 7; ++t) P(L, IV, 0), P(L, IV, 0), P(BITS, PURE_BITS_OR, 0);
+    P(PICK, 7, 0), P(PURE_OP_TEXT_SET, SAID, 0);
+    for (unsigned t = 0; t < 6; ++t) P(IADD, 0, 0);
+    P(ST, IV, 0), P(SLIDE, 1, 0), P(BF_, 0, 0), P(PURE_OP_LEN, 0, 0), P(ST, N, 0);
+    handlers[k - 1].length = count - handlers[k - 1].start;
+    if (k != BINDS_CASES) abort();
+#undef CASE
+#undef DIGIT
+#undef KIDS
+#undef FILL
+#undef P
+    return count;
+}
+
+static void emitted_binds(void) {
+    enum { N, IV, SAID, LEAVES, NODES, R_, Q_, NONE };
+    static const S nums[] = {{"n", 0}};
+    static const RF leaf_fields[] = {{"v", 3, 0}};
+    static const RF node_fields[] = {{"v", 3, 0}, {"kids", 4, 0}}; /* kids: a list of Leaf */
+    static const R records[] = {{"Leaf", leaf_fields, 1}, {"Node", node_fields, 2}};
+    static const T others[] = {{"i", PURE_STATE_I64, 0}, {"said", 1, 0}, {"let.leaves", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0},
+                               {"let.nodes", 3 | (uint32_t)PURE_LIST_ROWS << 8, 1}, {"let.r", 3 | (uint32_t)(PURE_LIST_ROWS | PURE_LIST_BOUND) << 8, 0},
+                               {"let.q", 3 | (uint32_t)(PURE_LIST_ROWS | PURE_LIST_BOUND) << 8, 0}, {"let.none", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}};
+    static const char *const constants[] = {"x-", "abc"};
+    static const I inputs[BINDS_CASES] = {KEY("bind", "KeyA"), KEY("local", "KeyB"), KEY("none", "KeyC"), KEY("loop", "KeyD"), KEY("call", "KeyE"),
+                                          KEY("copies", "KeyF"), KEY("texts", "KeyG"), KEY("index", "KeyH"), KEY("other", "KeyI"), KEY("shared", "KeyJ"),
+                                          KEY("full", "KeyK")};
+    /* What each leaves (n is 1 and i is 5 before each), and how many steps its emitted code calls: those of the
+     * instructions that have no code of their own here (the filling's seven: five appends and two lists made values;
+     * an item's read; a list made a value; an append into a field; a text's constant, its join, its store; bytes of
+     * a text, a byte, their length; an index's first, its move, its number), and of this test's own a bind of no
+     * list alone. */
+    static const struct { double n; int64_t i; const char *said; unsigned steps; } wanted[BINDS_CASES] = {
+        {12323, 5, "", 7 + 3}, {1332, 8, "", 7 + 2}, {102030, 7, "", 7 + 3 + 2 + 3}, {123234, 5, "", 7 + 2 + 3}, {13, 7, "", 7 + 3 + 1 + 1},
+        {122323322, 5, "", 7 + 5}, {5, 'a' + 'b', "x-abcabc", 5 + 4 + 3 + 3}, {2, 5, "", 7 + 3}, {1, 5, "", 7 + 3}, {134, 5, "", 7 + 6},
+        {3, 35, "abc", 4},
+    };
+    static O code[1024];
+    H handlers[BINDS_CASES];
+    FN fns[2];
+    unsigned count = binds_build(code, handlers, fns, -1, 0);
+    CHECK(count <= LEN(code));
+    Spec spec = {nums, 1, inputs, BINDS_CASES, NULL, 0, handlers, BINDS_CASES, code, count, NULL, 0, others, LEN(others), constants, LEN(constants),
+                 NULL, 0, records, 2, NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load_functions(spec, fns, 2, &module_a) != PURE_OK) { fprintf(stderr, "emitted binds: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load_functions(spec, fns, 2, &module_b) == PURE_OK && !module_b.jit);
+    bool made = module_a.jit != NULL; /* (none where the emitter makes no code for the machine) */
+#if defined(__aarch64__) && defined(__linux__)
+    CHECK(made);
+#endif
+    CHECK(module_b.function_registers[0] == (UINT64_C(1) << R_ | UINT64_C(1) << Q_) && module_b.function_registers[1] == UINT64_C(1) << R_);
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    const PureList *own[2][2] = {{a.lists[R_], a.lists[Q_]}, {b.lists[R_], b.lists[Q_]}};
+    unsigned passed = 0;
+    /* (the two of an index alternate, the emitted code first each time: the slot its copy goes to holds the other
+     * list's number, left by the event before, until the copy's own is written there) */
+    static const uint8_t order[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 7, 8, 9, 10, 2, 0};
+    for (uint64_t budget = 0; budget <= 400; ++budget) {
+        pure_app_work(&a, budget), pure_app_work(&b, budget);
+        for (unsigned at = 0; at < LEN(order); ++at) {
+            const unsigned k = order[at];
+            a.values[N].num = b.values[N].num = 1, a.values[IV].i64 = b.values[IV].i64 = 5;
+#ifdef PURE_STACK_TEST
+            const uint64_t steps = pure_emit_steps;
+#endif
+            PureResult ra = press(&a, k);
+#ifdef PURE_STACK_TEST
+            const uint64_t stepped = pure_emit_steps - steps;
+#endif
+            PureResult rb = press(&b, k);
+            bool same = ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.grown == b.grown && a.spent == b.spent &&
+                        a.values[IV].i64 == b.values[IV].i64 && !memcmp(&a.values[N], &b.values[N], sizeof(a.values[N])) &&
+                        !strcmp(state_text(&a, SAID), state_text(&b, SAID));
+            bool right = budget || (rb == PURE_OK && b.values[N].num == wanted[k].n && b.values[IV].i64 == wanted[k].i &&
+                                    (!*wanted[k].said || !strcmp(state_text(&b, SAID), wanted[k].said)));
+            bool own_again = a.lists[R_] == own[0][0] && a.lists[Q_] == own[0][1] && b.lists[R_] == own[1][0] && b.lists[Q_] == own[1][1] &&
+                             !a.bound_count && !b.bound_count && !a.unbound[R_] && !a.unbound[Q_] && !pure_list_count(a.lists[R_]) &&
+                             !pure_list_count(a.lists[Q_]);
+            if (!same || !right || !own_again) {
+                fprintf(stderr, "emitted binds: case %u with %llu of work: result %d and %d, fault %d at %u and %d at %u, work %llu and %llu, n %.17g and %.17g "
+                                "(wanted %.17g), i %lld and %lld (wanted %lld), said \"%s\" and \"%s\"; the names their own lists' again: %d\n",
+                        k, (unsigned long long)budget, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc, (unsigned long long)a.work,
+                        (unsigned long long)b.work, a.values[N].num, b.values[N].num, wanted[k].n, (long long)a.values[IV].i64, (long long)b.values[IV].i64,
+                        (long long)wanted[k].i, state_text(&a, SAID), state_text(&b, SAID), own_again);
+                abort();
+            }
+#ifdef PURE_STACK_TEST
+            if (made && !budget && stepped != wanted[k].steps) {
+                fprintf(stderr, "emitted binds: case %u: %llu steps, not %u\n", k, (unsigned long long)stepped, wanted[k].steps);
+                abort();
+            }
+#endif
+            passed += budget && ra == PURE_OK;
+        }
+    }
+    CHECK(passed > 400 && passed < 400 * LEN(order));
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_a);
+    pure_module_release(&module_b);
+    /* What it is for, counted in the code's length: a statement written five times over is four times its words longer.
+     * `r = xs`: the local's read, 1; the bind, 24 (no list: 1; bound already: 3; its own list kept, 3, and the name
+     * noted, 7; the name's read, 4; the list shared, 6); and out of the way the step where there is no list, 9 (in the
+     * test builds 24 more: the stack held to the verifier's, and the registers overwritten where it comes back). A
+     * text's copy and the copy put in its place: a slot's address and the slot's copy, 5 each; the same over a
+     * number, with the number's read, 11; and where neither slot is the stack's first, a second address: of four
+     * copies two, 22. In a loop that keeps t in a register, `r = xs; t = t + r.count`: the bind's 25; the count, 3; the
+     * sum, made in t's register, 6, and its fault's exit, 3; and in the step's way the loop's two locals written and
+     * read again, 4 (with t in memory its read and its write are 2, and the step's way has none: 48 in all, not 50). */
+#ifdef PURE_STACK_TEST
+    enum { STEP_WORDS = 9 + 24 };
+#else
+    enum { STEP_WORDS = 9 };
+#endif
+    static const unsigned statements[] = {25 + STEP_WORDS, 10, 11, 22, 25 + 3 + 6 + 3 + STEP_WORDS + 4};
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    for (int f = 0; made && f < (int)LEN(statements); ++f) {
+        size_t bytes[2];
+        H one[1];
+        for (unsigned times = 1; times <= 5; times += 4) {
+            Spec lengths = spec;
+            lengths.no = binds_build(code, one, fns, f, times), lengths.h = one, lengths.ni = lengths.nh = 1;
+            if (load_functions(lengths, fns, 2, &module_a) != PURE_OK || !module_a.jit) { fprintf(stderr, "emitted binds: statement %d: %s\n", f, error); abort(); }
+            bytes[times > 1] = (size_t)((const unsigned char *)module_a.jit->sites - module_a.jit->memory);
+            pure_module_release(&module_a);
+        }
+        if (bytes[1] - bytes[0] != 4 * statements[f] * sizeof(uint32_t)) {
+            fprintf(stderr, "emitted binds: statement %d is %zu words of code a time, not %u\n", f, (bytes[1] - bytes[0]) / 16, statements[f]);
+            abort();
+        }
+    }
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"emitted_binds\":{\"cases\":%u,\"passed\":%u}}\n", (unsigned)BINDS_CASES, passed);
+}
+
 /* A count's rounds in the emitted code (its own code, core/module-emit.c) put the event's arena back where the loop
  * began, as the executor's do: 20,000 rounds that each make a text leave the arena no larger than one round needs. */
 static void emitted_rounds(void) {
@@ -12185,6 +12435,7 @@ int main(void) {
     emitted_flow();
     emitted_values();
     emitted_lists();
+    emitted_binds();
     emitted_rounds();
     emitted_locals();
     emitted_wholes();

@@ -694,6 +694,22 @@ def shapes():
         # the loop's value where its local is a register's (the emitter keeps it there through the loop's block)
         'ROUND_NUM_IN': spec('set', ('raw', '((const Loop *)p0)->low.num + (double)((const Loop *)p0)->k', ('x',)), out='d'),
         'ROUND_I64_IN': spec('set', ('raw', '(i64)((uint64_t)((const Loop *)p0)->low.i64 + ((const Loop *)p0)->k)', ('x',))),
+        # a slot whole to another slot (the two slots' addresses), as the executor copies a value of any kind
+        'SLOT_COPY': spec('store', ('raw', '*(Slot *)p1 = *(const Slot *)p0', ('x', 'x'))),
+        # LIST_BIND as the executor's step does it (core/module.c), in pieces no bigger than the compiler keeps in its
+        # own registers (in one, and in three, gcc 14 makes a frame): the other way out where the list is none (the
+        # name has its own list again: the step's to do); the branch past the next two where the name is bound in this
+        # event already; the name's own list kept for the event's end (p1: the app's lists); the name noted as bound
+        # (p1: its number); the name's list from here (p1: the list's number among the event's, p2: the app's lists);
+        # and the list shared once more
+        'LIST_NONE': spec('store', ('raw', '(void)0', ('x',), (), f'if (__builtin_expect(!p0, 0)) {{ lose2_{OTHER}(); return; }}')),
+        'BIND_BOUND': spec('branch', ('raw', 'app->unbound[kO0] != NULL', ('x',), ('O',), 'const PureApp *app = (const PureApp *)p0;')),
+        'BIND_KEEP': spec('store', ('raw', 'app->unbound[kO0] = ((PureList **)p1)[kO0]', ('x', 'x'), ('O',), 'PureApp *app = (PureApp *)p0;')),
+        'BIND_NOTE': spec('store', ('raw', '++app->bound_count', ('x', 'x'), (),
+                                    'PureApp *app = (PureApp *)p0; uint32_t *slot = app->bound + app->bound_count; *slot = (uint32_t)p1;')),
+        'BIND_SET': spec('store', ('raw', '((PureList **)p2)[kO0] = app->nested.list[(uint64_t)p1 - 1]', ('x', 'x', 'x'), ('O',),
+                                   'const PureApp *app = (const PureApp *)p0;')),
+        'BIND_SHARE': spec('store', ('raw', '++app->nested.shared[(uint64_t)p1 - 1]', ('x', 'x'), (), 'PureApp *app = (PureApp *)p0;')),
     }
     for name, sym in (('ADD', '+'), ('SUB', '-'), ('MUL', '*'), ('DIV', '/'), ('MIN', 'min'), ('MAX', 'max'), ('LT', '<'), ('LE', '<='),
                       ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!='), ('AND', 'and'), ('OR', 'or')):
