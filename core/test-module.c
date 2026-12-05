@@ -9145,7 +9145,7 @@ static void emitted_lists(void) {
     static const T states[] = {{"let.xs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}, {"let.ys", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}};
     static const RF fields[] = {{"v", 0, 0}};
     static const R records[] = {{"One", fields, 1}};
-    static const I inputs[] = {KEY("made", "KeyM"), KEY("kept", "KeyK"), KEY("slow", "KeyS"), KEY("sets", "KeyT")};
+    static const I inputs[] = {KEY("made", "KeyM"), KEY("kept", "KeyK"), KEY("slow", "KeyS"), KEY("sets", "KeyT"), KEY("meet", "KeyJ"), KEY("loop", "KeyL")};
 #define FILL {C, 0, 1}, {LA, XS, 0}, {C, 0, 2}, {LA, XS, 0}, {C, 0, 3}, {LA, XS, 0}, {C, 0, 4}, {LA, XS, 0}, {C, 0, 5}, {LA, XS, 0}, \
              {C, 0, 6}, {LA, YS, 0}, {C, 0, 7}, {LA, YS, 0}
     const O code[] = {
@@ -9162,10 +9162,23 @@ static void emitted_lists(void) {
         /* sets at 71: xs[1] = 9, three times; n = xs[1] (30): each moves the list's version on */
         FILL, {C, 0, 1}, {AT_, XS, 0}, {C, 0, 7}, {IS, ITEM(XS, 0), 0}, {C, 0, 1}, {AT_, XS, 0}, {C, 0, 8}, {IS, ITEM(XS, 0), 0},
         {C, 0, 1}, {AT_, XS, 0}, {C, 0, 9}, {IS, ITEM(XS, 0), 0}, {C, 0, 1}, {AT_, XS, 0}, {IG, ITEM(XS, 0), 0}, {ST, N, 0},
+        /* meet at 101: an index on the stack where two ways meet, in a register on the way that leaves first: n = the
+         * position of xs's item 1, moved on by 3 if n > 0, and then by 0 (26): the move after the place is a step,
+         * which reads the index's list from beside it in its slot */
+        FILL, {C, 0, 1}, {AT_, XS, 0}, {L, N, 0}, {C, 0, 0}, {GT, 0, 0}, {JZ, 123, 0}, {C, 0, 3}, {XM, XS, 0}, {C, 0, 0}, {XM, XS, 0},
+        {XN, XS, 0}, {ST, N, 0},
+        /* loop at 127: the same of indexes a loop's block keeps in registers. i = the position of xs's item 1, j = of
+         * item 3; three times n = n + xs[(n < 100 ? j : i) moved on by 1] + xs[i] + xs[j] (42) */
+        FILL, {C, 0, 1}, {AT_, XS, 0}, {LS_, 0 | 1u << 8 | (uint32_t)XS << 16, 0}, {C, 0, 3}, {AT_, XS, 0}, {LS_, 2 | 1u << 8 | (uint32_t)XS << 16, 0},
+        {C, 0, 0}, {C, 0, 3}, {PURE_OP_LOOP, 1 | 19u << 16, 0},
+        {LL_, 0 | 1u << 8 | (uint32_t)XS << 16, 0}, {L, N, 0}, {C, 0, 100}, {LT, 0, 0}, {JZ, 157, 0},
+        {LL_, 2 | 1u << 8 | (uint32_t)XS << 16, 0}, {PURE_OP_SLIDE, 1, 0}, {C, 0, 1}, {XM, XS, 0}, {IG, ITEM(XS, 0), 0},
+        {LL_, 0 | 1u << 8 | (uint32_t)XS << 16, 0}, {IG, ITEM(XS, 0), 0}, {ADD, 0, 0},
+        {LL_, 2 | 1u << 8 | (uint32_t)XS << 16, 0}, {IG, ITEM(XS, 0), 0}, {ADD, 0, 0}, {L, N, 0}, {ADD, 0, 0}, {ST, N, 0},
     };
 #undef FILL
-    static const H handlers[] = {{1, 0, 20}, {3, 20, 22}, {5, 42, 29}, {7, 71, 30}};
-    CHECK(LEN(code) == 101);
+    static const H handlers[] = {{1, 0, 20}, {3, 20, 22}, {5, 42, 29}, {7, 71, 30}, {9, 101, 26}, {11, 127, 42}};
+    CHECK(LEN(code) == 169);
     Spec spec = {nums, 1, inputs, LEN(inputs), NULL, 0, handlers, LEN(handlers), code, LEN(code), NULL, 0, states, 2,
                  NULL, 0, NULL, 0, records, 1, NULL, 0};
     char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
@@ -9192,6 +9205,14 @@ static void emitted_lists(void) {
     CHECK(press(&a, 3) == PURE_OK && press(&b, 3) == PURE_OK && a.work == b.work && a.values[N].num == 9 && b.values[N].num == 9);
     pure_list_stamp(a.lists[XS], &id, &after[0]), pure_list_stamp(b.lists[XS], &id, &after[1]);
     CHECK(after[0] - before[0] == after[1] - before[1] && after[0] - before[0] >= 8); /* (five items put, three written; and what empties it) */
+    for (int moved = 0; moved < 2; ++moved) {
+        a.values[N].num = b.values[N].num = moved;
+        CHECK(press(&a, 4) == PURE_OK && press(&b, 4) == PURE_OK && a.work == b.work && a.values[N].num == (moved ? 4 : 1) && b.values[N].num == a.values[N].num);
+    }
+    for (int high = 0; high < 2; ++high) {
+        a.values[N].num = b.values[N].num = high ? 100 : 0;
+        CHECK(press(&a, 5) == PURE_OK && press(&b, 5) == PURE_OK && a.work == b.work && a.values[N].num == (high ? 127 : 33) && b.values[N].num == a.values[N].num);
+    }
     pure_app_stop(&a);
     pure_app_stop(&b);
     pure_module_release(&module_a);
@@ -9914,6 +9935,179 @@ static unsigned branch_build(unsigned part) {
         NL(1), P(ST, BRANCH_N, 0);
         branch_wanted[branch_cases].has_n = true, branch_wanted[branch_cases].n = sum;
     }
+    if (part == 3) {
+        /* Places two ways meet with values on the stack. Each case's value goes into n: n = n * 31 + the value (the
+         * number local 7 on the way). */
+#define FOLD() (NL(7), NUM(31), P(MUL, 0, 0), P(ADD, 0, 0), NS(7), fold = fold * 31 + made)
+#define OPEN_CASE() (NUM(0), NS(7), fold = 0)
+#define CLOSE_CASE() (NL(7), P(ST, BRANCH_N, 0), branch_wanted[branch_cases].has_n = true, branch_wanted[branch_cases].n = fold, branch_end(), branch_begin())
+        double fold, made;
+        unsigned jump, ats[8];
+        /* A value of two ways: v = a < b ? a + 1 : b * 2, then v * v by a PICK; two constants under a local, then the
+         * top alone by a SLIDE; two i64s, one an operation that waited. */
+        OPEN_CASE();
+        for (unsigned k = 0; k < 3; ++k) {
+            static const double ab[][2] = {{1, 2}, {2, 1}, {3, 3}};
+            double a = ab[k][0], b = ab[k][1], v = a < b ? a + 1 : b * 2;
+            NUM(a), NS(1), NUM(b), NS(2), PI((int64_t)a), LS(3), PI((int64_t)b), LS(4);
+            NL(1), NL(2), P(PURE_OP_LT, 0, 0), IF(), NL(1), NUM(1), P(ADD, 0, 0), jump = branch_count, P(JMP, 0, 0), FI(), NL(2), NUM(2), P(MUL, 0, 0);
+            branch_code[jump].arg = branch_count, P(PICK, 0, 0), P(MUL, 0, 0), made = v * v, FOLD();
+            NL(1), NL(1), NL(2), P(PURE_OP_LT, 0, 0), IF(), NUM(5), jump = branch_count, P(JMP, 0, 0), FI(), NUM(7);
+            branch_code[jump].arg = branch_count, P(SLIDE, 1, 0), made = a < b ? 5 : 7, FOLD();
+            LL(3), LL(4), P(ICMP, PURE_LESS, 0), IF(), LL(3), PI(5), P(IADD, 0, 0), jump = branch_count, P(JMP, 0, 0), FI(), LL(4), PI(3), P(BITS, PURE_BITS_LEFT, 0);
+            branch_code[jump].arg = branch_count, P(NFROM, 0, 0), made = a < b ? a + 5 : b * 8, FOLD();
+        }
+        CLOSE_CASE();
+        /* The shape short-circuit leaves: (x == 1 or x == 2 or x == 3) ? 10 : 20, each `or` a value of two ways that a JZ
+         * takes where they meet. */
+        OPEN_CASE();
+        for (unsigned x = 1; x <= 4; ++x) {
+            NUM(x), NS(1);
+            NL(1), NUM(1), P(PURE_OP_EQ, 0, 0), IF(), FLAG(1), jump = branch_count, P(JMP, 0, 0), FI(), NL(1), NUM(2), P(PURE_OP_EQ, 0, 0);
+            branch_code[jump].arg = branch_count, IF(), FLAG(1), jump = branch_count, P(JMP, 0, 0), FI(), NL(1), NUM(3), P(PURE_OP_EQ, 0, 0);
+            branch_code[jump].arg = branch_count, IF(), NUM(10), jump = branch_count, P(JMP, 0, 0), FI(), NUM(20);
+            branch_code[jump].arg = branch_count, made = x <= 3 ? 10 : 20, FOLD();
+        }
+        CLOSE_CASE();
+        /* Two values that lie in each other's registers on a later way, which is a branch on a condition: a bool's JZ, a
+         * comparison of numbers and its JZ, an i64's with a small constant, a NOT's. [a, b]; if f { [b, a]; if g { [b, a + 1] } }; a - b
+         * of what is there. */
+        for (unsigned variant = 0; variant < 4; ++variant) {
+            OPEN_CASE();
+            for (unsigned flags = 0; flags < 4; ++flags) {
+                bool f = flags & 1, g = flags >> 1, on = variant == 3 ? !g : g;
+                NUM(9), NS(1), NUM(4), NS(2), FLAG(f), BS(5), FLAG(g), BS(6), NUM(g), NS(8), PI(g ? 3 : 9), LS(3);
+                NL(1), NL(2), BL(5), ats[0] = branch_count, P(JZ, 0, 0), P(SLIDE, 1, 0), NL(1);
+                if (variant == 0) BL(6);
+                else if (variant == 1) NL(8), NUM(0.5), P(PURE_OP_GT, 0, 0);
+                else if (variant == 2) LL(3), PI(7), P(ICMP, PURE_LESS, 0);
+                else BL(6), P(PURE_OP_NOT, 0, 0);
+                ats[1] = branch_count, P(JZ, 0, 0), NUM(1), P(ADD, 0, 0);
+                branch_code[ats[0]].arg = branch_code[ats[1]].arg = branch_count, P(PURE_OP_SUB, 0, 0), made = !f ? 9 - 4 : !on ? 4 - 9 : 4 - 10, FOLD();
+            }
+            CLOSE_CASE();
+        }
+        /* Eight places ahead at once, each with one value more than the last (more than the registers hold beside a
+         * comparison's operands): a[0] .. a[7], leaving at the first k with not (c > k); the sum of what is there. */
+        OPEN_CASE();
+        for (unsigned c = 0; c <= 9; c += 3) {
+            NUM(c), NS(1), made = 0;
+            for (unsigned k = 0; k < 8; ++k) NUM(k + 1), NL(1), NUM(k), P(PURE_OP_GT, 0, 0), ats[k] = branch_count, P(JZ, 0, 0), made += k <= c ? k + 1 : 0;
+            NUM(100), P(ADD, 0, 0), made += c > 7 ? 100 : 0;
+            for (unsigned k = 8; k-- > 0;) {
+                branch_code[ats[k]].arg = branch_count;
+                if (k) P(ADD, 0, 0);
+            }
+            FOLD();
+        }
+        CLOSE_CASE();
+        /* One way through a step (its value in a slot, frame->sp written), the other not; a step after they meet. Either
+         * way first. (f ? 17 mod 5 : 17 * 2) mod 7. */
+        OPEN_CASE();
+        for (unsigned k = 0; k < 4; ++k) {
+            bool f = k & 1, first = k >> 1;
+            NUM(17), NS(1), NUM(5), NS(2), FLAG(f == first), BS(5), BL(5), IF();
+            if (first) NL(1), NL(2), P(PURE_OP_MOD, 0, 0);
+            else NL(1), NUM(2), P(MUL, 0, 0);
+            jump = branch_count, P(JMP, 0, 0), FI();
+            if (first) NL(1), NUM(2), P(MUL, 0, 0);
+            else NL(1), NL(2), P(PURE_OP_MOD, 0, 0);
+            branch_code[jump].arg = branch_count, NUM(7), P(PURE_OP_MOD, 0, 0), made = f ? 2 : 6, FOLD();
+        }
+        CLOSE_CASE();
+        /* In a loop that keeps its locals: a value that is a kept local as it was read, across a branch and across a
+         * jump. for i in 0 .. 6 { s += i < 3 ? x + 1 : x; t += i < 4 ? x : x + i; [x]; if i < 2 { x = 100 }; x = it }:
+         * the last writes the local on one way while what was read of it lies on the stack, and stores that back
+         * where the ways meet (the value there is no longer the local's register as read: its store has code). */
+        OPEN_CASE();
+        NUM(0), NS(8), NUM(0), NS(10), NUM(3), NS(9), NUM(0), NUM(6), LOOP(1, 0);
+        NL(9), NL(1), NUM(3), P(PURE_OP_LT, 0, 0), IF(), NUM(1), P(ADD, 0, 0), FI(), NL(8), P(ADD, 0, 0), NS(8);
+        NL(1), NUM(4), P(PURE_OP_LT, 0, 0), IF(), NL(9), jump = branch_count, P(JMP, 0, 0), FI(), NL(9), NL(1), P(ADD, 0, 0);
+        branch_code[jump].arg = branch_count, NL(10), P(ADD, 0, 0), NS(10);
+        NL(9), NL(1), NUM(2), P(PURE_OP_LT, 0, 0), IF(), NUM(100), NS(9), FI(), NS(9), CLOSE();
+        NL(8), made = 3 * 3 + 3 * 4, FOLD(), NL(10), made = 4 * 3 + (3 + 4) + (3 + 5), FOLD();
+        /* A place ahead with a value, and a loop on the way there. [v]; if f { s = v; for i in 0 .. 4 { s += i }; [s] } */
+        for (unsigned f = 0; f < 2; ++f) {
+            NUM(11), NS(1), FLAG(f), BS(5), NL(1), BL(5), IF(), NS(8), NUM(0), NUM(4), LOOP(2, 0), NL(8), NL(2), P(ADD, 0, 0), NS(8), CLOSE(), NL(8), FI();
+            made = f ? 11 + 6 : 11, FOLD();
+        }
+        CLOSE_CASE();
+        /* An operation that waits (a & 12 of i64s), on the way that leaves first for the place and on the one that
+         * comes after it. The other way's value is 24, whose & with 12, with a and with b is not itself, whichever of
+         * them the operation's registers hold on that way; and where the operation comes after, a value is slid from
+         * under it, so that its operand lies in another register than the place's. a < b ? a & 12 : c, and
+         * a < b ? c : a & 12. */
+        OPEN_CASE();
+        for (unsigned k = 0; k < 4; ++k) {
+            bool less = k & 1, first = k >> 1;
+            int64_t a = less ? 13 : 7, b = less ? 14 : 3;
+            PI(a), LS(3), PI(b), LS(4), PI(24), LS(6), LL(3), LL(4), P(ICMP, PURE_LESS, 0), IF();
+            if (first) LL(3), PI(12), P(BITS, PURE_BITS_AND, 0);
+            else LL(6);
+            jump = branch_count, P(JMP, 0, 0), FI();
+            if (first) LL(6);
+            else LL(4), LL(3), PI(12), P(BITS, PURE_BITS_AND, 0), P(PURE_OP_SLIDE, 1, 0);
+            branch_code[jump].arg = branch_count, P(NFROM, 0, 0), made = (double)(less == first ? a & 12 : 24), FOLD();
+        }
+        CLOSE_CASE();
+        /* A constant on one way where the other's value is in its slot (it came through a step), either way first:
+         * (f ? 17 mod 5 : 3) mod 7 and (f ? 3 : 17 mod 5) mod 7. */
+        OPEN_CASE();
+        for (unsigned k = 0; k < 4; ++k) {
+            bool f = k & 1, first = k >> 1;
+            NUM(17), NS(1), NUM(5), NS(2), FLAG(f), BS(5), BL(5), IF();
+            if (first) NL(1), NL(2), P(PURE_OP_MOD, 0, 0);
+            else NUM(3);
+            jump = branch_count, P(JMP, 0, 0), FI();
+            if (first) NUM(3);
+            else NL(1), NL(2), P(PURE_OP_MOD, 0, 0);
+            branch_code[jump].arg = branch_count, NUM(7), P(PURE_OP_MOD, 0, 0), made = f == first ? 2 : 3, FOLD();
+        }
+        CLOSE_CASE();
+        /* frame->sp is not known of a place its ways have otherwise: one way goes through a step that leaves two values
+         * (m and 17 mod 5), the other comes with frame->sp as the step before left it, at one value, and a constant
+         * above; a step where they meet, either way first. m = 17 mod 7 (3); f ? m mod (17 mod 5) : m mod 3, and the
+         * other way round: with frame->sp one too low the step where they meet leaves m itself in the slot, which is
+         * neither answer. */
+        OPEN_CASE();
+        for (unsigned k = 0; k < 4; ++k) {
+            bool f = k & 1, first = k >> 1;
+            NUM(17), NS(1), NUM(5), NS(2), FLAG(f), BS(5), NL(1), NUM(7), P(PURE_OP_MOD, 0, 0), BL(5), IF();
+            if (first) NL(1), NL(2), P(PURE_OP_MOD, 0, 0);
+            else NUM(3);
+            jump = branch_count, P(JMP, 0, 0), FI();
+            if (first) NUM(3);
+            else NL(1), NL(2), P(PURE_OP_MOD, 0, 0);
+            branch_code[jump].arg = branch_count, P(PURE_OP_MOD, 0, 0), made = f == first ? 1 : 0, FOLD();
+        }
+        CLOSE_CASE();
+        /* Three ways to one place: the second that jumps there comes after the first and is moved to the place's shape
+         * (its value a constant, the place's register holding the bool the branch before read). f ? a : g ? 7 : b. */
+        OPEN_CASE();
+        for (unsigned k = 0; k < 4; ++k) {
+            bool f = k & 1, g = k >> 1;
+            NUM(1.5), NS(1), NUM(2.5), NS(2), FLAG(f), BS(5), FLAG(g), BS(6), BL(5), IF(), NL(1), jump = branch_count, P(JMP, 0, 0), FI();
+            BL(6), IF(), NUM(7), other = branch_count, P(JMP, 0, 0), FI(), NL(2);
+            branch_code[jump].arg = branch_code[other].arg = branch_count, made = f ? 1.5 : g ? 7 : 2.5, FOLD();
+        }
+        CLOSE_CASE();
+        /* A result made in the register the place ahead has it in, with an operation under it that waits and holds no
+         * register of its own (its operands are locals the loop keeps): where the way is moved to the place the
+         * operation is made in a register taken then, which is not the result's. The first way leaves its lower value
+         * in the higher register. Twice: f ? (c + d) - (a + b) : (a & b) - (c + d). */
+        OPEN_CASE();
+        for (unsigned f = 0; f < 2; ++f) {
+            PI(13), LS(3), PI(7), LS(4), PI(100), LS(6), PI(20), LS(11), NUM(0), NS(8), FLAG(f), BS(5), NUM(0), NUM(2), LOOP(1, 0), BL(5), IF();
+            LL(3), LL(4), P(IADD, 0, 0), LL(6), LL(11), P(IADD, 0, 0), P(PURE_OP_SLIDE, 1, 0), LL(3), LL(4), P(IADD, 0, 0);
+            jump = branch_count, P(JMP, 0, 0), FI(), LL(3), LL(4), P(BITS, PURE_BITS_AND, 0), LL(6), LL(11), P(IADD, 0, 0);
+            branch_code[jump].arg = branch_count, P(ISUB, 0, 0), P(NFROM, 0, 0), NL(8), P(ADD, 0, 0), NS(8), CLOSE();
+            NL(8), made = 2 * (f ? (100 + 20) - (13 + 7) : (13 & 7) - (100 + 20)), FOLD();
+        }
+        CLOSE_CASE();
+#undef FOLD
+#undef OPEN_CASE
+#undef CLOSE_CASE
+    }
     branch_end();
     CHECK(branch_cases <= BRANCH_CASES && branch_count <= LEN(branch_code) && !depth);
     return branch_count;
@@ -9921,8 +10115,15 @@ static unsigned branch_build(unsigned part) {
 
 /* What it is for, counted in the code's length: a statement written five times over is four times that statement's
  * words longer. Each is a condition and its branch (to the instruction after it), its operands read from memory. */
+/* (the checking builds write over the registers after a step: 24 words more a step) */
+#ifdef PURE_STACK_TEST
+enum { STEP_FORGETS = 24 };
+#else
+enum { STEP_FORGETS = 0 };
+#endif
+enum { JOIN_WORDS_VALUE = 28, JOIN_WORDS_PLACE = 18, JOIN_WORDS_SP = 35 + 2 * STEP_FORGETS, JOIN_WORDS_FREE = 37, JOIN_WORDS_ONE = 18 };
 static void branch_lengths(Spec spec) {
-    const struct { O body[5]; unsigned length, words; } counted[] = {
+    const struct { O body[12]; unsigned length, words; } counted[] = {
         {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_LT, 0, 0}, {JZ, 0, 0}}, 4, 4},  /* two reads, the comparison, the branch */
         {{{PURE_OP_LOCAL_LOAD, 1, 0}, {C, 0, 2.5}, {PURE_OP_LT, 0, 0}, {JZ, 0, 0}}, 4, 6},                 /* (the constant's read a word, and its 8 bytes) */
         {{{PURE_OP_LOCAL_LOAD, 1, 0}, {C, 0, 0}, {PURE_OP_LT, 0, 0}, {JZ, 0, 0}}, 4, 4},                   /* (0 made: a word) */
@@ -9932,6 +10133,27 @@ static void branch_lengths(Spec spec) {
         {{{PURE_OP_LOCAL_LOAD, I64_LOCAL(3), 0}, {PURE_OP_LOCAL_LOAD, I64_LOCAL(4), 0}, {ICMP, PURE_LESS, 0}, {PURE_OP_NOT, 0, 0}, {JZ, 0, 0}}, 5, 4},
         {{{PURE_OP_LOCAL_LOAD, 5 | 2u << 8, 0}, {PURE_OP_LOCAL_LOAD, 6 | 2u << 8, 0}, {PURE_OP_AND, 0, 0}, {JZ, 0, 0}}, 4, 6}, /* (0 made, each against it, the branch) */
         {{{C, 0, 1.5}, {C, 0, 2.5}, {PURE_OP_LT, 0, 0}, {JZ, 0, 0}}, 4, 5}, /* (a value the verifier knows is no comparison's: the constant read, and the branch on it) */
+        /* Where ways meet with a value (a JZ's or a JMP's place here is counted from its statement's first instruction).
+         * n = a < b ? a + b : a - b: the value of each way is made in one register and stored from it. */
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_LT, 0, 0}, {JZ, 8, 0}, {PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {ADD, 0, 0},
+          {JMP, 11, 0}, {PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_SUB, 0, 0}, {PURE_OP_LOCAL_STORE, 7, 0}}, 12, JOIN_WORDS_VALUE},
+        /* [a]; if f { if g { a + b } }: the second branch finds its value where the place has it and is one word. */
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 5 | 2u << 8, 0}, {JZ, 7, 0}, {PURE_OP_LOCAL_LOAD, 6 | 2u << 8, 0}, {JZ, 7, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {ADD, 0, 0},
+          {PURE_OP_LOCAL_STORE, 7, 0}}, 8, JOIN_WORDS_PLACE},
+        /* [a, a mod b]; if f { + b }; mod: every way has frame->sp as the first step left it, and the step where they
+         * meet does not write it again. */
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_MOD, 0, 0}, {PURE_OP_LOCAL_LOAD, 5 | 2u << 8, 0}, {JZ, 8, 0},
+          {PURE_OP_LOCAL_LOAD, 2, 0}, {ADD, 0, 0}, {PURE_OP_MOD, 0, 0}, {PURE_OP_LOCAL_STORE, 7, 0}}, 10, JOIN_WORDS_SP},
+        /* [a]; if f { [b] in a's place }; + a + a + a: the registers a way holds before the place are free after it. The
+         * way from above has its value in another register than the place's; with that one not given back each time,
+         * the fifth time has no register for its four values and writes one to its slot. */
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 5 | 2u << 8, 0}, {JZ, 5, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_SLIDE, 1, 0},
+          {PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 1, 0}, {ADD, 0, 0}, {ADD, 0, 0}, {ADD, 0, 0},
+          {PURE_OP_LOCAL_STORE, 7, 0}}, 12, JOIN_WORDS_FREE},
+        /* [a, b]; if f { 7 in b's place }; a + b: of the two values the way from above brings, the one that lies where
+         * the place has it is not moved. */
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_LOCAL_LOAD, 5 | 2u << 8, 0}, {JZ, 6, 0}, {C, 0, 7}, {PURE_OP_SLIDE, 1, 0},
+          {ADD, 0, 0}, {PURE_OP_LOCAL_STORE, 7, 0}}, 8, JOIN_WORDS_ONE},
     };
     for (size_t k = 0; k < LEN(counted); ++k) {
         size_t bytes[2];
@@ -9939,9 +10161,10 @@ static void branch_lengths(Spec spec) {
             branch_count = 0;
             NUM(1.5), NS(1), NUM(2.5), NS(2), PI(3), LS(3), PI(4), LS(4), FLAG(1), BS(5), FLAG(0), BS(6);
             for (unsigned t = 0; t < times; ++t)
-                for (unsigned i = 0; i < counted[k].length; ++i) {
+                for (unsigned i = 0, first = branch_count; i < counted[k].length; ++i) {
                     branch_code[branch_count] = counted[k].body[i];
-                    if (branch_code[branch_count].op == JZ) branch_code[branch_count].arg = branch_count + 1;
+                    if (branch_code[branch_count].op == JZ || branch_code[branch_count].op == JMP)
+                        branch_code[branch_count].arg = branch_code[branch_count].arg ? first + branch_code[branch_count].arg : branch_count + 1;
                     ++branch_count;
                 }
             NL(1), P(ST, BRANCH_N, 0);
@@ -10031,23 +10254,61 @@ static bool branches_of(unsigned part, Spec *spec, unsigned *cases) {
 static void branch_within(void) {
     static const S nums[] = {{"n", 0}};
     static const I inputs[] = {KEY("more", "KeyM")};
-    static const O code[] = {{L, 0, 0}, {C, 0, 2}, {ADD, 0, 0}, {ST, 0, 0}, {L, 0, 0}, {C, 0, 3}, {GT, 0, 0}};
+    /* (and before it a view whose branch goes to its block's end with a value on the stack: n > 3 ? n + 1 : n. The
+     * block's end takes the value in its slot, where the view's value is read) */
+    static const O code[] = {{L, 0, 0}, {C, 0, 2}, {ADD, 0, 0}, {ST, 0, 0}, {L, 0, 0}, {L, 0, 0}, {C, 0, 3}, {GT, 0, 0}, {JZ, 11, 0}, {C, 0, 1}, {ADD, 0, 0},
+                             {L, 0, 0}, {C, 0, 3}, {GT, 0, 0}};
     static const H handlers[] = {{1, 0, 4}};
-    static const V views[] = {{"big", 4, 3 | BOOL_VIEW}};
+    static const V views[] = {{"step", 4, 7}, {"big", 11, 3 | BOOL_VIEW}};
     static const char *const texts[] = {"aaaaaaa", "bbbbbbb", "cccccc", "d"};
-    Spec spec = {nums, 1, inputs, 1, views, 1, handlers, 1, code, LEN(code), NULL, 0, NULL, 0, texts, 4, NULL, 0, NULL, 0, NULL, 0};
+    Spec spec = {nums, 1, inputs, 1, views, 2, handlers, 1, code, LEN(code), NULL, 0, NULL, 0, texts, 4, NULL, 0, NULL, 0, NULL, 0};
     setenv("PURE_EMIT", "1", 1);
     unsetenv("PURE_JIT");
     if (load(spec, &module_a) != PURE_OK) { fprintf(stderr, "a branch within its block: %s\n", error); abort(); }
     const PureOp *after = module_a.code + module_a.code_count; /* (the module's own bytes: the offsets' table) */
-    CHECK(module_a.views == 1 && module_a.view_code[0].start + module_a.view_code[0].length == module_a.code_count &&
+    CHECK(module_a.views == 2 && module_a.view_code[1].start + module_a.view_code[1].length == module_a.code_count &&
           module_a.code[module_a.code_count - 1].op == PURE_OP_GT && (const void *)after == (const void *)module_a.constant_offset &&
           module_a.constants == 4 && module_a.constant_offset[2] == 14 && module_a.constant_offset[3] == PURE_OP_JZ);
     PureApp app;
-    CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK && number_view(&app, 0) == 0);
-    CHECK(press(&app, 0) == PURE_OK && number_view(&app, 0) == 0 && press(&app, 0) == PURE_OK && number_view(&app, 0) == 1);
+    CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK && number_view(&app, 1) == 0 && number_view(&app, 0) == 0);
+    CHECK(press(&app, 0) == PURE_OK && number_view(&app, 1) == 0 && number_view(&app, 0) == 2);
+    CHECK(press(&app, 0) == PURE_OK && number_view(&app, 1) == 1 && number_view(&app, 0) == 5);
+    app.values[0].num = 9;
+    CHECK(number_view(&app, 0) == 10);
+    app.values[0].num = 2; /* (the way that goes to the block's end, after one that left another number in the slot) */
+    CHECK(number_view(&app, 0) == 2 && number_view(&app, 1) == 0);
     pure_app_stop(&app);
     pure_module_release(&module_a);
+}
+
+/* The emitter holds a way's height to its place's itself. n = a; if f { [b]; if g { }; + b }: the second JZ, changed
+ * by hand to go where the first does, leaves for that place with two values where the first way left with one (the
+ * verifier refuses such a module): no code is made of it. */
+static void branch_heights(void) {
+#if defined(__aarch64__) && defined(__linux__)
+    static const S nums[] = {{"n", 0}};
+    static const I inputs[] = {KEY("more", "KeyM")};
+    static const O code[] = {
+        {C, 0, 1.5}, {PURE_OP_LOCAL_STORE, 1, 0}, {C, 0, 2.5}, {PURE_OP_LOCAL_STORE, 2, 0}, {C, 1, 1}, {PURE_OP_LOCAL_STORE, 5 | 2u << 8, 0},
+        {C, 1, 1}, {PURE_OP_LOCAL_STORE, 6 | 2u << 8, 0},
+        {PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 5 | 2u << 8, 0}, {JZ, 15, 0}, {PURE_OP_LOCAL_LOAD, 2, 0},
+        {PURE_OP_LOCAL_LOAD, 6 | 2u << 8, 0}, {JZ, 14, 0}, {ADD, 0, 0}, {ST, 0, 0},
+    };
+    static const H handlers[] = {{1, 0, 16}};
+    Spec spec = {nums, 1, inputs, 1, NULL, 0, handlers, 1, code, LEN(code), NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0};
+    if (load(spec, &module_a) != PURE_OK || !module_a.jit) { fprintf(stderr, "a branch's height: %s\n", error); abort(); }
+    CHECK(module_a.code[13].op == JZ && module_a.code[13].arg == 14 && module_a.code[10].op == JZ && module_a.code[10].arg == 15);
+    module_a.code[13].arg = 15;
+    CHECK(!pure_emit_make(&module_a));
+    module_a.code[13].arg = 14;
+    struct PureJit *again = pure_emit_make(&module_a); /* (and of the code as it was, it makes it) */
+    CHECK(again);
+    pure_jit_free(again);
+    PureApp app;
+    CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK && press(&app, 0) == PURE_OK && app.values[0].num == 4);
+    pure_app_stop(&app);
+    pure_module_release(&module_a);
+#endif
 }
 
 static void emitted_branches(void) {
@@ -10055,11 +10316,12 @@ static void emitted_branches(void) {
     unsigned cases = 0, conditions = 0, many;
     bool made = true;
     Spec spec;
-    for (unsigned part = 0; part < 3; ++part) made = branches_of(part, &spec, &many) && made, cases += many, conditions += branch_conditions;
+    for (unsigned part = 0; part < 4; ++part) made = branches_of(part, &spec, &many) && made, cases += many, conditions += branch_conditions;
     setenv("PURE_EMIT", "1", 1);
     unsetenv("PURE_JIT");
     if (made) branch_lengths(spec);
     branch_within();
+    branch_heights();
     if (emit) setenv("PURE_EMIT", emit, 1);
     else unsetenv("PURE_EMIT");
     if (jit) setenv("PURE_JIT", jit, 1);

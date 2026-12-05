@@ -106,6 +106,15 @@ typedef struct {
     uint8_t result_reg;
     uint32_t kept; /* the locals kept in registers there (+ 1) */
 } Slow;
+/* The stack as a place two ways meet takes it, where it is come to with values on it: where each value lay as the first
+ * way left for it (its slot, or a register of its own), what kind each is on every way, and what frame->sp is on every
+ * way (-1: not one thing). */
+typedef struct {
+    uint32_t to;
+    int synced;
+    unsigned height;
+    Value stack[PURE_MODULE_STACK];
+} Shape;
 typedef struct {
     const PureModule *m;
     uint32_t *words;
@@ -122,6 +131,8 @@ typedef struct {
     size_t constant_count, constant_room;
     Slow *slows; /* and the steps its stencils left to be written */
     size_t slow_count, slow_room;
+    Shape *shapes; /* the places ahead that ways have left for with values on the stack */
+    size_t shape_count, shape_room;
     Kept *kepts;  /* each loop's locals kept in registers, of the loops that keep any */
     size_t kept_count, kept_room;
     uint32_t keeping, kept_end; /* the one in force where the emitter stands (+ 1; 0: none), and where its block ends */
@@ -488,6 +499,7 @@ static void push(Emit *e, bool d, unsigned reg, unsigned kind) {
 static void push_in(Emit *e, bool d, unsigned reg, unsigned kind, unsigned local) {
     push(e, d, reg, kind);
     e->stack[e->height - 1].local = (uint8_t)local;
+    if (!local) *(d ? &e->used_d : &e->used_x) |= (uint16_t)(1u << reg); /* (it may have been an operand's until now) */
 }
 
 /* The top n values taken off, their registers free. */
@@ -572,28 +584,41 @@ static void part_from(Emit *e, unsigned slot, unsigned upto) {
     }
 }
 
+static Shape *shape_at(const Emit *e, uint32_t to);
+
 /* The register the result of the instruction at pc is made in (d: a number's). Where the instruction after it is the
  * store of that result to a kept local, the result is made in the local's register: the value is then the local as it
  * is read, and its store no code (where another way comes to that store, the value goes through its slot as any does:
- * the store writes the register again, the same). Else a register is taken. pops: how many values the instruction
- * takes; under them, what the stack holds of that local is parted from it first. A stencil whose operand (those of
- * `alike`, of the result's kind; operands: their registers) is that register must be one that may have its result there
- * (alias): *stencil becomes its other body, or (none) the result is not made in place. *local: the local + 1, or 0. */
+ * the store writes the register again, the same). Where what follows is a place ways meet that has the result in a
+ * register (its shape), it is made in that one, if no value holds it but an operand this instruction takes. Else a
+ * register is taken. pops: how many values the instruction takes; under them, what the stack holds of that local is
+ * parted from it first. A stencil whose operand (those of `alike`, of the result's kind; operands: their registers) is
+ * that register must be one that may have its result there (alias): *stencil becomes its other body, or (none) the
+ * result is not made in place. *local: the local + 1, or 0. */
 static unsigned result_in(Emit *e, uint32_t pc, bool d, unsigned pops, unsigned *stencil, const uint8_t *operands, unsigned alike, unsigned *local) {
-    unsigned slot, reg, use = stencil ? *stencil : 0, same = 0;
-    bool kept;
+    unsigned slot = 0, reg, use = stencil ? *stencil : 0, same = 0, top = e->height - pops;
+    bool kept, stored = e->keeping && pc + 1 < e->kept_end && e->m->code[pc + 1].op == PURE_OP_LOCAL_STORE &&
+                        kept_in(e, slot = e->m->code[pc + 1].arg & 0xFF, &kept, &reg) && kept == d;
     *local = 0;
-    if (!e->keeping || pc + 1 >= e->kept_end || e->m->code[pc + 1].op != PURE_OP_LOCAL_STORE) return take(e, d);
-    slot = e->m->code[pc + 1].arg & 0xFF;
-    if (!kept_in(e, slot, &kept, &reg) || kept != d) return take(e, d);
+    if (!stored) {
+        const Shape *s = e->shape_count && e->joins[pc + 1] ? shape_at(e, pc + 1) : NULL;
+        if (!s || s->stack[top].where == IN_SLOT) return take(e, d); /* (the place's height and the value's kind are this result's: the verifier's) */
+        reg = s->stack[top].reg;
+        if ((d ? e->used_d : e->used_x) >> reg & 1) { /* (held: by an operand of the result's kind, or the result is made elsewhere) */
+            bool operand = false;
+            for (unsigned j = 0; alike >> j; ++j) operand = operand || (alike >> j & 1 && operands[j] == reg);
+            if (!operand) return take(e, d);
+        }
+    }
     for (unsigned j = 0; alike >> j; ++j) {
         if (!(alike >> j & 1) || operands[j] != reg) continue;
         unsigned other = stencils[*stencil].alias[j];
         if (other == STENCIL_NONE || (same++ && (other != STENCIL_ITSELF || use != *stencil))) return take(e, d);
         if (other != STENCIL_ITSELF) use = other;
     }
-    part_from(e, slot, e->height - pops);
     if (stencil) *stencil = use;
+    if (!stored) return reg; /* (the register is the result's from where it is put on the stack: push_in) */
+    part_from(e, slot, e->height - pops);
     *local = slot + 1;
     return reg;
 }
@@ -682,6 +707,134 @@ static uint32_t keep_locals(Emit *e, uint32_t pc) {
  * ending at end (done: its end's label): a loop's end is its iteration, the block's end its end. */
 static uint32_t label_to(const Open *open, unsigned depth, uint32_t end, uint32_t done, uint32_t to) {
     return depth && to == open[depth - 1].end ? open[depth - 1].iterate : to == end ? done : to;
+}
+
+/* ---- Where two ways meet with values on the stack */
+
+static Shape *shape_at(const Emit *e, uint32_t to) {
+    for (size_t k = 0; k < e->shape_count; ++k)
+        if (e->shapes[k].to == to) return &e->shapes[k];
+    return NULL;
+}
+
+/* The stack as a way may leave it for a place other ways come to: each value in its slot or in a register of its own.
+ * An operation not yet made is made; a constant is set in a register; a kept local as it was read is moved to a
+ * register of its own (the local may be written on one way and not on another). An index is as any value: its list is
+ * the same on every way to the place (the verifier's), and is written beside it where it goes to its slot. */
+static void own_places(Emit *e) {
+    for (unsigned slot = 0; slot < e->height; ++slot) {
+        Value *v = &e->stack[slot];
+        if (v->where == IN_OP) ripen(e, v, -1);
+        if (v->where == IN_SLOT || (v->where != IN_CONST && !v->local)) continue;
+        bool d = v->where == IN_D;
+        if (v->where == IN_CONST) (void)simple(v->kind, &d);
+        uint8_t registers[2] = {v->reg, (uint8_t)take(e, d)};
+        if (v->where != IN_CONST) place(e, d ? ST_MOVE_NUM : ST_MOVE, registers, NULL, 0, 0);
+        else if (d) set_number(e, registers[1], v->bits);
+        else set_bits(e, registers[1], v->bits);
+        *v = (Value){.where = d ? IN_D : IN_X, .reg = registers[1], .kind = v->kind, .owner = v->owner};
+    }
+}
+
+/* The stack before a branch to the instruction `to`. plain: the place is a loop's or the block's end, which take every
+ * value in its slot, as a place come to with no value does. Else the first way there says how the place takes the
+ * stack: as this way has it, each value in a place of its own; and a later way's stack is held against that. NULL: the
+ * stack is as the place takes it. Else the place's shape: this way's values are to be moved to it where the way goes
+ * (conform). A value's kind is the same on every way (the verifier refuses a place its ways bring other types to), and
+ * no shape's register is a kept local's (own_places); frame->sp, where the ways do not agree on it, is no longer known
+ * of the place. */
+static Shape *depart(Emit *e, uint32_t to, bool plain) {
+    if (plain || !e->height) {
+        settle(e);
+        return NULL;
+    }
+    Shape *s = shape_at(e, to);
+    if (!s) {
+        own_places(e);
+        if (e->shape_count == e->shape_room) { /* (a shape is a stack long and few wait at once: room for 4 first, not room_for's 256) */
+            size_t room = e->shape_room ? 2 * e->shape_room : 4;
+            Shape *grown = realloc(e->shapes, room * sizeof(*grown));
+            if (!grown) {
+                e->failed = true;
+                return NULL;
+            }
+            e->shapes = grown, e->shape_room = room;
+        }
+        s = &e->shapes[e->shape_count++];
+        s->to = to, s->synced = e->synced, s->height = e->height;
+        memcpy(s->stack, e->stack, e->height * sizeof(*s->stack));
+        return NULL;
+    }
+    bool same = s->height == e->height;
+    if (!same) e->failed = true;
+    if (s->synced != e->synced) s->synced = -1;
+    for (unsigned slot = 0; slot < e->height && !e->failed; ++slot) {
+        const Value *v = &e->stack[slot], *w = &s->stack[slot];
+        same = same && v->where == w->where && (w->where == IN_SLOT || v->reg == w->reg);
+    }
+    return same ? NULL : s;
+}
+
+/* The stack moved to a place's shape. First what the shape has in a slot is written there, and so is what lies in a
+ * register another value is to be in: after that each value still to be moved lies where no other is wanted. Then each
+ * is brought to its register: from its slot, its constant, another register. The emitter's own stack is not brought
+ * after those moves: what follows sets it (the shape, where the place's code begins; what it was, on the way that does
+ * not go there). */
+static void conform(Emit *e, const Shape *s) {
+    uint16_t wanted[2] = {0, 0};
+    for (unsigned slot = 0; slot < s->height; ++slot)
+        if (s->stack[slot].where != IN_SLOT) wanted[s->stack[slot].where == IN_D] |= (uint16_t)(1u << s->stack[slot].reg);
+    for (unsigned slot = 0; slot < s->height; ++slot) {
+        Value *v = &e->stack[slot];
+        const Value *w = &s->stack[slot];
+        if (v->where == IN_OP) ripen(e, v, -1);
+        if (v->where == IN_SLOT || (v->where == w->where && v->reg == w->reg)) continue;
+        if (w->where == IN_SLOT || (v->where != IN_CONST && wanted[v->where == IN_D] >> v->reg & 1)) to_slot(e, slot);
+    }
+    for (unsigned slot = 0; slot < s->height; ++slot) {
+        const Value *v = &e->stack[slot], *w = &s->stack[slot];
+        if (w->where == IN_SLOT || (v->where == w->where && v->reg == w->reg)) continue;
+        bool d = w->where == IN_D;
+        uint8_t registers[2] = {X_STACK, w->reg};
+        if (v->where == IN_SLOT) place_with(e, d ? ST_LOAD_NUM_AT : ST_LOAD_AT, registers, slot_at(slot), 0);
+        else if (v->where != IN_CONST) {
+            registers[0] = v->reg;
+            place(e, d ? ST_MOVE_NUM : ST_MOVE, registers, NULL, 0, 0);
+        } else if (d) set_number(e, w->reg, v->bits);
+        else set_bits(e, w->reg, v->bits);
+    }
+}
+
+/* The stack as a place's shape says it, where its code begins: the shape is let go. */
+static void arrive_as(Emit *e, Shape *s) {
+    e->height = s->height, e->synced = s->synced, e->used_x = e->used_d = 0;
+    memcpy(e->stack, s->stack, s->height * sizeof(*s->stack));
+    for (unsigned slot = 0; slot < s->height; ++slot)
+        if (s->stack[slot].where != IN_SLOT) *(s->stack[slot].where == IN_D ? &e->used_d : &e->used_x) |= (uint16_t)(1u << s->stack[slot].reg);
+    *s = e->shapes[--e->shape_count];
+}
+
+/* A branch at pc to the instruction `to` (label: its label, or its loop's or block's end's) by a stencil of two, one
+ * that goes there (`sense`) and one that goes where the first does not. The stack is what the place takes: as it is,
+ * or settled. Where this way's values are to be moved for the place, the other stencil goes over the moves, which
+ * are then made on the way there alone: what follows has the stack as it was. */
+static void branch_by(Emit *e, const uint16_t stencil[2], unsigned sense, const uint8_t *registers, const int64_t *constants, uint32_t to,
+                      uint32_t label, uint32_t pc) {
+    const Shape *s = depart(e, to, label != to);
+    if (!s) {
+        place(e, stencil[sense], registers, constants, label, pc);
+        return;
+    }
+    Value stack[PURE_MODULE_STACK];
+    uint16_t used_x = e->used_x, used_d = e->used_d;
+    uint32_t past = new_label(e);
+    memcpy(stack, e->stack, e->height * sizeof(*stack));
+    place(e, stencil[!sense], registers, constants, past, pc);
+    conform(e, s);
+    branch(e, B, label);
+    bind(e, past);
+    memcpy(e->stack, stack, e->height * sizeof(*stack));
+    e->used_x = used_x, e->used_d = used_d;
 }
 
 /* The call of the step of the instruction at pc: the executor's step for instructions of its kind (pure_step_as), reached
@@ -1125,7 +1278,7 @@ static uint32_t taken_by(const Emit *e, uint32_t pc, uint32_t end, unsigned *not
  * meaning and of JZ's: nothing here turns a relation round. An i64's right operand that is a small constant, or 0 where
  * the relation is equal or not, is the stencil's. The operands come off the stack, their registers theirs until the
  * branch; what is under them is in its slots before it, as before any branch. */
-static void branch_on(Emit *e, uint32_t pc, unsigned nots, uint32_t to) {
+static void branch_on(Emit *e, uint32_t pc, unsigned nots, uint32_t to, uint32_t label) {
 #define BOTH(name) {ST_UNLESS_##name, ST_IF_##name}
     static const uint16_t numbers[PURE_OP_COUNT][2] = {
         [PURE_OP_LT] = BOTH(NUM_LT), [PURE_OP_LE] = BOTH(NUM_LE), [PURE_OP_GT] = BOTH(NUM_GT), [PURE_OP_GE] = BOTH(NUM_GE),
@@ -1137,22 +1290,20 @@ static void branch_on(Emit *e, uint32_t pc, unsigned nots, uint32_t to) {
         [PURE_EQUAL] = {BOTH(EQ), BOTH(EQ_SMALL), BOTH(EQ_ZERO)}, [PURE_NOT_EQUAL] = {BOTH(NE), BOTH(NE_SMALL), BOTH(NE_ZERO)}};
 #undef BOTH
     const PureOp *op = &e->m->code[pc];
-    bool integers = op->op == PURE_OP_I64_COMPARE, written = false;
-    unsigned h = e->height, takes = op->op == PURE_OP_NOT ? 1 : 2, odd = nots & 1, small;
-    unsigned stencil = integers ? related[op->arg][0][odd] : numbers[op->op][odd];
+    bool integers = op->op == PURE_OP_I64_COMPARE;
+    unsigned h = e->height, takes = op->op == PURE_OP_NOT ? 1 : 2;
+    const uint16_t *stencil = integers ? related[op->arg][0] : numbers[op->op];
     const Value *right = &e->stack[h - 1];
     int64_t constant = right->bits;
     const int64_t *constants = NULL;
     uint8_t registers[2] = {(uint8_t)in_register(e, h - takes, !integers), 0};
-    if (integers && right->where == IN_CONST && !constant && op->arg >= PURE_EQUAL) stencil = related[op->arg][2][odd];
-    else if (integers && right->where == IN_CONST && (small = taking(related[op->arg][1][odd], constant, &written)) != STENCIL_NONE) {
-        stencil = small;
-        if (!written) constants = &constant;
-    } else if (takes == 2) registers[1] = (uint8_t)in_register(e, h - 1, !integers);
+    if (integers && right->where == IN_CONST && !constant && op->arg >= PURE_EQUAL) stencil = related[op->arg][2];
+    else if (integers && right->where == IN_CONST && stencil_takes(&stencils[related[op->arg][1][0]], 0, constant))
+        stencil = related[op->arg][1], constants = &constant; /* (the two of a relation have one hole: they are one comparison's) */
+    else if (takes == 2) registers[1] = (uint8_t)in_register(e, h - 1, !integers);
     Value taken[2] = {e->stack[h - takes], e->stack[h - 1]};
     e->height = h - takes;
-    settle(e);
-    place(e, stencil, registers, constants, to, pc);
+    branch_by(e, stencil, nots & 1, registers, constants, to, label, pc);
     release(e);
     for (unsigned k = 0; k < takes; ++k) free_value(e, &taken[k]);
 }
@@ -1226,8 +1377,15 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
         if (next > end || m->height[pc] < below) { e->failed = true; break; }
         /* Where the code is entered from elsewhere, every value is in its slot: those the code before left in
          * registers are written first. */
-        if (e->joins[pc] && !apart) settle(e);
-        if (e->joins[pc] || apart) arrive(e, m->height[pc] - below);
+        Shape *met = e->joins[pc] ? shape_at(e, pc) : NULL;
+        if (met) { /* a place ways left for with values on the stack: as its shape says, the way from above moved to it */
+            const Shape *other = apart ? NULL : depart(e, pc, false);
+            if (other) conform(e, other);
+            arrive_as(e, met);
+        } else {
+            if (e->joins[pc] && !apart) settle(e);
+            if (e->joins[pc] || apart) arrive(e, m->height[pc] - below);
+        }
         if (e->exit_count && e->count - e->exit_from > 4096) put_exits(e, true); /* (a stencil's branch reaches 32 KB) */
         bind(e, pc);
         if (function && pc == block.start) read_frame(e, false);
@@ -1238,28 +1396,31 @@ static void emit_block(Emit *e, PureBlock block, bool function) {
         uint32_t jz = taken_by(e, pc, end, &nots);
         if (jz) { /* its value is a JZ's at once: the two are one stencil, and the NOTs between have no code */
             if (!note_jump(e, jz, m->code[jz].arg, serial, open, depth, end)) { e->failed = true; break; }
-            branch_on(e, pc, nots, label_to(open, depth, end, done, m->code[jz].arg));
+            branch_on(e, pc, nots, m->code[jz].arg, label_to(open, depth, end, done, m->code[jz].arg));
             pc = jz + 1;
             continue;
         }
         switch (op->op) {
         case PURE_OP_JZ: { /* the top taken off; the branch if it is 0 as a number (the executor's top->num == 0) */
             if (!e->height) { e->failed = true; break; }
+            static const uint16_t zero[2] = {ST_IF_NUM, ST_IF_ZERO_NUM};
             uint8_t condition = (uint8_t)in_register(e, e->height - 1, true);
             e->stack[--e->height].where = IN_SLOT; /* (off the stack; its register its own until the branch) */
-            settle(e);
             if (!note_jump(e, pc, op->arg, serial, open, depth, end)) { e->failed = true; break; }
-            place(e, ST_IF_ZERO_NUM, &condition, NULL, label_to(open, depth, end, done, op->arg), pc);
+            branch_by(e, zero, 1, &condition, NULL, op->arg, label_to(open, depth, end, done, op->arg), pc);
             release(e);
             e->used_d &= (uint16_t)~(1u << condition);
             break;
         }
-        case PURE_OP_JMP:
-            settle(e);
+        case PURE_OP_JMP: {
+            uint32_t label = label_to(open, depth, end, done, op->arg);
+            const Shape *other = depart(e, op->arg, label != op->arg);
+            if (other) conform(e, other);
             if (!note_jump(e, pc, op->arg, serial, open, depth, end)) { e->failed = true; break; }
-            branch(e, B, label_to(open, depth, end, done, op->arg));
+            branch(e, B, label);
             apart = true;
             break;
+        }
         case PURE_OP_LOOP: case PURE_OP_EACH: {
             uint32_t ends = pc + 1 + (op->arg >> 16);
             if (depth == m->nesting) { e->failed = true; break; } /* (the room for them; one that ends past where it may leaves a label unbound) */
@@ -1499,7 +1660,7 @@ struct PureJit *pure_emit_make(const PureModule *m) {
             ok = false;
     } else
         ok = false;
-    if (e) free(e->words), free(e->labels), free(e->fixes), free(e->jumps), free(e->exits), free(e->constants), free(e->slows), free(e->open), free(e->where), free(e->sites), free(e->joins), free(e->kepts);
+    if (e) free(e->words), free(e->labels), free(e->fixes), free(e->jumps), free(e->exits), free(e->constants), free(e->slows), free(e->shapes), free(e->open), free(e->where), free(e->sites), free(e->joins), free(e->kepts);
     free(e), free(entries);
     if (!ok) {
         pure_jit_free(jit);
