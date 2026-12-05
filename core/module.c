@@ -1886,23 +1886,6 @@ static uint32_t nesting_of(const PureModule *m) {
 
 /* a // b for numbers as Python's float floor division: the quotient of a less its floored remainder, rounded to the
  * nearest whole (it is one but for rounding), a zero with the sign of a / b (027's stage 5). b is not 0. */
-/* Whole a and b, each below 2^53 in size (so every step is exact in an i64): a // b and a % b as floor_divide and MOD
- * give them in binary64, bit for bit, zeros signed alike (030: the executor divides wholes as integers, no fmod; whole
- * is checked here, as a proof (N1) would only spare these few compares). false otherwise. */
-static inline bool whole_pair(double a, double b) {
-    return fabs(a) < 0x1p53 && fabs(b) < 0x1p53 && a == (double)(int64_t)a && b == (double)(int64_t)b;
-}
-static inline double whole_divide(double a, double b) {
-    int64_t x = (int64_t)a, y = (int64_t)b, q = x / y;
-    if (x % y && (x < 0) != (y < 0)) --q;
-    return q ? (double)q : copysign(0.0, a / b);
-}
-static inline double whole_mod(double a, double b) {
-    int64_t x = (int64_t)a, y = (int64_t)b, r = x % y;
-    if (r && (r < 0) != (y < 0)) r += y;
-    return r ? (double)r : copysign(0.0, b);
-}
-
 static double floor_divide(double a, double b) {
     double mod = fmod(a, b), quotient = (a - mod) / b;
     if (mod != 0 && (b < 0) != (mod < 0)) quotient -= 1.0;
@@ -7616,7 +7599,11 @@ void pure_emit_unwind(Frame *frame, Call **top) {
 }
 
 #ifdef PURE_STACK_TEST
-void pure_emit_noted(Frame *frame, uint32_t pc, uint32_t below) { stack_as_noted(frame, pc, below); }
+uint64_t pure_emit_steps; /* (the steps the emitted code has called: the tests read which instructions took one) */
+void pure_emit_noted(Frame *frame, uint32_t pc, uint32_t below) {
+    ++pure_emit_steps;
+    stack_as_noted(frame, pc, below);
+}
 #endif
 
 /* A step of one kind of instruction: the executor's step, with the instruction's kind known as the emitted code is

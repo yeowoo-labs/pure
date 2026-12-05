@@ -9331,10 +9331,15 @@ static unsigned locals_cases(FN *function) {
     code[at].arg = count, LL(1), P(RET, 0, 0), code[other].arg = count, CLOSE();
     PI(-1), P(RET, 0, 0);
     *function = (FN){0, count, 1, 1, {FN_I64, FN_I64}, {0}};
-    /* 0 a block whose step is called as often as a local is read: s is left in memory and the loop's local is kept
-     * (written to memory before the step and read again after): s = 1; for k in 0 .. 5 { s = s mod 7 + k }; n = s + k */
+    /* 0 a block whose steps are called more often than a local is read: s is left in memory and the loop's local, read
+     * three times, is kept (written to memory before a step and read again after): s = 1; for k in 0 .. 5 { s = (s mod
+     * 7 as a text, read again) + k + k - k }; n = s + k. The steps are NUM_TEXT's and NUM_PARSE's (a number's MOD has
+     * code of its own), the remainder in a register as the first is called; they are C that leaves few registers as
+     * they were, which is what tells a plain build that the locals are read again (the checking builds write over the
+     * registers after a step themselves). */
     BEGIN();
-    P(C, 0, 1), NS(1), P(C, 0, 0), P(C, 0, 5), LOOP(0, 0), NL(1), P(C, 0, 7), P(PURE_OP_MOD, 0, 0), NL(0), P(ADD, 0, 0), NS(1), CLOSE();
+    P(C, 0, 1), NS(1), P(C, 0, 0), P(C, 0, 5), LOOP(0, 0), NL(1), P(C, 0, 7), P(PURE_OP_MOD, 0, 0), P(PURE_OP_NUM_TEXT, 0, 0),
+        P(PURE_OP_NUM_PARSE, 0, 0), NL(0), P(ADD, 0, 0), NL(0), P(ADD, 0, 0), NL(0), P(PURE_OP_SUB, 0, 0), NS(1), CLOSE();
     NL(1), NL(0), P(ADD, 0, 0), P(ST, N, 0);
     END();
     /* 1 sum: acc = 0; for i in 0 .. 10 { acc = acc + i }; i = acc * 100 + (the loop's local as it was left) */
@@ -9356,14 +9361,17 @@ static unsigned locals_cases(FN *function) {
     code[at].arg = count, LL(1), LL(0), P(IADD, 0, 0), LS(1), CLOSE();
     LL(1), PI(1000), P(IMUL, 0, 0), LL(0), P(IADD, 0, 0), P(ST, IV, 0);
     END();
-    /* 4 a step in the block (a number's MOD), a local the block only reads (c) kept across it too, and an operation
-     * waiting on the stack as the step is called: acc = c * acc + i; t = (acc & 0xFFFF) + acc mod 7;
-     * acc = acc + t + c - 2 */
+    /* 4 steps in the block (NUM_TEXT's and NUM_PARSE's, as in 0), a local the block only reads (c) kept across them
+     * too, and an operation waiting on the stack as the first is called: acc = c * acc + i; t = (acc & 0xFFFF) + (acc
+     * as a text, read again) mod 7; acc = acc + t + c - 2 (and + acc - acc + c - c + i - i: each is read more often than
+     * twice the steps, or than the steps where the block does not write it, and so is kept) */
     BEGIN();
     PI(1), LS(1), PI(3), LS(3), PI(0), PI(6), LOOP(0, INT);
     LL(3), LL(1), P(IMUL, 0, 0), LL(0), P(IADD, 0, 0), LS(1);
-    LL(1), PI(0xFFFF), BIT(AND_), LL(1), P(NFROM, 0, 0), P(C, 0, 7), P(PURE_OP_MOD, 0, 0), P(IFROM, 0, 0), P(IADD, 0, 0), LS(2);
-    LL(1), LL(2), P(IADD, 0, 0), LL(3), P(IADD, 0, 0), PI(2), P(ISUB, 0, 0), LS(1), CLOSE();
+    LL(1), PI(0xFFFF), BIT(AND_), LL(1), P(NFROM, 0, 0), P(PURE_OP_NUM_TEXT, 0, 0), P(PURE_OP_NUM_PARSE, 0, 0), P(C, 0, 7), P(PURE_OP_MOD, 0, 0),
+        P(IFROM, 0, 0), P(IADD, 0, 0), LS(2);
+    LL(1), LL(2), P(IADD, 0, 0), LL(3), P(IADD, 0, 0), PI(2), P(ISUB, 0, 0), LL(1), P(IADD, 0, 0), LL(1), P(ISUB, 0, 0), LL(3), P(IADD, 0, 0), LL(3),
+        P(ISUB, 0, 0), LL(0), P(IADD, 0, 0), LL(0), P(ISUB, 0, 0), LS(1), CLOSE();
     LL(1), P(ST, IV, 0);
     END();
     /* 5 a fold in the block, which reads in memory the loop's local and one the block wrote just before, both kept:
@@ -9664,6 +9672,702 @@ static void emitted_locals(void) {
     else unsetenv("PURE_JIT");
     free(emit), free(jit);
     puts("{\"emitted_locals\":\"kept-in-place-waiting\"}");
+}
+
+/* A number's MOD and FLOORDIV in the emitted code (docs/design/030). By a constant power of two from 1 to 2^971: of any
+ * number, a product with the constant's inverse and its floor, no division, no way out. Else of two whole numbers below
+ * 2^53 in size the code's own integer division (a zero's sign as the runtime has it), and of any other pair the
+ * executor's step, come to from the stencil, the registers after it as the stencil's own way leaves them. And CLAMP,
+ * whose code is whole. Each handler reads x, y, z and i from the states (nothing of them is known as the module loads)
+ * and is run both ways on each of a list of them: the same result, fault, place, work and states' bytes, and the answer
+ * this C computes with the runtime's meanings (pure_op_number, pure_op_clamp); under every work budget too. In the
+ * checking builds the steps the emitted code calls are counted: one for each MOD or FLOORDIV of a pair that is not
+ * whole whose divisor is no such constant, and no other (but the two each of the last four handlers asks for). */
+enum { WHOLES_N, WHOLES_X, WHOLES_Y, WHOLES_Z, WHOLES_I, WHOLES_CASES = 42 };
+typedef struct { double n; int64_t i; PureFault fault; unsigned slow; } Wholes;
+static O wholes_code[960];
+static H wholes_handlers[WHOLES_CASES];
+static I wholes_inputs[WHOLES_CASES];
+static char wholes_names[WHOLES_CASES][8], wholes_keys[WHOLES_CASES][12];
+
+static bool wholes_op(Wholes *w, uint8_t op, double a, double b, double *out) {
+    w->slow += (op == PURE_OP_MOD || op == PURE_OP_FLOORDIV) && b != 0 && !whole_pair(a, b);
+    return (w->fault = pure_op_number(op, a, b, out)) == PURE_FAULT_NONE;
+}
+static bool wholes_clamp(Wholes *w, double v, double low, double high, double *out) {
+    w->fault = pure_op_clamp(low, high, &v);
+    *out = v;
+    return w->fault == PURE_FAULT_NONE;
+}
+
+/* What handler k leaves in n and in i, the fault it ends in, and how many of its divisions were of pairs not whole. */
+static Wholes wholes_wanted(unsigned k, double x, double y, double z, int64_t i) {
+    Wholes w = {.n = 0.5, .i = i}; /* (n is 0.5 before each: 8 and 35 write it as it was) */
+    double a = 0, b = 0, l1 = x, l2 = y, l3 = z, acc = 0;
+    int64_t t = i;
+#define OP(op, left, right, out) \
+    do { \
+        if (!wholes_op(&w, PURE_OP_##op, (left), (right), &(out))) return w; \
+    } while (0)
+#define HELD(v, low, high, out) \
+    do { \
+        if (!wholes_clamp(&w, (v), (low), (high), &(out))) return w; \
+    } while (0)
+#define BY(op, left, right, out) /* by a constant power of two: no step, whatever the dividend */ \
+    do { \
+        if ((w.fault = pure_op_number(PURE_OP_##op, (left), (right), &(out))) != PURE_FAULT_NONE) return w; \
+    } while (0)
+    switch (k) {
+    case 0: OP(MOD, x, y, w.n); break;
+    case 1: OP(FLOORDIV, x, y, w.n); break;
+    case 2: OP(MOD, x, 7, w.n); break;
+    case 3: OP(FLOORDIV, x, -3, w.n); break;
+    case 4: OP(MOD, 1000003, y, w.n); break;
+    case 5: OP(FLOORDIV, -1000003, y, w.n); break;
+    case 6: OP(MOD, x, 2.5, w.n); break;
+    case 7:
+        OP(MOD, x, y, a);
+        OP(FLOORDIV, x, y, b);
+        OP(MUL, b, 3, b);
+        OP(ADD, a, b, w.n);
+        break;
+    case 8:
+        OP(MOD, x, y, a);
+        if ((w.fault = pure_op_i64_from(a, &t)) != PURE_FAULT_NONE || (w.fault = pure_op_i64(PURE_OP_I64_ADD, i & 0xFF, t, &w.i)) != PURE_FAULT_NONE)
+            return w;
+        break;
+    case 9: HELD(x, y, z, w.n); break;
+    case 10: HELD(x, 0, 255, w.n); break;
+    case 11:
+        HELD(x, y, z, a);
+        OP(MUL, a, 2, a);
+        HELD(a, y, z, w.n);
+        break;
+    case 12:
+        if (x < y) OP(MOD, x, y, w.n);
+        else OP(FLOORDIV, x, y, w.n);
+        break;
+    case 13:
+        a = 3;
+        if (z != 0) OP(MOD, x, y, a);
+        OP(ADD, 100, a, w.n);
+        break;
+    case 14:
+        for (int r = 0; r < 6; ++r) {
+            OP(MOD, l1, l2, l1);
+            OP(MUL, r, 1000, a);
+            OP(ADD, l1, a, l1);
+            OP(ADD, l2, 2, l2);
+        }
+        OP(MUL, l1, 4096, a);
+        OP(ADD, a, l2, w.n);
+        break;
+    case 15:
+        for (int r = 0; r < 5; ++r) {
+            OP(MOD, l1, l2, l2);
+            OP(ADD, l2, 5, l2);
+            OP(FLOORDIV, l1, l2, l1);
+            OP(MUL, l1, 3, l1);
+            OP(ADD, l1, r, l1);
+            OP(ADD, l1, 100, l1);
+        }
+        OP(MUL, l1, 4096, a);
+        OP(ADD, a, l2, w.n);
+        break;
+    case 16:
+        for (int r = 0; r < 4; ++r) {
+            OP(MOD, l3, l3, l3);
+            OP(ADD, acc, l3, acc);
+            OP(ADD, l3, r, l3);
+            OP(ADD, l3, 1, l3);
+            OP(FLOORDIV, l3, l3, l3);
+            OP(ADD, acc, l3, acc);
+            OP(ADD, l3, z, l3);
+        }
+        OP(MUL, acc, 8, a);
+        OP(ADD, a, l3, w.n);
+        break;
+    case 17:
+        for (int r = 0; r < 6; ++r) {
+            OP(MUL, r, 5, a);
+            OP(ADD, r, 1, b);
+            OP(MOD, b, y, b);
+            OP(ADD, a, b, a);
+            OP(ADD, acc, a, acc);
+            if ((w.fault = pure_op_i64(PURE_OP_I64_ADD, t, 3, &t)) != PURE_FAULT_NONE) return w;
+        }
+        w.n = acc, w.i = t;
+        break;
+    case 18:
+        for (int r = 0; r < 5; ++r) {
+            OP(SUB, y, r, a);
+            OP(MOD, x, a, a);
+            OP(ADD, acc, a, acc);
+        }
+        w.n = acc;
+        break;
+    case 19:
+        for (int r = 0; r < 4; ++r) {
+            OP(FLOORDIV, l1, l2, a);
+            OP(ADD, acc, a, acc);
+            OP(DIV, l2, 1e100, l2);
+        }
+        w.n = acc;
+        break;
+    case 20:
+        for (int r = 0; r < 5; ++r) {
+            OP(FLOORDIV, l1, l2, a);
+            OP(MOD, l1, l2, b);
+            OP(ADD, a, b, l1);
+            OP(ADD, l2, 1, l2);
+        }
+        OP(MUL, l1, 64, a);
+        OP(ADD, a, l2, w.n);
+        break;
+    case 21:
+        for (int r = 0; r < 5; ++r) {
+            HELD(l1, l2, l3, l1);
+            HELD(r, l2, l3, l2);
+            OP(ADD, r, 3, a);
+            HELD(a, l2, l3, l3);
+            OP(ADD, l1, r, l1);
+        }
+        OP(MUL, l2, 16, a);
+        OP(ADD, l1, a, a);
+        OP(MUL, l3, 256, b);
+        OP(ADD, a, b, w.n);
+        break;
+    case 22: BY(FLOORDIV, x, 8, w.n); break;
+    case 23: BY(MOD, x, 8, w.n); break;
+    case 24: BY(FLOORDIV, x, 1, w.n); break;
+    case 25: BY(MOD, x, 1, w.n); break;
+    case 26: BY(FLOORDIV, x, 0x1p971, w.n); break;
+    case 27: BY(MOD, x, 0x1p971, w.n); break;
+    case 28: OP(MOD, x, 0x1p972, w.n); break;
+    case 29: OP(MOD, x, 0.5, w.n); break;
+    case 30: OP(FLOORDIV, x, -8, w.n); break;
+    case 31:
+        for (int r = 0; r < 6; ++r) {
+            BY(MOD, l1, 8, a);
+            OP(ADD, acc, a, acc);
+            BY(FLOORDIV, l1, 8, l1);
+        }
+        OP(MUL, acc, 4096, a);
+        OP(ADD, a, l1, w.n);
+        break;
+    case 32:
+        for (int r = 0; r < 5; ++r) {
+            BY(MOD, l1, 16, l1);
+            OP(MUL, l1, 3, l1);
+            OP(ADD, l1, l2, l1);
+        }
+        w.n = l1;
+        break;
+    case 33:
+        BY(MOD, x, 8, a);
+        BY(FLOORDIV, x, 8, b);
+        OP(MUL, b, 3, b);
+        OP(ADD, a, b, w.n);
+        break;
+    case 34:
+        if (x < y) BY(MOD, x, 8, w.n);
+        else BY(FLOORDIV, x, 8, w.n);
+        break;
+    case 35:
+        BY(FLOORDIV, x, 8, a);
+        if ((w.fault = pure_op_i64_from(a, &t)) != PURE_FAULT_NONE || (w.fault = pure_op_i64(PURE_OP_I64_ADD, i & 0xFF, t, &w.i)) != PURE_FAULT_NONE)
+            return w;
+        break;
+    case 36: OP(FLOORDIV, x, 6, w.n); break;
+    case 37: OP(MOD, x, 0x1.0000000000001p3, w.n); break;
+    case 38:
+        w.slow += 2; /* (y to a text and read again) */
+        OP(FLOORDIV, x, 8, w.n);
+        break;
+    case 39: case 40: default: /* (then y to a text and read again, and the result added to itself) */
+        if (k == 39) BY(MOD, x, 8, a);
+        else if (k == 40) OP(FLOORDIV, x, y, a);
+        else HELD(x, y, z, a);
+        w.slow += 2;
+        OP(ADD, a, a, w.n);
+        break;
+    }
+#undef OP
+#undef HELD
+#undef BY
+    return w;
+}
+
+#define P(...) (code[count++] = (O){__VA_ARGS__})
+#define PI(v) (code[count++] = IC(v))
+#define LL(slot) P(PURE_OP_LOCAL_LOAD, I64_LOCAL(slot), 0)
+#define LS(slot) P(PURE_OP_LOCAL_STORE, I64_LOCAL(slot), 0)
+#define NL(slot) P(PURE_OP_LOCAL_LOAD, (slot), 0)
+#define NS(slot) P(PURE_OP_LOCAL_STORE, (slot), 0)
+#define NUM(v) P(C, 0, (v))
+#define X() P(L, WHOLES_X, 0)
+#define Y() P(L, WHOLES_Y, 0)
+#define Z() P(L, WHOLES_Z, 0)
+#define OP(op) P(PURE_OP_##op, 0, 0)
+#define BEGIN() (snprintf(wholes_names[cases], 8, "c%u", cases), wholes_key(wholes_keys[cases], cases), \
+                 wholes_inputs[cases] = (I){wholes_names[cases], wholes_keys[cases], 0, NULL, 0}, wholes_handlers[cases] = (H){2 * cases + 1, count, 0})
+#define END() (P(ST, WHOLES_N, 0), wholes_handlers[cases].length = count - wholes_handlers[cases].start, ++cases)
+#define LOOP(rounds) (NUM(0), NUM(rounds), opened = count, P(PURE_OP_LOOP, 0, 0))
+#define CLOSE() (code[opened].arg |= (count - opened - 1) << 16)
+static void wholes_key(char out[12], unsigned k) { /* an input's key: the letters, the digits, and six more */
+    static const char *const more[] = {"ArrowUp", "Home", "Space", "Delete", "ArrowDown", "Backspace"};
+    if (k < 26) snprintf(out, 12, "Key%c", 'A' + (int)k);
+    else if (k < 36) snprintf(out, 12, "Digit%c", '0' + (int)k - 26);
+    else snprintf(out, 12, "%s", more[k - 36]);
+}
+static unsigned wholes_cases(void) {
+    O *code = wholes_code;
+    unsigned count = 0, cases = 0, opened, at, other;
+    BEGIN(), X(), Y(), OP(MOD), END();                            /* 0 n = x mod y */
+    BEGIN(), X(), Y(), OP(FLOORDIV), END();                       /* 1 n = x // y */
+    BEGIN(), X(), NUM(7), OP(MOD), END();                         /* 2 n = x mod 7 */
+    BEGIN(), X(), NUM(-3), OP(FLOORDIV), END();                   /* 3 n = x // -3 */
+    BEGIN(), NUM(1000003), Y(), OP(MOD), END();                   /* 4 n = 1000003 mod y */
+    BEGIN(), NUM(-1000003), Y(), OP(FLOORDIV), END();             /* 5 n = -1000003 // y */
+    BEGIN(), X(), NUM(2.5), OP(MOD), END();                       /* 6 n = x mod 2.5: the step, whatever x */
+    /* 7 n = x mod y + x // y * 3: the remainder in a register under the quotient's operands */
+    BEGIN(), X(), Y(), OP(MOD), X(), Y(), OP(FLOORDIV), NUM(3), OP(MUL), OP(ADD), END();
+    /* 8 i = (i & 0xFF) + the i64 of x mod y: an i64's operation waits as the remainder is made (n is written as it was) */
+    BEGIN(), P(L, WHOLES_I, 0), PI(0xFF), P(BITS, PURE_BITS_AND, 0), X(), Y(), OP(MOD), P(IFROM, 0, 0), P(IADD, 0, 0), P(ST, WHOLES_I, 0);
+    P(L, WHOLES_N, 0), END();
+    BEGIN(), X(), Y(), Z(), OP(CLAMP), END();                     /* 9 n = x held within y and z */
+    BEGIN(), X(), NUM(0), NUM(255), OP(CLAMP), END();             /* 10 n = x held within 0 and 255 */
+    BEGIN(), X(), Y(), Z(), OP(CLAMP), NUM(2), OP(MUL), Y(), Z(), OP(CLAMP), END(); /* 11 n = twice that, held again */
+    /* 12 n = x < y ? x mod y : x // y: each made in the register the place they meet has it in */
+    BEGIN(), X(), Y(), OP(LT), at = count, P(JZ, 0, 0), X(), Y(), OP(MOD), other = count, P(JMP, 0, 0);
+    code[at].arg = count, X(), Y(), OP(FLOORDIV), code[other].arg = count, END();
+    /* 13 n = 100 + (z != 0 ? x mod y : 3): a value under the remainder across the place */
+    BEGIN(), NUM(100), Z(), NUM(0), OP(NE), at = count, P(JZ, 0, 0), X(), Y(), OP(MOD), other = count, P(JMP, 0, 0);
+    code[at].arg = count, NUM(3), code[other].arg = count, OP(ADD), END();
+    /* 14 a = x; b = y; for k in 0 .. 6 { a = a mod b; a = a + k * 1000; b = b + 2 }; n = a * 4096 + b: the remainder
+     * made in the register of the local it is stored to, which is its left operand's */
+    BEGIN(), X(), NS(1), Y(), NS(2), LOOP(6), NL(1), NL(2), OP(MOD), NS(1), NL(1), NL(0), NUM(1000), OP(MUL), OP(ADD), NS(1);
+    NL(2), NUM(2), OP(ADD), NS(2), CLOSE(), NL(1), NUM(4096), OP(MUL), NL(2), OP(ADD), END();
+    /* 15 for k in 0 .. 5 { b = a mod b; b = b + 5; a = a // b; a = a * 3 + k + 100 }: in its right operand's, and the
+     * quotient in its left's */
+    BEGIN(), X(), NS(1), Y(), NS(2), LOOP(5), NL(1), NL(2), OP(MOD), NS(2), NL(2), NUM(5), OP(ADD), NS(2), NL(1), NL(2), OP(FLOORDIV), NS(1);
+    NL(1), NUM(3), OP(MUL), NL(0), OP(ADD), NUM(100), OP(ADD), NS(1), CLOSE(), NL(1), NUM(4096), OP(MUL), NL(2), OP(ADD), END();
+    /* 16 c = z; for k in 0 .. 4 { c = c mod c; acc += c; c = c + k + 1; c = c // c; acc += c; c = c + z }: both
+     * operands the register the result is made in */
+    BEGIN(), Z(), NS(3), NUM(0), NS(4), LOOP(4), NL(3), NL(3), OP(MOD), NS(3), NL(4), NL(3), OP(ADD), NS(4);
+    NL(3), NL(0), OP(ADD), NUM(1), OP(ADD), NS(3), NL(3), NL(3), OP(FLOORDIV), NS(3), NL(4), NL(3), OP(ADD), NS(4), NL(3), Z(), OP(ADD), NS(3);
+    CLOSE(), NL(4), NUM(8), OP(MUL), NL(3), OP(ADD), END();
+    /* 17 w = i; b = y; for k in 0 .. 6 { acc = acc + k * 5 + (k + 1) mod b; w = w + 3 }; n = acc; i = w: a value in a
+     * register and the locals a loop keeps (numbers' and an i64's) around the step */
+    BEGIN(), NUM(0), NS(4), P(L, WHOLES_I, 0), LS(5), Y(), NS(2), LOOP(6), NL(4), NL(0), NUM(5), OP(MUL), NL(0), NUM(1), OP(ADD), NL(2), OP(MOD);
+    OP(ADD), OP(ADD), NS(4), LL(5), PI(3), P(IADD, 0, 0), LS(5), CLOSE(), LL(5), P(ST, WHOLES_I, 0), NL(4), END();
+    /* 18 b = y; for k in 0 .. 5 { acc = acc + x mod (b - k) }: the divisor 0 at a round */
+    BEGIN(), NUM(0), NS(4), Y(), NS(2), LOOP(5), NL(4), X(), NL(2), NL(0), OP(SUB), OP(MOD), OP(ADD), NS(4), CLOSE(), NL(4), END();
+    /* 19 for k in 0 .. 4 { acc = acc + a // b; b = b / 1e100 }: a quotient past a number's range, the step's fault */
+    BEGIN(), X(), NS(1), Y(), NS(2), NUM(0), NS(4), LOOP(4), NL(4), NL(1), NL(2), OP(FLOORDIV), OP(ADD), NS(4), NL(2), NUM(1e100), OP(DIV), NS(2);
+    CLOSE(), NL(4), END();
+    /* 20 for k in 0 .. 5 { a = a // b + a mod b; b = b + 1 }: the quotient in a register under the remainder's
+     * operands, which are the locals as they were read */
+    BEGIN(), X(), NS(1), Y(), NS(2), LOOP(5), NL(1), NL(2), OP(FLOORDIV), NL(1), NL(2), OP(MOD), OP(ADD), NS(1), NL(2), NUM(1), OP(ADD), NS(2);
+    CLOSE(), NL(1), NUM(64), OP(MUL), NL(2), OP(ADD), END();
+    /* 21 a = x; b = y; c = z; for k in 0 .. 5 { a = a held within b and c; b = k held within b and c;
+     * c = k + 3 held within b and c; a = a + k }; n = a + b * 16 + c * 256: made in the register of each operand */
+    BEGIN(), X(), NS(1), Y(), NS(2), Z(), NS(3), LOOP(5), NL(1), NL(2), NL(3), OP(CLAMP), NS(1), NL(0), NL(2), NL(3), OP(CLAMP), NS(2);
+    NL(0), NUM(3), OP(ADD), NL(2), NL(3), OP(CLAMP), NS(3), NL(1), NL(0), OP(ADD), NS(1), CLOSE();
+    NL(1), NL(2), NUM(16), OP(MUL), OP(ADD), NL(3), NUM(256), OP(MUL), OP(ADD), END();
+    BEGIN(), X(), NUM(8), OP(FLOORDIV), END();                    /* 22 n = x // 8: by a constant power of two */
+    BEGIN(), X(), NUM(8), OP(MOD), END();                         /* 23 n = x mod 8 */
+    BEGIN(), X(), NUM(1), OP(FLOORDIV), END();                    /* 24 n = x // 1: the least of them */
+    BEGIN(), X(), NUM(1), OP(MOD), END();                         /* 25 n = x mod 1 */
+    BEGIN(), X(), NUM(0x1p971), OP(FLOORDIV), END();              /* 26 n = x // 2^971: the most */
+    BEGIN(), X(), NUM(0x1p971), OP(MOD), END();                   /* 27 n = x mod 2^971 */
+    /* 28 n = x mod 2^972: past them (of the most negative number the multiple of 2^972 under it is no number), and no
+     * whole pair: the step */
+    BEGIN(), X(), NUM(0x1p972), OP(MOD), END();
+    BEGIN(), X(), NUM(0.5), OP(MOD), END();                       /* 29 n = x mod 0.5: under them: the step */
+    BEGIN(), X(), NUM(-8), OP(FLOORDIV), END();                   /* 30 n = x // -8: not one of them: as any pair */
+    /* 31 a = x; for k in 0 .. 6 { acc = acc + a mod 8; a = a // 8 }; n = acc * 4096 + a: the quotient made in the
+     * register of the local it is stored to, its dividend's */
+    BEGIN(), X(), NS(1), NUM(0), NS(4), LOOP(6), NL(4), NL(1), NUM(8), OP(MOD), OP(ADD), NS(4), NL(1), NUM(8), OP(FLOORDIV), NS(1), CLOSE();
+    NL(4), NUM(4096), OP(MUL), NL(1), OP(ADD), END();
+    /* 32 a = x; b = y; for k in 0 .. 5 { a = a mod 16; a = a * 3 + b }; n = a: and the remainder */
+    BEGIN(), X(), NS(1), Y(), NS(2), LOOP(5), NL(1), NUM(16), OP(MOD), NS(1), NL(1), NUM(3), OP(MUL), NL(2), OP(ADD), NS(1), CLOSE(), NL(1), END();
+    /* 33 n = x mod 8 + x // 8 * 3: the remainder in a register under the quotient's operands */
+    BEGIN(), X(), NUM(8), OP(MOD), X(), NUM(8), OP(FLOORDIV), NUM(3), OP(MUL), OP(ADD), END();
+    /* 34 n = x < y ? x mod 8 : x // 8: each made in the register the place they meet has it in */
+    BEGIN(), X(), Y(), OP(LT), at = count, P(JZ, 0, 0), X(), NUM(8), OP(MOD), other = count, P(JMP, 0, 0);
+    code[at].arg = count, X(), NUM(8), OP(FLOORDIV), code[other].arg = count, END();
+    /* 35 i = (i & 0xFF) + the i64 of x // 8: an i64's operation waits across the quotient (n is written as it was) */
+    BEGIN(), P(L, WHOLES_I, 0), PI(0xFF), P(BITS, PURE_BITS_AND, 0), X(), NUM(8), OP(FLOORDIV), P(IFROM, 0, 0), P(IADD, 0, 0), P(ST, WHOLES_I, 0);
+    P(L, WHOLES_N, 0), END();
+    /* 36 n = x // 6; 37 n = x mod 8 and its last bit: a constant whose fraction is its first bit alone, or its last, is no
+     * power of two */
+    BEGIN(), X(), NUM(6), OP(FLOORDIV), END();
+    BEGIN(), X(), NUM(0x1.0000000000001p3), OP(MOD), END();
+    /* 38 n = x // 8, steps called between the 8 and the quotient (y to a text and read again, written to n): the 8 is in
+     * its slot as the quotient is made, a value as any other and no constant the code may take the inverse of */
+    BEGIN(), X(), NUM(8), Y(), OP(NUM_TEXT), OP(NUM_PARSE), P(ST, WHOLES_N, 0), OP(FLOORDIV), END();
+    /* 39, 40, 41 n = twice x mod 8, twice x // y, twice x held within y and z: the result added to a copy of itself after
+     * steps (y to a text and read again, written to n). The result is in its slot as it is copied, and a value read from
+     * its slot is read by the kind it was said to be (a number's register, as the sum takes it) */
+    BEGIN(), X(), NUM(8), OP(MOD), Y(), OP(NUM_TEXT), OP(NUM_PARSE), P(ST, WHOLES_N, 0), P(PURE_OP_PICK, 0, 0), OP(ADD), END();
+    BEGIN(), X(), Y(), OP(FLOORDIV), Y(), OP(NUM_TEXT), OP(NUM_PARSE), P(ST, WHOLES_N, 0), P(PURE_OP_PICK, 0, 0), OP(ADD), END();
+    BEGIN(), X(), Y(), Z(), OP(CLAMP), Y(), OP(NUM_TEXT), OP(NUM_PARSE), P(ST, WHOLES_N, 0), P(PURE_OP_PICK, 0, 0), OP(ADD), END();
+    CHECK(cases == WHOLES_CASES && count <= LEN(wholes_code));
+    return count;
+}
+
+/* What it is for, counted in the code's length: a statement written five times over is four times that statement's
+ * words longer; each is of locals a loop keeps in registers, its result made where it is stored (the reads and the
+ * store no code). By a constant power of two a remainder is 17 words and a quotient 12: the constants read (each a
+ * word, and its 8 bytes after the code), the product, its floor, the -1 a negative dividend's is at most, and for the
+ * remainder the product back and the difference. Of any other pair a remainder is 33 words where it stands and a
+ * quotient 34: the divisor's test, the pair's, the division, and a zero's sign; out of the way, the step for a pair
+ * not whole is 24 (three values to their slots, frame->sp, the locals written and read again, the call, the result
+ * read). */
+#ifdef PURE_STACK_TEST
+enum { WHOLES_STEP = 48 }; /* (the checking builds call their check before a step and write over the registers after it) */
+#else
+enum { WHOLES_STEP = 24 };
+#endif
+enum { WHOLES_MOD = 33, WHOLES_FLOORDIV = 34, WHOLES_CLAMP = 26, WHOLES_CLAMP_LOW = 35, WHOLES_CLAMP_HIGH = 27, WHOLES_MOD_BY = 17, WHOLES_FLOORDIV_BY = 12 };
+static void wholes_lengths(Spec spec) {
+    const struct { O body[5]; unsigned length, words; } counted[] = {
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {C, 0, 8}, {PURE_OP_MOD, 0, 0}, {PURE_OP_LOCAL_STORE, 1, 0}}, 4, WHOLES_MOD_BY},
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {C, 0, 8}, {PURE_OP_FLOORDIV, 0, 0}, {PURE_OP_LOCAL_STORE, 1, 0}}, 4, WHOLES_FLOORDIV_BY},
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_MOD, 0, 0}, {PURE_OP_LOCAL_STORE, 1, 0}}, 4, WHOLES_MOD + WHOLES_STEP},
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_FLOORDIV, 0, 0}, {PURE_OP_LOCAL_STORE, 1, 0}}, 4, WHOLES_FLOORDIV + WHOLES_STEP},
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_LOCAL_LOAD, 3, 0}, {PURE_OP_CLAMP, 0, 0}, {PURE_OP_LOCAL_STORE, 1, 0}}, 5, WHOLES_CLAMP},
+        /* the least of the constants, the most, and the one past it (its 3 words: it is read into a register as any constant
+         * is) */
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {C, 0, 1}, {PURE_OP_MOD, 0, 0}, {PURE_OP_LOCAL_STORE, 1, 0}}, 4, WHOLES_MOD_BY},
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {C, 0, 1}, {PURE_OP_FLOORDIV, 0, 0}, {PURE_OP_LOCAL_STORE, 1, 0}}, 4, WHOLES_FLOORDIV_BY},
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {C, 0, 0x1p971}, {PURE_OP_MOD, 0, 0}, {PURE_OP_LOCAL_STORE, 1, 0}}, 4, WHOLES_MOD_BY},
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {C, 0, 0x1p971}, {PURE_OP_FLOORDIV, 0, 0}, {PURE_OP_LOCAL_STORE, 1, 0}}, 4, WHOLES_FLOORDIV_BY},
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {C, 0, 0x1p972}, {PURE_OP_MOD, 0, 0}, {PURE_OP_LOCAL_STORE, 1, 0}}, 4, WHOLES_MOD + WHOLES_STEP + 3},
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {C, 0, 0x1p972}, {PURE_OP_FLOORDIV, 0, 0}, {PURE_OP_LOCAL_STORE, 1, 0}}, 4, WHOLES_FLOORDIV + WHOLES_STEP + 3},
+        /* the result made in the divisor's register (a quotient's code is a word less there), and in a CLAMP's low's
+         * and high's */
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_MOD, 0, 0}, {PURE_OP_LOCAL_STORE, 2, 0}}, 4, WHOLES_MOD + WHOLES_STEP},
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_FLOORDIV, 0, 0}, {PURE_OP_LOCAL_STORE, 2, 0}}, 4, WHOLES_FLOORDIV - 1 + WHOLES_STEP},
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_LOCAL_LOAD, 3, 0}, {PURE_OP_CLAMP, 0, 0}, {PURE_OP_LOCAL_STORE, 2, 0}}, 5, WHOLES_CLAMP_LOW},
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_LOCAL_LOAD, 3, 0}, {PURE_OP_CLAMP, 0, 0}, {PURE_OP_LOCAL_STORE, 3, 0}}, 5, WHOLES_CLAMP_HIGH},
+    };
+    O *code = wholes_code;
+    bool wrong = false;
+    for (size_t k = 0; k < LEN(counted); ++k) {
+        size_t bytes[2];
+        for (unsigned times = 1; times <= 5; times += 4) {
+            /* a = x; b = y; c = z; for k in 0 .. 3 { the statement, `times` times; b = b + c; c = c + a } */
+            unsigned count = 0, opened;
+            X(), NS(1), Y(), NS(2), Z(), NS(3), LOOP(3);
+            for (unsigned t = 0; t < times; ++t)
+                for (unsigned i = 0; i < counted[k].length; ++i) code[count++] = counted[k].body[i];
+            NL(2), NL(3), OP(ADD), NS(2), NL(3), NL(1), OP(ADD), NS(3), CLOSE(), NL(1), NL(2), OP(ADD), NL(3), OP(ADD), P(ST, WHOLES_N, 0);
+            H one = {1, 0, count};
+            spec.in = wholes_inputs, spec.ni = 1, spec.h = &one, spec.nh = 1, spec.o = code, spec.no = count;
+            CHECK(load(spec, &module_a) == PURE_OK && module_a.jit);
+            bytes[times > 1] = (size_t)((const unsigned char *)module_a.jit->sites - module_a.jit->memory);
+            pure_module_release(&module_a);
+        }
+        if (bytes[1] - bytes[0] != 4 * counted[k].words * sizeof(uint32_t)) {
+            fprintf(stderr, "emitted wholes: statement %zu is %zu bytes of code a time, not %zu\n", k, (bytes[1] - bytes[0]) / 4,
+                    counted[k].words * sizeof(uint32_t));
+            wrong = true;
+        }
+    }
+    if (wrong) abort();
+}
+
+/* In a function. A CLAMP's code is whole, so a function of scalars with one has its body where its call stands; a MOD's
+ * or a FLOORDIV's may leave to the step, which a body written in has not, so a function with one is called, whatever its
+ * divisor (rem8's is a constant power of two: a function is not read that far). Which of the two is read off the code: a
+ * call that goes to its function's own code has a place its RETURN comes back to. */
+enum { CALLED_REM, CALLED_QUO, CALLED_HOLD, CALLED_REM8, CALLED_FNS, CALLED_CASES = 5, CALLED_SITES = 6 };
+static O called_code[80];
+static FN called_fns[CALLED_FNS];
+static H called_handlers[CALLED_CASES];
+static struct { uint32_t pc; bool own; } called_sites[CALLED_SITES];
+
+static Wholes called_wanted(unsigned k, double x, double y, double z) {
+    Wholes w = {.n = 0.5};
+    double a = x, b = 0;
+    switch (k) {
+    case 0: if (wholes_op(&w, PURE_OP_MOD, x, y, &a)) w.n = a; break;
+    case 1: if (wholes_op(&w, PURE_OP_FLOORDIV, x, y, &a)) w.n = a; break;
+    case 2: if (wholes_clamp(&w, x, y, z, &a)) w.n = a; break;
+    case 3:
+        for (int r = 0; r < 4; ++r)
+            if (!wholes_op(&w, PURE_OP_MUL, a, 3, &a) || !wholes_op(&w, PURE_OP_ADD, a, r, &a) || !wholes_clamp(&w, a, y, z, &a) ||
+                !wholes_op(&w, PURE_OP_ADD, a, r, &a))
+                return w;
+        w.n = a;
+        break;
+    default:
+        for (int r = 0; r < 4; ++r)
+            if (!wholes_op(&w, PURE_OP_MOD, a, 8, &b) || !wholes_op(&w, PURE_OP_ADD, a, b, &a) || !wholes_op(&w, PURE_OP_MUL, a, 5, &a) ||
+                !wholes_op(&w, PURE_OP_ADD, a, r, &a) || !wholes_op(&w, PURE_OP_FLOORDIV, a, y, &a))
+                return w;
+        w.n = a;
+        break;
+    }
+    return w;
+}
+
+static unsigned called_build(void) {
+    O *code = called_code;
+    unsigned count = 0, sites = 0, opened;
+#define FUNCTION(f, takes) (called_fns[f] = (FN){count, 0, (takes), 1, {0}, {0}})
+#define RETURNS(f) (P(RET, (f), 0), called_fns[f].length = count - called_fns[f].start)
+#define CALLS(f, goes) (called_sites[sites].pc = count, called_sites[sites++].own = (goes), P(CALL, (f), 0))
+#define HANDLER(k) (called_handlers[k] = (H){2 * (k) + 1, count, 0})
+#define ENDS(k) (P(ST, WHOLES_N, 0), called_handlers[k].length = count - called_handlers[k].start)
+    FUNCTION(CALLED_REM, 2), OP(MOD), RETURNS(CALLED_REM);           /* rem(a, b) = a mod b */
+    FUNCTION(CALLED_QUO, 2), OP(FLOORDIV), RETURNS(CALLED_QUO);      /* quo(a, b) = a // b */
+    FUNCTION(CALLED_HOLD, 3), OP(CLAMP), RETURNS(CALLED_HOLD);       /* hold(v, low, high) = v held within low and high */
+    FUNCTION(CALLED_REM8, 1), NUM(8), OP(MOD), RETURNS(CALLED_REM8); /* rem8(a) = a mod 8 */
+    HANDLER(0), X(), Y(), CALLS(CALLED_REM, true), ENDS(0);          /* 0 n = rem(x, y) */
+    HANDLER(1), X(), Y(), CALLS(CALLED_QUO, true), ENDS(1);          /* 1 n = quo(x, y) */
+    HANDLER(2), X(), Y(), Z(), CALLS(CALLED_HOLD, false), ENDS(2);   /* 2 n = hold(x, y, z) */
+    /* 3 a = x; for k in 0 .. 4 { a = hold(a * 3 + k, y, z) + k }; n = a: the body in a loop that keeps a and k */
+    HANDLER(3), X(), NS(1), LOOP(4), NL(1), NUM(3), OP(MUL), NL(0), OP(ADD), Y(), Z(), CALLS(CALLED_HOLD, false), NL(0), OP(ADD), NS(1), CLOSE();
+    NL(1), ENDS(3);
+    /* 4 a = x; for k in 0 .. 4 { a = a + rem8(a); a = quo(a * 5 + k, y) }; n = a */
+    HANDLER(4), X(), NS(1), LOOP(4), NL(1), NL(1), CALLS(CALLED_REM8, true), OP(ADD), NS(1);
+    NL(1), NUM(5), OP(MUL), NL(0), OP(ADD), Y(), CALLS(CALLED_QUO, true), NS(1), CLOSE(), NL(1), ENDS(4);
+#undef FUNCTION
+#undef RETURNS
+#undef CALLS
+#undef HANDLER
+#undef ENDS
+    CHECK(sites == CALLED_SITES && count <= LEN(called_code));
+    return count;
+}
+#undef P
+#undef PI
+#undef LL
+#undef LS
+#undef NL
+#undef NS
+#undef NUM
+#undef X
+#undef Y
+#undef Z
+#undef OP
+#undef BEGIN
+#undef END
+#undef LOOP
+#undef CLOSE
+
+/* (PURE_EMIT is 1 here, and PURE_JIT not set) */
+static void wholes_called(const double pairs[][2], size_t pair_count, const double *zs, size_t z_count) {
+    static const S nums[] = {{"n", 0}, {"x", 0}, {"y", 0}, {"z", 0}};
+    unsigned count = called_build();
+    Spec spec = {nums, LEN(nums), wholes_inputs, CALLED_CASES, NULL, 0, called_handlers, CALLED_CASES, called_code, count, NULL, 0, NULL, 0,
+                 NULL, 0, NULL, 0, NULL, 0, NULL, 0};
+    if (load_functions(spec, called_fns, CALLED_FNS, &module_a) != PURE_OK) { fprintf(stderr, "emitted wholes, in a function: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load_functions(spec, called_fns, CALLED_FNS, &module_b) == PURE_OK && !module_b.jit);
+    unsetenv("PURE_JIT");
+    for (unsigned k = 0; module_a.jit && k < CALLED_SITES; ++k)
+        if ((module_a.jit->sites[called_sites[k].pc + 1] != 0) != called_sites[k].own) {
+            fprintf(stderr, "emitted wholes: the call at %u (of function %u) %s\n", (unsigned)called_sites[k].pc, (unsigned)called_code[called_sites[k].pc].arg,
+                    called_sites[k].own ? "does not go to its function's code" : "is not written in where it is");
+            abort();
+        }
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    unsigned faults[PURE_FAULT_COUNT] = {0}, passed = 0, ended = 0;
+    for (uint64_t budget = 0; budget <= 80; ++budget) { /* (0: none) */
+        if (budget) pure_app_work(&a, budget), pure_app_work(&b, budget);
+        for (size_t p = 0; p < (budget ? 3 : pair_count); ++p)
+            for (uint32_t k = 0; k < CALLED_CASES; ++k) {
+                const double x = pairs[p][0], y = pairs[p][1], z = zs[(p + k) % z_count];
+                const Wholes want = called_wanted(k, x, y, z);
+                a.values[WHOLES_N].num = b.values[WHOLES_N].num = 0.5, a.values[WHOLES_X].num = b.values[WHOLES_X].num = x;
+                a.values[WHOLES_Y].num = b.values[WHOLES_Y].num = y, a.values[WHOLES_Z].num = b.values[WHOLES_Z].num = z;
+                PureResult ra = press(&a, k), rb = press(&b, k);
+                bool same = ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work &&
+                            !memcmp(&a.values[WHOLES_N], &b.values[WHOLES_N], sizeof(a.values[WHOLES_N]));
+                bool right = budget || (want.fault ? rb != PURE_OK && b.fault == want.fault && b.values[WHOLES_N].num == 0.5
+                                                   : rb == PURE_OK && !memcmp(&b.values[WHOLES_N].num, &want.n, sizeof(double)));
+                if (!same || !right) {
+                    fprintf(stderr, "emitted wholes, in a function: handler %u of x %a, y %a, z %a under budget %llu: result %d and %d, fault %d at %u and "
+                                    "%d at %u (wanted %d), work %llu and %llu, n %a and %a (wanted %a)\n",
+                            (unsigned)k, x, y, z, (unsigned long long)budget, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc,
+                            want.fault, (unsigned long long)a.work, (unsigned long long)b.work, a.values[WHOLES_N].num, b.values[WHOLES_N].num, want.n);
+                    abort();
+                }
+                if (budget) ended += ra == PURE_OK;
+                else ++faults[want.fault], passed += !want.fault;
+            }
+    }
+    CHECK(faults[PURE_FAULT_DIVIDE] && faults[PURE_FAULT_CLAMP] && faults[PURE_FAULT_NON_FINITE] && 2 * passed > pair_count * CALLED_CASES);
+    CHECK(ended > 80 && ended < 80 * 3 * CALLED_CASES);
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_a);
+    pure_module_release(&module_b);
+}
+
+static void emitted_wholes(void) {
+    enum { N = WHOLES_N, X = WHOLES_X, Y = WHOLES_Y, Z = WHOLES_Z, IV = WHOLES_I, CASES = WHOLES_CASES };
+    static const S nums[] = {{"n", 0}, {"x", 0}, {"y", 0}, {"z", 0}};
+    static const T others[] = {{"i", PURE_STATE_I64, 0}};
+    static const double pairs[][2] = {
+        {7, 3}, {-7, 3}, {7, -3}, {-7, -3}, {6, 3}, {6, -3}, {-6, 3}, {-6, -3}, {0, 5}, {0, -5}, {-0.0, 5}, {-0.0, -5}, {1, 7}, {2, 2}, {-2, 2},
+        {123456789, 1000}, {0x1p53 - 1, 2}, {0x1p53 - 1, -7}, {-(0x1p53 - 1), 7}, {0x1p53 - 1, 1}, {0x1p53 - 1, -1}, {-(0x1p53 - 1), -1},
+        {3, 0x1p53 - 1}, {-3, 0x1p53 - 1}, {3, -(0x1p53 - 1)},
+        /* not whole pairs: one of them 2^53 or past it in size, or not whole */
+        {0x1p53, 3}, {3, 0x1p53}, {-0x1p53, 3}, {3, -0x1p53}, {0x1p53 + 2, 0x1p53 - 1}, {5.5, 2}, {-5.5, 2}, {7, 2.5}, {7, -2.5}, {0.5, 0.25},
+        {1, 0.1}, {1e300, 7}, {7, 1e300}, {-7, 1e300}, {1e308, 1e-308}, {1e200, 1}, {1e200, 1e-90}, {4.5, 4.5},
+        /* a divisor 0, whatever the dividend */
+        {1, 0}, {1, -0.0}, {0, 0}, {5.5, 0}, {0x1p53, 0},
+        /* dividends for the constant divisors: the least numbers, the most, halves and those not whole */
+        {-0x1p-1074, 3}, {0x1p-1074, 3}, {-0x1p-1072, 7}, {0x1.8p-1030, 2}, {0.1, 3}, {-0.1, 3}, {0x1.fffffffffffffp1023, 7},
+        {-0x1.fffffffffffffp1023, 7}, {8, 8}, {-8, 8}, {0x1p60, 3}, {-0x1p60, 3}, {-1e300, 7}, {-0.5, 2}, {15.75, 4}, {-15.75, 4}, {4095, 16},
+    };
+    static const double zs[] = {4, 0, -1, 2.5, 10, 255, -0.0, 1e300};
+    /* What the runtime gives of a whole pair (whole_divide and whole_mod, which the stencils of any pair compute too) is
+     * the floored quotient and its remainder, as integers say them with no division of numbers: q * b + r is a, and r is
+     * 0 or has b's sign and is less than b in size; a remainder 0 is signed as b, a quotient 0 as a / b. Of the pairs above
+     * that are whole and of 20,000 more of every size to 2^53. */
+    unsigned wholes = 0;
+    uint64_t draw = UINT64_C(0x2545F4914F6CDD1D);
+    for (size_t n = 0; n < LEN(pairs) + 20000; ++n) {
+        double x, y;
+        if (n < LEN(pairs)) x = pairs[n][0], y = pairs[n][1];
+        else {
+            draw = draw * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407);
+            x = (double)((int64_t)(draw >> 11 >> n % 53) * (n & 1 ? -1 : 1));
+            draw = draw * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407);
+            y = (double)((int64_t)(draw >> 11 >> n / 53 % 53) * (n & 2 ? -1 : 1));
+        }
+        if (y == 0 || !whole_pair(x, y)) continue;
+        const double q = pure_number_floor_quotient(x, y), r = pure_number_modulo(x, y);
+        const int64_t xi = (int64_t)x, yi = (int64_t)y, qi = (int64_t)q, ri = (int64_t)r;
+        if (q != (double)qi || r != (double)ri || qi * yi + ri != xi || (ri && (ri < 0) != (yi < 0)) || llabs(ri) >= llabs(yi) ||
+            (!ri && signbit(r) != signbit(y)) || (!qi && signbit(q) != signbit(x / y))) {
+            fprintf(stderr, "emitted wholes: %a and %a: the runtime's quotient %a, its remainder %a\n", x, y, q, r);
+            abort();
+        }
+        ++wholes;
+    }
+    CHECK(wholes > 15000);
+    /* What the stencils of a constant power of two compute (power_divide, power_mod) is the runtime's quotient and
+     * remainder, bit for bit: by each power from 1 to 2^971, of the numbers at the edges (zeros, the least and the most, those
+     * around the power and its multiples, those whose quotient is too small for a number's bits) and of patterns of bits
+     * and small numbers of quarters (3,000 of each by the powers to 2^52, 200 by those past it). */
+    unsigned held = 0;
+    for (int power = 0; power <= 971; ++power) {
+        const double by = ldexp(1, power), inverse = ldexp(1, -power);
+        double edges[] = {0, 1, 7, 8, 0.5, 5.5, 0x1p53 - 1, 0x1p53, 0x1p60, 1e300, 0x1.fffffffffffffp1023, 0x1.ffffffffffffep1023, 0x1p1023,
+                          0x1p-1074, 0x1p-1072, 0x1p-1022, 0x1.8p-1030, by - 1, by, by + 1, 3 * by + 0.5, by / 2, by * 1.5, by * 0x1.fffffffffffffp0,
+                          ldexp(1, power + 53 < 1024 ? power + 53 : 1023), ldexp(0x1.fffffffffffffp0, power + 52 < 1024 ? power + 52 : 1023),
+                          ldexp(1, power - 1075), ldexp(1, power - 1074), ldexp(3, power - 1075), ldexp(1, power - 1073),
+                          ldexp(0x1.fffffffffffffp0, power - 1023)};
+        uint64_t bits = UINT64_C(0x9E3779B97F4A7C15) + (uint64_t)power;
+        for (unsigned n = 0; n < 2 * LEN(edges) + (power <= 52 ? 6000 : 400); ++n) {
+            double a;
+            if (n < 2 * LEN(edges)) a = n & 1 ? -edges[n / 2] : edges[n / 2];
+            else {
+                bits = bits * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407);
+                if (n & 1) a = (double)((int64_t)bits >> 40) / 4;
+                else memcpy(&a, &bits, sizeof(a));
+                if (!isfinite(a)) continue;
+            }
+            const double quotient = power_divide(a, inverse), wanted_quotient = pure_number_floor_quotient(a, by);
+            const double remainder = power_mod(a, inverse, by), wanted_remainder = pure_number_modulo(a, by);
+            if (memcmp(&quotient, &wanted_quotient, sizeof(double)) || memcmp(&remainder, &wanted_remainder, sizeof(double))) {
+                fprintf(stderr, "emitted wholes: %a by 2^%d: quotient %a (the runtime's %a), remainder %a (the runtime's %a)\n", a, power,
+                        quotient, wanted_quotient, remainder, wanted_remainder);
+                abort();
+            }
+            ++held;
+        }
+    }
+    CHECK(held > 53 * 5000 + 919 * 300);
+    unsigned count = wholes_cases();
+    Spec spec = {nums, LEN(nums), wholes_inputs, CASES, NULL, 0, wholes_handlers, CASES, wholes_code, count, NULL, 0, others, LEN(others),
+                 NULL, 0, NULL, 0, NULL, 0, NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load(spec, &module_a) != PURE_OK) { fprintf(stderr, "emitted wholes: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load(spec, &module_b) == PURE_OK && !module_b.jit);
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    unsigned faults[PURE_FAULT_COUNT] = {0}, passed = 0, slow = 0, whole = 0;
+    for (size_t p = 0; p < LEN(pairs); ++p)
+        for (uint32_t k = 0; k < CASES; ++k) {
+            const double x = pairs[p][0], y = pairs[p][1], z = zs[(p + k) % LEN(zs)];
+            const int64_t i = 0x1234 + 7919 * (int64_t)p;
+            const Wholes want = wholes_wanted(k, x, y, z, i);
+            a.values[N].num = b.values[N].num = 0.5, a.values[X].num = b.values[X].num = x, a.values[Y].num = b.values[Y].num = y;
+            a.values[Z].num = b.values[Z].num = z, a.values[IV].i64 = b.values[IV].i64 = i;
+#ifdef PURE_STACK_TEST
+            const uint64_t steps = pure_emit_steps;
+#endif
+            PureResult ra = press(&a, k), rb = press(&b, k);
+#ifdef PURE_STACK_TEST
+            if (module_a.jit && pure_emit_steps - steps != want.slow) {
+                fprintf(stderr, "emitted wholes: handler %u of %g and %g: %llu steps, not %u\n", (unsigned)k, x, y,
+                        (unsigned long long)(pure_emit_steps - steps), want.slow);
+                abort();
+            }
+#endif
+            bool same = ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.values[IV].i64 == b.values[IV].i64 &&
+                        !memcmp(&a.values[N], &b.values[N], sizeof(a.values[N]));
+            bool right = want.fault ? rb != PURE_OK && b.fault == want.fault && b.values[N].num == 0.5 && b.values[IV].i64 == i
+                                    : rb == PURE_OK && !memcmp(&b.values[N].num, &want.n, sizeof(double)) && b.values[IV].i64 == want.i;
+            if (!same || !right) {
+                fprintf(stderr, "emitted wholes: handler %u of x %a, y %a, z %a: result %d and %d, fault %d at %u and %d at %u (wanted %d), "
+                                "work %llu and %llu, n %a and %a (wanted %a), i %lld and %lld (wanted %lld)\n",
+                        (unsigned)k, x, y, z, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc, want.fault,
+                        (unsigned long long)a.work, (unsigned long long)b.work, a.values[N].num, b.values[N].num, want.n,
+                        (long long)a.values[IV].i64, (long long)b.values[IV].i64, (long long)want.i);
+                abort();
+            }
+            ++faults[want.fault], passed += !want.fault, slow += want.slow != 0, whole += !want.slow;
+        }
+    /* (the list is what it was written to be: every fault these have is met, and handlers with a step and without) */
+    printf("{\"emitted_wholes\":{\"whole_pairs\":%u,\"meanings\":%u,\"runs\":%zu,\"passed\":%u,\"divide\":%u,\"non_finite\":%u,\"clamp\":%u,\"limit\":%u,\"with_a_step\":%u}}\n",
+           wholes, held, LEN(pairs) * CASES, passed, faults[PURE_FAULT_DIVIDE], faults[PURE_FAULT_NON_FINITE], faults[PURE_FAULT_CLAMP], faults[PURE_FAULT_LIMIT], slow);
+    CHECK(faults[PURE_FAULT_DIVIDE] && faults[PURE_FAULT_NON_FINITE] && faults[PURE_FAULT_CLAMP] && faults[PURE_FAULT_LIMIT] && slow && whole &&
+          2 * passed > LEN(pairs) * CASES);
+    /* Under every work budget: the same result, fault, place, work and states, of a whole pair and of one that is not. */
+    unsigned ended = 0;
+    for (uint64_t budget = 1; budget <= 200; ++budget) {
+        pure_app_work(&a, budget), pure_app_work(&b, budget);
+        for (unsigned which = 0; which < 2; ++which)
+            for (uint32_t k = 0; k < CASES; ++k) {
+                a.values[N].num = b.values[N].num = 0.5, a.values[X].num = b.values[X].num = which ? 1000003.5 : 1000003;
+                a.values[Y].num = b.values[Y].num = 7, a.values[Z].num = b.values[Z].num = 4096, a.values[IV].i64 = b.values[IV].i64 = 77;
+                PureResult ra = press(&a, k), rb = press(&b, k);
+                CHECK(ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.values[IV].i64 == b.values[IV].i64 &&
+                      !memcmp(&a.values[N], &b.values[N], sizeof(a.values[N])));
+                ended += ra == PURE_OK;
+            }
+    }
+    CHECK(ended > 200 && ended < 200 * 2 * CASES);
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_b);
+    bool made = module_a.jit != NULL; /* (none where the emitter makes no code for the machine) */
+#if defined(__aarch64__) && defined(__linux__)
+    CHECK(made);
+#endif
+    pure_module_release(&module_a);
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (made) wholes_lengths(spec);
+    wholes_called(pairs, LEN(pairs), zs, LEN(zs));
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
 }
 
 /* The emitted code's branches (docs/design/030): an instruction whose value a JZ takes (a comparison of numbers or of
@@ -10002,17 +10706,19 @@ static unsigned branch_build(unsigned part) {
         }
         CLOSE_CASE();
         /* One way through a step (its value in a slot, frame->sp written), the other not; a step after they meet. Either
-         * way first. (f ? 17 mod 5 : 17 * 2) mod 7. */
+         * way first. (f ? 17 mod 5 : 17 * 2) mod 7, the remainder of 17 and 5 and the value where they meet each
+         * through its text and back (THROUGH: two steps, the same number; a MOD has code of its own). */
+#define THROUGH() (P(PURE_OP_NUM_TEXT, 0, 0), P(PURE_OP_NUM_PARSE, 0, 0))
         OPEN_CASE();
         for (unsigned k = 0; k < 4; ++k) {
             bool f = k & 1, first = k >> 1;
             NUM(17), NS(1), NUM(5), NS(2), FLAG(f == first), BS(5), BL(5), IF();
-            if (first) NL(1), NL(2), P(PURE_OP_MOD, 0, 0);
+            if (first) NL(1), NL(2), P(PURE_OP_MOD, 0, 0), THROUGH();
             else NL(1), NUM(2), P(MUL, 0, 0);
             jump = branch_count, P(JMP, 0, 0), FI();
             if (first) NL(1), NUM(2), P(MUL, 0, 0);
-            else NL(1), NL(2), P(PURE_OP_MOD, 0, 0);
-            branch_code[jump].arg = branch_count, NUM(7), P(PURE_OP_MOD, 0, 0), made = f ? 2 : 6, FOLD();
+            else NL(1), NL(2), P(PURE_OP_MOD, 0, 0), THROUGH();
+            branch_code[jump].arg = branch_count, THROUGH(), NUM(7), P(PURE_OP_MOD, 0, 0), made = f ? 2 : 6, FOLD();
         }
         CLOSE_CASE();
         /* In a loop that keeps its locals: a value that is a kept local as it was read, across a branch and across a
@@ -10056,30 +10762,33 @@ static unsigned branch_build(unsigned part) {
         for (unsigned k = 0; k < 4; ++k) {
             bool f = k & 1, first = k >> 1;
             NUM(17), NS(1), NUM(5), NS(2), FLAG(f), BS(5), BL(5), IF();
-            if (first) NL(1), NL(2), P(PURE_OP_MOD, 0, 0);
+            if (first) NL(1), NL(2), P(PURE_OP_MOD, 0, 0), THROUGH();
             else NUM(3);
             jump = branch_count, P(JMP, 0, 0), FI();
             if (first) NUM(3);
-            else NL(1), NL(2), P(PURE_OP_MOD, 0, 0);
-            branch_code[jump].arg = branch_count, NUM(7), P(PURE_OP_MOD, 0, 0), made = f == first ? 2 : 3, FOLD();
+            else NL(1), NL(2), P(PURE_OP_MOD, 0, 0), THROUGH();
+            branch_code[jump].arg = branch_count, THROUGH(), NUM(7), P(PURE_OP_MOD, 0, 0), made = f == first ? 2 : 3, FOLD();
         }
         CLOSE_CASE();
         /* frame->sp is not known of a place its ways have otherwise: one way goes through a step that leaves two values
          * (m and 17 mod 5), the other comes with frame->sp as the step before left it, at one value, and a constant
-         * above; a step where they meet, either way first. m = 17 mod 7 (3); f ? m mod (17 mod 5) : m mod 3, and the
-         * other way round: with frame->sp one too low the step where they meet leaves m itself in the slot, which is
-         * neither answer. */
+         * above; a step where they meet, either way first. m = 17 mod 7 (3), through its text and back; where they
+         * meet the value above m becomes its text's length (the text made by a step, of the value frame->sp says is
+         * the top): f ? m mod length(17 mod 5) : m mod length(1234), which are 0 and 3, and the other way round. With
+         * frame->sp one too low that step takes m: 1 mod 1234, which is neither answer. */
         OPEN_CASE();
         for (unsigned k = 0; k < 4; ++k) {
             bool f = k & 1, first = k >> 1;
-            NUM(17), NS(1), NUM(5), NS(2), FLAG(f), BS(5), NL(1), NUM(7), P(PURE_OP_MOD, 0, 0), BL(5), IF();
-            if (first) NL(1), NL(2), P(PURE_OP_MOD, 0, 0);
-            else NUM(3);
+            NUM(17), NS(1), NUM(5), NS(2), FLAG(f), BS(5), NL(1), NUM(7), P(PURE_OP_MOD, 0, 0), THROUGH(), BL(5), IF();
+            if (first) NL(1), NL(2), P(PURE_OP_MOD, 0, 0), THROUGH();
+            else NUM(1234);
             jump = branch_count, P(JMP, 0, 0), FI();
-            if (first) NUM(3);
-            else NL(1), NL(2), P(PURE_OP_MOD, 0, 0);
-            branch_code[jump].arg = branch_count, P(PURE_OP_MOD, 0, 0), made = f == first ? 1 : 0, FOLD();
+            if (first) NUM(1234);
+            else NL(1), NL(2), P(PURE_OP_MOD, 0, 0), THROUGH();
+            branch_code[jump].arg = branch_count, P(PURE_OP_NUM_TEXT, 0, 0), P(PURE_OP_TEXT_BYTES, 0, 0), P(PURE_OP_MOD, 0, 0);
+            made = f == first ? 0 : 3, FOLD();
         }
+#undef THROUGH
         CLOSE_CASE();
         /* Three ways to one place: the second that jumps there comes after the first and is moved to the place's shape
          * (its value a constant, the place's register holding the bool the branch before read). f ? a : g ? 7 : b. */
@@ -10121,7 +10830,7 @@ enum { STEP_FORGETS = 24 };
 #else
 enum { STEP_FORGETS = 0 };
 #endif
-enum { JOIN_WORDS_VALUE = 28, JOIN_WORDS_PLACE = 18, JOIN_WORDS_SP = 35 + 2 * STEP_FORGETS, JOIN_WORDS_FREE = 37, JOIN_WORDS_ONE = 18 };
+enum { JOIN_WORDS_VALUE = 28, JOIN_WORDS_PLACE = 18, JOIN_WORDS_SP = 46 + 3 * STEP_FORGETS, JOIN_WORDS_FREE = 37, JOIN_WORDS_ONE = 18 };
 static void branch_lengths(Spec spec) {
     const struct { O body[12]; unsigned length, words; } counted[] = {
         {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_LT, 0, 0}, {JZ, 0, 0}}, 4, 4},  /* two reads, the comparison, the branch */
@@ -10140,10 +10849,10 @@ static void branch_lengths(Spec spec) {
         /* [a]; if f { if g { a + b } }: the second branch finds its value where the place has it and is one word. */
         {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 5 | 2u << 8, 0}, {JZ, 7, 0}, {PURE_OP_LOCAL_LOAD, 6 | 2u << 8, 0}, {JZ, 7, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {ADD, 0, 0},
           {PURE_OP_LOCAL_STORE, 7, 0}}, 8, JOIN_WORDS_PLACE},
-        /* [a, a mod b]; if f { + b }; mod: every way has frame->sp as the first step left it, and the step where they
-         * meet does not write it again. */
-        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {PURE_OP_MOD, 0, 0}, {PURE_OP_LOCAL_LOAD, 5 | 2u << 8, 0}, {JZ, 8, 0},
-          {PURE_OP_LOCAL_LOAD, 2, 0}, {ADD, 0, 0}, {PURE_OP_MOD, 0, 0}, {PURE_OP_LOCAL_STORE, 7, 0}}, 10, JOIN_WORDS_SP},
+        /* [a, now]; if f { + b }; through its text and back; +: every way has frame->sp as the first step (NOW's) left
+         * it, and the step where they meet (the text's) does not write it again. */
+        {{{PURE_OP_LOCAL_LOAD, 1, 0}, {PURE_OP_NOW, 0, 0}, {PURE_OP_LOCAL_LOAD, 5 | 2u << 8, 0}, {JZ, 6, 0}, {PURE_OP_LOCAL_LOAD, 2, 0}, {ADD, 0, 0},
+          {PURE_OP_NUM_TEXT, 0, 0}, {PURE_OP_NUM_PARSE, 0, 0}, {ADD, 0, 0}, {PURE_OP_LOCAL_STORE, 7, 0}}, 10, JOIN_WORDS_SP},
         /* [a]; if f { [b] in a's place }; + a + a + a: the registers a way holds before the place are free after it. The
          * way from above has its value in another register than the place's; with that one not given back each time,
          * the fifth time has no register for its four values and writes one to its slot. */
@@ -11454,6 +12163,7 @@ int main(void) {
     emitted_lists();
     emitted_rounds();
     emitted_locals();
+    emitted_wholes();
     emitted_branches();
     emitted_calls();
     view_bodies();

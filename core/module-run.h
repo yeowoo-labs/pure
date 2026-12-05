@@ -289,5 +289,6 @@ PureBack pure_emit_return(Frame *, struct Call **top);
 void pure_emit_unwind(Frame *, struct Call **top);
 #ifdef PURE_STACK_TEST
 void pure_emit_noted(Frame *, uint32_t pc, uint32_t below);
+extern uint64_t pure_emit_steps;
 #endif
 #endif

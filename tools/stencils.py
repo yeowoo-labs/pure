@@ -608,6 +608,10 @@ BUFFER_READ = ('const PureList *list = (const PureList *)p0; const int64_t *cell
                f'if (__builtin_expect(!cells, 0)) {{ lose2_{OTHER}(); return; }} uint64_t at = (uint64_t)p1; '
                f'if (__builtin_expect(at >= list->count, 0)) {{ lose2_{FAULT["NOT_FOUND"]}(); return; }}')
 
+# MOD's and FLOORDIV's operands: the fault by 0; a pair that is not two wholes below 2^53 is left to the executor's step
+WHOLE_PAIR = (f'if (__builtin_expect(p1 == 0, 0)) {{ lose2_{FAULT["DIVIDE"]}(); return; }} '
+              f'if (__builtin_expect(!whole_pair(p0, p1), 0)) {{ lose2_{OTHER}(); return; }}')
+
 def leaves_of(op):
     return [R] + [('c', cls) for cls in RIGHT.get(op, ())] + [('n', v) for v in NAMED.get(op, ())]
 
@@ -636,6 +640,15 @@ def shapes():
         'NUM_NEG': spec('set', ('un', 'neg', D), out='d'), 'NUM_NOT': spec('set', ('un', 'not', D), out='d'),
         'NUM_FLOOR': spec('set', ('un', 'floor', D), out='d'),
         'I64_FROM': spec('set', ('from', 'i64', D)), 'NUM_FROM': spec('set', ('from', 'num', R), out='d'),
+        # MOD and FLOORDIV of two numbers that are wholes below 2^53, as the runtime takes such a pair (core/module-ops.h:
+        # divided as integers, a zero signed as the runtime signs it); the other way out for any other pair. CLAMP
+        'NUM_MOD': spec('set', ('raw', 'whole_mod(p0, p1)', ('d', 'd'), (), WHOLE_PAIR), out='d'),
+        # by a constant power of two, 1 to 2^971 (p1: its inverse; for the remainder p2: itself): of any number, no way out
+        'NUM_FLOORDIV_BY': spec('set', ('raw', 'power_divide(p0, p1)', ('d', 'd'), (), ''), out='d'),
+        'NUM_MOD_BY': spec('set', ('raw', 'power_mod(p0, p1, p2)', ('d', 'd', 'd'), (), ''), out='d'),
+        'NUM_FLOORDIV': spec('set', ('raw', 'whole_divide(p0, p1)', ('d', 'd'), (), WHOLE_PAIR), out='d'),
+        'NUM_CLAMP': spec('set', ('raw', 'held', ('d', 'd', 'd'), (),
+                                  f'double held = p0; if (__builtin_expect(pure_op_clamp(p1, p2, &held) != PURE_FAULT_NONE, 0)) {{ lose2_{FAULT["CLAMP"]}(); return; }}'), out='d'),
         'WHOLE': spec('check', ('whole', D), fault=FAULT['LIMIT']), 'OUTSIDE': spec('check', ('outside', D, R), fault=FAULT['NOT_FOUND']),
         'IF_ZERO_NUM': spec('branch', ('zero', D)),
         # lists (the list a register's: its address): its count as a number; a position held to it (INDEX_AT's two checks);

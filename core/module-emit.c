@@ -685,7 +685,7 @@ static const uint8_t owned[PURE_OP_STEPS] = {
     [PURE_OP_I64_COMPARE] = 2, [PURE_OP_ADD] = 2, [PURE_OP_SUB] = 2, [PURE_OP_MUL] = 2, [PURE_OP_DIV] = 2, [PURE_OP_MIN] = 2, [PURE_OP_MAX] = 2,
     [PURE_OP_LT] = 2, [PURE_OP_LE] = 2, [PURE_OP_GT] = 2, [PURE_OP_GE] = 2, [PURE_OP_EQ] = 2, [PURE_OP_NE] = 2, [PURE_OP_AND] = 2, [PURE_OP_OR] = 2,
     [PURE_OP_NEG] = 2, [PURE_OP_NOT] = 2, [PURE_OP_FLOOR] = 2, [PURE_OP_I64_FROM] = 2, [PURE_OP_NUM_FROM] = 2, [PURE_OP_JZ] = 1, [PURE_OP_JMP] = 1,
-    [PURE_OP_BREAK] = 1};
+    [PURE_OP_BREAK] = 1, [PURE_OP_MOD] = 1, [PURE_OP_FLOORDIV] = 1, [PURE_OP_CLAMP] = 2};
 
 static bool simple(unsigned kind, bool *d);
 
@@ -1370,6 +1370,59 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         release(e);
         pop(e, 2);
         push_in(e, true, registers[2], m->pushed[pc], to);
+        return true;
+    }
+    case PURE_OP_MOD: case PURE_OP_FLOORDIV: {
+        if (h < 2) return false;
+        bool mod = op->op == PURE_OP_MOD;
+        uint64_t by = e->stack[h - 1].where == IN_CONST ? (uint64_t)e->stack[h - 1].bits : 0;
+        if (!(by & UINT64_C(0xFFFFFFFFFFFFF)) && (by >> 52) - 1023 <= 971) {
+            /* By a constant power of two from 1 to 2^971 (no fraction; the sign and the exponent's 0 to 971 are one
+             * comparison, which nothing that is no constant passes either): of any number, by its inverse, which is exact
+             * (the exponent's other way); no way out, no step. The quotient takes the inverse alone; the remainder the
+             * divisor too, the inverse in a register that is its own for these words. (Under 1 a quotient may be past a
+             * number's range, which is the step's fault to find; past 2^971 the remainder's product may be.) Of the
+             * operands the dividend's register alone can be the one the result is stored to: the others are constants',
+             * taken here. */
+            int64_t inverse = (int64_t)((2046 - (by >> 52)) << 52);
+            unsigned stencil = mod ? ST_NUM_MOD_BY : ST_NUM_FLOORDIV_BY, to, spare = 0;
+            uint8_t registers[4] = {(uint8_t)in_register(e, h - 2, true), 0, 0, 0};
+            if (mod) set_number(e, spare = take(e, true), inverse), registers[1] = (uint8_t)spare;
+            else e->stack[h - 1].bits = inverse;
+            registers[1 + mod] = (uint8_t)in_register(e, h - 1, true);
+            registers[2 + mod] = (uint8_t)result_in(e, pc, true, 2, &stencil, registers, 1, &to);
+            place(e, stencil, registers, NULL, 0, pc);
+            if (mod) e->used_d &= (uint16_t)~(1u << spare);
+            release(e);
+            pop(e, 2);
+            push_in(e, true, registers[2 + mod], STACK_NUM, to);
+            return true;
+        }
+        /* Of two wholes below 2^53, where it stands; of any other pair, the step. */
+        ripen_all(e);
+        unsigned stencil = mod ? ST_NUM_MOD : ST_NUM_FLOORDIV, to;
+        uint8_t registers[3] = {(uint8_t)in_register(e, h - 2, true), 0, 0};
+        registers[1] = (uint8_t)in_register(e, h - 1, true);
+        registers[2] = (uint8_t)result_in(e, pc, true, 2, &stencil, registers, 3, &to);
+        uint32_t back = new_label(e), slow = slow_step(e, pc, below, 2, true, true, registers[2], back);
+        place(e, stencil, registers, NULL, slow, pc);
+        bind(e, back);
+        release(e);
+        pop(e, 2);
+        push_in(e, true, registers[2], STACK_NUM, to);
+        return true;
+    }
+    case PURE_OP_CLAMP: { /* the value, then its low and high */
+        if (h < 3) return false;
+        unsigned stencil = ST_NUM_CLAMP, to;
+        uint8_t registers[4] = {(uint8_t)in_register(e, h - 3, true), 0, 0, 0};
+        registers[1] = (uint8_t)in_register(e, h - 2, true);
+        registers[2] = (uint8_t)in_register(e, h - 1, true);
+        registers[3] = (uint8_t)result_in(e, pc, true, 3, &stencil, registers, 7, &to);
+        place(e, stencil, registers, NULL, 0, pc);
+        release(e);
+        pop(e, 3);
+        push_in(e, true, registers[3], STACK_NUM, to);
         return true;
     }
     case PURE_OP_NEG: case PURE_OP_NOT: case PURE_OP_FLOOR: case PURE_OP_I64_FROM: case PURE_OP_NUM_FROM: {

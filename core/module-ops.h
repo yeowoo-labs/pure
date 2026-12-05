@@ -30,6 +30,39 @@ static inline int64_t floor_shift(int64_t x, unsigned n) { return x >= 0 ? x >> 
 double pure_number_modulo(double a, double b);
 double pure_number_floor_quotient(double a, double b);
 
+/* Whole a and b, each below 2^53 in size (so every step is exact in an i64): a // b and a % b as floor division and MOD
+ * give them in binary64, bit for bit, zeros signed alike (030: wholes are divided as integers, no fmod; whole is checked
+ * here, as a proof (N1) would only spare these few compares). The two functions above take such a pair this way, and so
+ * does the emitted code where the instruction stands (the emitter's stencils: any other pair is the step's there). b is
+ * not 0. */
+static inline bool whole_pair(double a, double b) {
+    return fabs(a) < 0x1p53 && fabs(b) < 0x1p53 && a == (double)(int64_t)a && b == (double)(int64_t)b;
+}
+static inline double whole_divide(double a, double b) {
+    int64_t x = (int64_t)a, y = (int64_t)b, q = x / y, r = x % y;
+    if (r && (r < 0) != (y < 0)) --q; /* (a remainder has its dividend's sign) */
+    return q ? (double)q : copysign(0.0, a / b);
+}
+static inline double whole_mod(double a, double b) {
+    int64_t x = (int64_t)a, y = (int64_t)b, r = x % y;
+    if (r && (r < 0) != (y < 0)) r += y;
+    return r ? (double)r : copysign(0.0, b);
+}
+
+/* a // b and a % b where b is a power of two from 1 to 2^971 and inverse is 1 / b, which is exact: what the two functions
+ * above give of any a, bit for bit, with no division and no test of a (the emitter's stencils, where the divisor is a
+ * constant). a * inverse is a / b exactly but where it is too small for a number's bits (a's size under b * 2^-1022),
+ * and its floor is then right too (0 of a positive a, -1 of a negative one) but where a negative a's quotient rounded
+ * to -0: that one is -1. The remainder is a less b times that floor, which rounds once, as the runtime's sum of fmod's
+ * remainder and b does of the same value; a multiple of b, and either zero, leaves +0. The product is exact and within
+ * a number's range: the floor times b is the multiple of b at or under a, and the most negative number is a multiple
+ * of 2^971 (past that power the multiple under it is -2^1024, which no number is). */
+static inline double power_divide(double a, double inverse) {
+    double quotient = floor(a * inverse);
+    return a < 0 ? fmin(quotient, -1.0) : quotient; /* (of a negative a it is -1 or less, or the -0 that is -1) */
+}
+static inline double power_mod(double a, double inverse, double b) { return a - power_divide(a, inverse) * b; }
+
 /* ---- Numbers ---------------------------------------------------------- */
 
 /* a op b of two numbers (ADD, SUB, MUL, DIV, MOD, FLOORDIV, MIN, MAX; the relations and AND, OR give 0 or 1, their
