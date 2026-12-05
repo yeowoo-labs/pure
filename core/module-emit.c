@@ -101,7 +101,7 @@ typedef struct { uint64_t all, d, set; uint8_t reg[PURE_MODULE_LOCALS]; } Kept;
  * instructions with those of the calls written in within it; deep: how many calls deep they go, itself the first; high:
  * the slots its stack takes with theirs; nest_x, nest_d: the registers the calls within it may lend at once. */
 typedef struct { uint64_t x, d, once; uint32_t total, frames; uint16_t high, nest_x, nest_d; uint8_t fits, deep; } Inner;
-enum { BLOCK_ENTRY, BLOCK_FUNCTION, BLOCK_WRITTEN }; /* whose code a block's is: one run enters, a function's own, a call's written in */
+enum { BLOCK_ENTRY, BLOCK_FUNCTION, BLOCK_WRITTEN, BLOCK_ASIDE = 4 }; /* whose code a block's is: one run enters, a function's own, a call's written in; and (a bit beside) a body of it set aside */
 enum { WRITTEN_DEEP = 4, VALUES_X = 4, VALUES_D = 4 }; /* calls written in within one another; the registers left to the values */
 /* What a stencil does not do itself and leaves to a step (a buffer's item where the list is not held as one): the
  * step's code, out of the way, written where the block's exits are. The stack as it was where the instruction began,
@@ -124,6 +124,20 @@ typedef struct {
     unsigned height;
     Value stack[PURE_MODULE_STACK];
 } Shape;
+/* A body its way leaves the function by (it ends in the function's RETURN), set aside: its code is written after its
+ * block's other code, the JZ over it branches to it where it would not have branched, and what follows the body is run
+ * into. What the emitter knew where that branch is: the registers that hold values and those lent to locals, the
+ * locals kept in registers (where their block ends is not noted: it is asked of an instruction with one after it in
+ * the block, and a body's last is its RETURN), and the stack: `height` values from `at` in the one list the stacks of
+ * the bodies that wait lie in (Emit's set: few values each, where a stack whole is 1 KB). */
+enum { ASIDE_FAR = 4096 }; /* the words of code a body set aside waits behind its branch at most (the branch reaches 1 MB, and a body written in between may be long) */
+typedef struct {
+    uint32_t from, to, label, keeping;
+    int synced;
+    uint16_t used_x, used_d, lent_x, lent_d;
+    unsigned height;
+    size_t at;
+} Aside;
 typedef struct {
     const PureModule *m;
     uint32_t *words;
@@ -143,6 +157,10 @@ typedef struct {
     size_t slow_count, slow_room;
     Shape *shapes; /* the places ahead that ways have left for with values on the stack */
     size_t shape_count, shape_room;
+    Aside *asides; /* the bodies set aside in the blocks being made, whose code is not yet written */
+    size_t aside_count, aside_room;
+    Value *set;    /* their stacks, one after another */
+    size_t set_room;
     Kept *kepts;  /* each loop's locals kept in registers, of the loops that keep any */
     size_t kept_count, kept_room;
     uint32_t keeping, kept_end; /* the one in force where the emitter stands (+ 1; 0: none), and where its block ends */
@@ -169,15 +187,20 @@ typedef struct {
     bool failed;
 } Emit;
 
-static bool room_for(void **array, size_t *room, size_t need, size_t size) {
+/* Room for `need` elements of a list that grows: for `first` of them at first, then twice as many. FEW: of a list
+ * of which few wait at once (the shapes, each a stack long; the bodies set aside). */
+enum { FEW = 4 };
+static bool room_from(void **array, size_t *room, size_t need, size_t size, size_t first) {
     if (need <= *room) return true;
-    size_t next = *room ? *room : 256;
+    size_t next = *room ? *room : first;
     while (next < need) next *= 2;
     void *grown = realloc(*array, next * size);
     if (!grown) return false;
     *array = grown, *room = next;
     return true;
 }
+
+static bool room_for(void **array, size_t *room, size_t need, size_t size) { return room_from(array, room, need, size, 256); }
 
 static inline void put(Emit *e, uint32_t word) {
     if (__builtin_expect(e->count == e->room, 0) && !room_for((void **)&e->words, &e->room, e->count + 1, sizeof(*e->words))) {
@@ -869,14 +892,9 @@ static Shape *depart(Emit *e, uint32_t to, bool plain) {
     Shape *s = shape_at(e, to);
     if (!s) {
         own_places(e);
-        if (e->shape_count == e->shape_room) { /* (a shape is a stack long and few wait at once: room for 4 first, not room_for's 256) */
-            size_t room = e->shape_room ? 2 * e->shape_room : 4;
-            Shape *grown = realloc(e->shapes, room * sizeof(*grown));
-            if (!grown) {
-                e->failed = true;
-                return NULL;
-            }
-            e->shapes = grown, e->shape_room = room;
+        if (!room_from((void **)&e->shapes, &e->shape_room, e->shape_count + 1, sizeof(*e->shapes), FEW)) {
+            e->failed = true;
+            return NULL;
         }
         s = &e->shapes[e->shape_count++];
         s->to = to, s->synced = e->synced, s->height = e->height;
@@ -1397,8 +1415,10 @@ static uint32_t taken_by(const Emit *e, uint32_t pc, uint32_t end, unsigned *not
  * is 0 (the library's UNLESS_), or, the NOTs odd, when its NOT is (IF_). The stencil is the C of the instruction's
  * meaning and of JZ's: nothing here turns a relation round. An i64's right operand that is a small constant, or 0 where
  * the relation is equal or not, is the stencil's. The operands come off the stack, their registers theirs until the
- * branch; what is under them is in its slots before it, as before any branch. */
-static void branch_on(Emit *e, uint32_t pc, unsigned nots, uint32_t to, uint32_t label) {
+ * branch; what is under them is in its slots before it, as before any branch. aside: the label of the JZ's body where
+ * that is set aside: the branch goes there when the JZ would run into it, by the stencil of the other sense, and the
+ * stack stays as it is (the way to the JZ's own place is run into). */
+static void branch_on(Emit *e, uint32_t pc, unsigned nots, uint32_t to, uint32_t label, uint32_t aside) {
 #define BOTH(name) {ST_UNLESS_##name, ST_IF_##name}
     static const uint16_t numbers[PURE_OP_COUNT][2] = {
         [PURE_OP_LT] = BOTH(NUM_LT), [PURE_OP_LE] = BOTH(NUM_LE), [PURE_OP_GT] = BOTH(NUM_GT), [PURE_OP_GE] = BOTH(NUM_GE),
@@ -1423,7 +1443,8 @@ static void branch_on(Emit *e, uint32_t pc, unsigned nots, uint32_t to, uint32_t
     else if (takes == 2) registers[1] = (uint8_t)in_register(e, h - 1, !integers);
     Value taken[2] = {e->stack[h - takes], e->stack[h - 1]};
     e->height = h - takes;
-    branch_by(e, stencil, nots & 1, registers, constants, to, label, pc);
+    if (aside) place(e, stencil[!(nots & 1)], registers, constants, aside, pc);
+    else branch_by(e, stencil, nots & 1, registers, constants, to, label, pc);
     release(e);
     for (unsigned k = 0; k < takes; ++k) free_value(e, &taken[k]);
 }
@@ -1436,6 +1457,65 @@ static bool note_jump(Emit *e, uint32_t pc, uint32_t to, uint32_t block, const O
 }
 
 static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, uint32_t ret);
+
+/* A JZ's body, the instructions from `from` up to `to`, set aside where it is one its way leaves the function by: it
+ * ends in the function's RETURN, no way comes into it but from the JZ, and it has no JZ within (its way would go past
+ * the body; after a JMP or a BREAK comes a place a way comes into, the verifier refusing an instruction none reaches),
+ * no LOOP (its rounds are code made at the loop's depth among the frame's loops, which a body set aside does not
+ * carry; a walk's rounds are steps, which read the depth the runtime has) and no call. Its label, the emitter to be
+ * noted in it when the branch to it is placed (noted: the JZ's operands are off the stack then); 0: it stays where it
+ * is. far: the code's length at which the block's first body that waits is far from its branch, set where this is
+ * that body. */
+static uint32_t set_aside(Emit *e, uint32_t from, uint32_t to, size_t *far) {
+    const PureOp *code = e->m->code;
+    if (code[to - 1].op != PURE_OP_RETURN) return 0;
+    for (uint32_t pc = from; pc < to; ++pc)
+        if (e->joins[pc] || code[pc].op == PURE_OP_JZ || code[pc].op == PURE_OP_LOOP || code[pc].op == PURE_OP_CALL) return 0;
+    if (!room_from((void **)&e->asides, &e->aside_room, e->aside_count + 1, sizeof(*e->asides), FEW)) {
+        e->failed = true;
+        return 0;
+    }
+    uint32_t label = new_label(e);
+    if (*far == SIZE_MAX) *far = e->count + ASIDE_FAR;
+    e->asides[e->aside_count++] = (Aside){.from = from, .to = to, .label = label};
+    return label;
+}
+
+/* What the emitter knows where it stands, noted, its stack after those of the `before` bodies that wait; and the
+ * emitter as it stood where that was noted. */
+static void noted(Emit *e, Aside *a, size_t before) {
+    a->keeping = e->keeping, a->synced = e->synced, a->height = e->height;
+    a->used_x = e->used_x, a->used_d = e->used_d, a->lent_x = e->lent_x, a->lent_d = e->lent_d;
+    a->at = before ? e->asides[before - 1].at + e->asides[before - 1].height : 0;
+    if (!e->height) return;
+    if (!room_for((void **)&e->set, &e->set_room, a->at + e->height, sizeof(*e->set))) {
+        e->failed = true, a->height = 0;
+        return;
+    }
+    memcpy(e->set + a->at, e->stack, e->height * sizeof(*e->set));
+}
+
+static void as_noted(Emit *e, const Aside *a) {
+    e->keeping = a->keeping, e->synced = a->synced, e->height = a->height;
+    e->used_x = a->used_x, e->used_d = a->used_d, e->lent_x = a->lent_x, e->lent_d = a->lent_d;
+    if (a->height) memcpy(e->stack, e->set + a->at, a->height * sizeof(*e->stack));
+}
+
+/* The code of the bodies set aside since the `first`: each from what its branch left, the emitter then as it stood
+ * there, and after them as it stands now. */
+static void put_asides(Emit *e, size_t first, unsigned how, uint32_t rise, uint32_t ret) {
+    if (first == e->aside_count) return; /* (none waits: a block's end comes here whether or not one does) */
+    Aside now;
+    noted(e, &now, e->aside_count);
+    for (size_t k = first; k < e->aside_count && !e->failed; ++k) { /* (a body set aside sets none aside: it has no JZ) */
+        const Aside *a = &e->asides[k];
+        as_noted(e, a);
+        bind(e, a->label);
+        emit_block(e, (PureBlock){a->from, a->to - a->from}, how | BLOCK_ASIDE, rise, ret);
+    }
+    e->aside_count = first;
+    as_noted(e, &now);
+}
 
 /* The CALL at pc with its function's body written in where it stands, if the function fits (fits) and the place has
  * room for it; false: the call goes to the function's own code. What the executor's call does that a program can
@@ -1531,17 +1611,20 @@ static bool write_in(Emit *e, uint32_t pc, uint32_t function) {
  * own (a RETURN is its; it is entered by a CALL, the frame's stack and locals the call's), or a function's body written
  * in where a call of it is (write_in): its stack begins `rise` up the caller's, its code is run into from the call's,
  * a RETURN leaves its result where its arguments began and goes to the body's end (the label ret), and what follows the
- * call runs on from there. */
+ * call runs on from there. With BLOCK_ASIDE: a body of such a block that was set aside (put_asides): it is come to by
+ * its branch alone, the emitter as it stood there, and has no end of its own. */
 static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, uint32_t ret) {
     const PureModule *m = e->m;
-    bool function = how == BLOCK_FUNCTION, written = how == BLOCK_WRITTEN;
+    bool aside = how & BLOCK_ASIDE, function = (how & ~BLOCK_ASIDE) == BLOCK_FUNCTION, written = (how & ~BLOCK_ASIDE) == BLOCK_WRITTEN;
+    size_t first_aside = e->aside_count, far = SIZE_MAX; /* (far: set_aside's) */
     uint32_t end = block.start + block.length, serial = ++e->blocks, done = written ? ret : new_label(e);
+    uint32_t frame_at = function && !aside ? block.start : UINT32_MAX; /* where a function's own code reads its frame: not where a body of it set aside begins */
     uint32_t below = how == BLOCK_ENTRY ? m->height[block.start] : 0;
     Open *open = e->open;
     unsigned depth = 0;
     size_t first_jump = e->jump_count;
     int synced = e->synced;
-    bool apart = !written; /* the code here is entered from elsewhere alone (not run into from the instruction before) */
+    bool apart = !written && !aside; /* the code here is entered from elsewhere alone (not run into from the instruction before) */
     for (uint32_t pc = block.start; pc <= end && !e->failed;) {
         if (depth && pc == open[depth - 1].end && !apart) settle(e);
         while (depth && pc == open[depth - 1].end) { /* a loop's block ran: again, or on (an inner loop's first) */
@@ -1611,8 +1694,15 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
             if (e->joins[pc] || apart) arrive(e, high);
         }
         if (e->exit_count && e->count - e->exit_from > 4096) put_exits(e, true); /* (a stencil's branch reaches 32 KB) */
+        if (e->count > far) { /* the bodies set aside so far, before the first's branch is far: the way from above goes over them */
+            uint32_t over = new_label(e);
+            if (!apart) branch(e, B, over);
+            put_asides(e, first_aside, how, rise, ret);
+            bind(e, over);
+            far = SIZE_MAX;
+        }
         bind(e, pc + e->shift);
-        if (function && pc == block.start) read_frame(e, false);
+        if (pc == frame_at) read_frame(e, false);
         apart = false;
         e->where[pc][0] = serial, e->where[pc][1] = depth ? open[depth - 1].serial : 0;
         if (e->height != high) { e->failed = true; break; } /* the stack is as high as the verifier noted */
@@ -1620,8 +1710,10 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
         uint32_t jz = taken_by(e, pc, end, &nots);
         if (jz) { /* its value is a JZ's at once: the two are one stencil, and the NOTs between have no code */
             if (!note_jump(e, jz, m->code[jz].arg, serial, open, depth, end)) { e->failed = true; break; }
-            branch_on(e, pc, nots, m->code[jz].arg, label_to(open, depth, end, done, m->code[jz].arg));
-            pc = jz + 1;
+            uint32_t body = set_aside(e, jz + 1, m->code[jz].arg, &far);
+            branch_on(e, pc, nots, m->code[jz].arg, label_to(open, depth, end, done, m->code[jz].arg), body);
+            if (body) noted(e, &e->asides[e->aside_count - 1], e->aside_count - 1);
+            pc = body ? m->code[jz].arg : jz + 1; /* (its body set aside: what follows the body is run into from here) */
             continue;
         }
         switch (op->op) {
@@ -1631,9 +1723,12 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
             uint8_t condition = (uint8_t)in_register(e, e->height - 1, true);
             e->stack[--e->height].where = IN_SLOT; /* (off the stack; its register its own until the branch) */
             if (!note_jump(e, pc, op->arg, serial, open, depth, end)) { e->failed = true; break; }
-            branch_by(e, zero, 1, &condition, NULL, op->arg, label_to(open, depth, end, done, op->arg), pc);
+            uint32_t body = set_aside(e, pc + 1, op->arg, &far);
+            if (body) place(e, zero[0], &condition, NULL, body, pc); /* (to its body set aside, where the JZ would run into it) */
+            else branch_by(e, zero, 1, &condition, NULL, op->arg, label_to(open, depth, end, done, op->arg), pc);
             release(e);
             e->used_d &= (uint16_t)~(1u << condition);
+            if (body) noted(e, &e->asides[e->aside_count - 1], e->aside_count - 1), next = op->arg;
             break;
         }
         case PURE_OP_JMP: {
@@ -1717,7 +1812,7 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
                 for (unsigned slot = rise; slot < from; ++slot) free_value(e, &e->stack[slot]);
                 memmove(&e->stack[rise], &e->stack[from], results * sizeof(*e->stack));
                 e->height = rise + results;
-                if (pc + 1 == end && !shape_at(e, ret)) { /* the one way to the end: the stack as it is, but that the body's locals' registers are let go there */
+                if (pc + 1 == end && !aside && e->aside_count == first_aside && !shape_at(e, ret)) { /* the one way to the end: the stack as it is, but that the body's locals' registers are let go there */
                     for (unsigned slot = rise; slot < e->height; ++slot) {
                         Value *v = &e->stack[slot];
                         if (v->where == IN_OP) ripen(e, v, -1);
@@ -1727,7 +1822,7 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
                 }
                 const Shape *other = depart(e, ret, false);
                 if (other) conform(e, other);
-                if (pc + 1 != end) branch(e, B, ret), apart = true;
+                if (pc + 1 != end || aside) branch(e, B, ret), apart = true;
                 break;
             }
             if (!function) { e->failed = true; break; }
@@ -1747,7 +1842,12 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
         }
         pc = next;
     }
-    if (written) { /* the body's end: the stack as its returns left it (their shape, where they came with a value) */
+    if (aside) { /* (it left by its RETURN: nothing runs on from it) */
+    } else if (written) { /* the body's end: the stack as its returns left it (their shape, where they came with a value) */
+        if (e->aside_count > first_aside) { /* the bodies set aside, the way that ran through the others going over them */
+            if (!apart) branch(e, B, ret), apart = true;
+            put_asides(e, first_aside, how, rise, ret);
+        }
         Shape *met = shape_at(e, ret);
         if (met) arrive_as(e, met);
         else if (apart) arrive(e, 0), e->synced = synced; /* (each came with no value: none is under the body either) */
@@ -1757,6 +1857,7 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
         bind(e, done);
         put(e, movz_w(0, STEP_NEXT));
         branch(e, B, e->leave);
+        put_asides(e, first_aside, how, 0, 0);
         put_exits(e, false);
         put_slows(e);
         put_constants(e);
@@ -1930,7 +2031,7 @@ struct PureJit *pure_emit_make(const PureModule *m) {
             ok = false;
     } else
         ok = false;
-    if (e) free(e->words), free(e->labels), free(e->fixes), free(e->jumps), free(e->exits), free(e->constants), free(e->slows), free(e->shapes), free(e->open), free(e->where), free(e->sites), free(e->joins), free(e->kepts), free(e->inner), free(e->called);
+    if (e) free(e->words), free(e->labels), free(e->fixes), free(e->jumps), free(e->exits), free(e->constants), free(e->slows), free(e->shapes), free(e->asides), free(e->set), free(e->open), free(e->where), free(e->sites), free(e->joins), free(e->kepts), free(e->inner), free(e->called);
     free(e), free(entries);
     if (!ok) {
         pure_jit_free(jit);

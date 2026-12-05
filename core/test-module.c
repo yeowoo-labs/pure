@@ -10398,8 +10398,66 @@ static double c_ahead(double c, int deep) { /* a[0] .. a[7] = 1 .. 8, as far as 
     return c > 7 ? s + (deep ? c_ahead(c, deep - 1) : c_zeron(c)) : s;
 }
 
-enum { CALLS_DEEP_CASE = 25, CALLS_STATEMENTS = 12, CALLS_NEST3 = 10, CALLS_LONG = 11, CALLS_FAR = 12, CALLS_FAR_STATES = 4100 };
+/* And the functions whose bodies are set aside (a body its way leaves the function by). */
+static int64_t c_early(int64_t a) { return a < 3 ? a + 1 : a * 2; }
+static int64_t c_rank(int64_t a) {
+    for (int k = 1; k <= 10; ++k)
+        if (a < k) return k * 11;
+    return a;
+}
+static int64_t c_gate(int64_t a, bool p) { return p ? a + 1 : a != 7 ? a * 2 : -7; }
+static double c_nums(double x, double y) { return x > 0 && y > 0 ? x * y : !(x < y) ? x - y : -1; }
+static int64_t c_safe(int64_t a, int64_t b) { return a < 0 ? c_quot(a, b) : a + b; } /* (a 10 at most: past it the sum is over an i64's end) */
+static int64_t c_deepret(int64_t a) { return a < 5 ? a + 1 : a * 3 + 7; }
+static int64_t c_mixr(int64_t a, int64_t b) {
+    int64_t v = a > b ? a : b;
+    return a < 0 ? -1 : b == 9 ? v * 2 : v + 1;
+}
+static int64_t c_nested(int64_t a) { return a < 5 ? 1 : a; }
+static int64_t c_into(int64_t a) { return a >= 0 ? 2 : a < -5 ? 3 : 30; }
+static int64_t c_find(int64_t k) {
+    int64_t acc = 0;
+    for (int64_t i = 0; i < 100; ++i) {
+        acc += i;
+        if (acc > k) {
+            int64_t sum = k + i + acc;
+            for (int64_t j = 1; j <= 12; ++j) sum += acc / j;
+            return sum;
+        }
+    }
+    return -1;
+}
+static int64_t c_kept(int64_t k) {
+    int64_t acc = 0;
+    for (int64_t i = 0; i < 100; ++i) {
+        acc += i;
+        if (acc > k) return acc * 2 + i;
+    }
+    return -1;
+}
+static double c_findn(double x) {
+    double s = 0;
+    for (int i = 0; i < 100; ++i) {
+        s += 1.5;
+        if (s > x) return 7 * s + 21 + x + i; /* ((s + 1) + ... + (s + 6)) + x + i + s */
+    }
+    return -1;
+}
+static double c_numr(double x, double y) { return y > 4 ? x * 3 + y * 2 : x * 3 - y; }
+static int64_t c_scan(int64_t k) {
+    for (int64_t i = 0; i < 10; ++i)
+        if (i == k) {
+            int64_t s = 0;
+            for (int64_t j = 0; j < i; ++j) s += j;
+            return s + 100;
+        }
+    return -1;
+}
+
+enum { CALLS_DEEP_CASE = 25, CALLS_STATEMENTS = 12, CALLS_NEST3 = 10, CALLS_LONG = 11, CALLS_FAR = 12, CALLS_LATE = 13, CALLS_ASIDE = 14, CALLS_EARLY = 15, CALLS_RANK = 16,
+       CALLS_ASIDE_CASES = 10, CALLS_FAR_STATES = 4100, CALLS_LATE_SUMS = 870, CALLS_LATE_FIRST = 690 };
 static uint32_t calls_divide, calls_overflow, calls_sum, calls_deep_a, calls_deep_b, calls_deep_r, calls_dead;
+static uint32_t calls_fib_first, calls_late, calls_aside_divide[2], calls_aside_overflow[2], calls_ret_first, calls_ret_second;
 static unsigned calls_rec, calls_ha, calls_hb, calls_tall, calls_nest3, calls_wide[2], calls_long[2], calls_nest3_total, calls_first_statement, calls_statement_fns[CALLS_STATEMENTS];
 
 #define P(...) (calls_code[calls_count++] = (O){__VA_ARGS__})
@@ -10431,7 +10489,7 @@ static unsigned calls_rec, calls_ha, calls_hb, calls_tall, calls_nest3, calls_wi
  * handler that is `x = f(x)` so many times over, f the statement'th of calls_statement_fns (the code's length a time). */
 static unsigned calls_build(int statement, unsigned times) {
     enum { NUMBER = 0, BOOL = 2, INT = FN_I64, SHL = PURE_BITS_LEFT, XOR_ = PURE_BITS_XOR, AND_ = PURE_BITS_AND, WHOLE = PURE_LOOP_INTEGER };
-    unsigned at, other, opened, chain[5], ats[8];
+    unsigned at, other, opened, within, chain[5], ats[8];
     int64_t acc;
     double s;
     calls_count = calls_cases = calls_fn_count = calls_site_count = 0;
@@ -10452,6 +10510,219 @@ static unsigned calls_build(int statement, unsigned times) {
         BEGIN();
         NUM(2), INL(setn), NUM(3), OWN(setf), INL(near), OWN(far), P(ADD, 0, 0), P(ST, 0, 0);
         END();
+        return calls_count;
+    }
+    if (statement == CALLS_LATE) { /* lng(a): if a < 0 { return a }; t = a + 65,537 + 65,537 ..., CALLS_LATE_FIRST times; if t == 9 { return 2 }; t = t + 65,537 ...,
+                                    * to CALLS_LATE_SUMS times; if t == 7 { return 1 }; if t > 2^40 { return lng(t - 2^41) }; t. A sum is 5 words of code: fewer than
+                                    * ASIDE_FAR words lie between the first body's branch and the second's (words 87 and 3,545 of the module's code as it is made
+                                    * today), more between the first's and the call at lng's end (its return comes back to word 6,944: the sums' 818 exits are
+                                    * written on the way, 3 words each), and fewer between the second's and that call */
+        unsigned lng = calls_fn(1, 1, INT, INT, 0, 0);
+        LS(0), LL(0), PI(0), P(ICMP, PURE_LESS, 0), IF(), LL(0), P(RET, lng, 0), FI(), LL(0);
+        for (int k = 0; k < CALLS_LATE_FIRST; ++k) PI(65537), P(IADD, 0, 0);
+        LS(1), LL(1), PI(9), P(ICMP, PURE_EQUAL, 0), IF(), PI(2), P(RET, lng, 0), FI(), LL(1);
+        for (int k = CALLS_LATE_FIRST; k < CALLS_LATE_SUMS; ++k) PI(65537), P(IADD, 0, 0);
+        LS(1), LL(1), PI(7), P(ICMP, PURE_EQUAL, 0), IF(), PI(1), P(RET, lng, 0), FI();
+        LL(1), PI(INT64_C(1) << 40), P(ICMP, PURE_GREATER, 0), IF(), LL(1), PI(INT64_C(1) << 41), P(ISUB, 0, 0), calls_late = calls_count, P(CALL, lng, 0), P(RET, lng, 0), FI();
+        LL(1), P(RET, lng, 0);
+        calls_fn_end();
+        /* kept(k): acc = 0; for i in 0 .. 100 { acc = acc + i; if acc > k { t = acc * 2; return t + i } }; -1 (the loop
+         * keeps acc, i and t in registers: in the body set aside too, where t's product is made in t's register) */
+        unsigned kept = calls_fn(1, 1, INT, INT, 0, 0);
+        LS(0), PI(0), LS(2), PI(0), PI(100), LOOP(1, WHOLE), LL(2), LL(1), P(IADD, 0, 0), LS(2), LL(2), LL(0), P(ICMP, PURE_GREATER, 0), IF();
+        LL(2), PI(2), P(IMUL, 0, 0), LS(3), LL(3), LL(1), P(IADD, 0, 0), P(RET, kept, 0), FI(), CLOSE();
+        PI(-1), P(RET, kept, 0);
+        calls_fn_end();
+        BEGIN();
+        PI(5), P(CALL, lng, 0), PI(-3), P(CALL, lng, 0), P(IADD, 0, 0), PI(50), P(CALL, kept, 0), P(IADD, 0, 0), P(ST, CALLS_I, 0);
+        END();
+        return calls_count;
+    }
+    if (statement == CALLS_ASIDE || statement == CALLS_EARLY || statement == CALLS_RANK) { /* The bodies set aside, in a module of their own: a module has 64 functions */
+        unsigned fib = calls_fn(1, 1, INT, INT, 0, 0);
+        LS(0), LL(0), PI(2), P(ICMP, PURE_LESS, 0), IF(), LL(0), P(RET, fib, 0), FI();
+        LL(0), PI(1), P(ISUB, 0, 0), OWN(fib), LL(0), PI(2), P(ISUB, 0, 0), OWN(fib), P(IADD, 0, 0), P(RET, fib, 0);
+        calls_fn_end();
+        /* The functions with a body its way leaves the function by: such a body's code is set aside, after its function's
+         * other code. Each twice: as it is (its calls written in), and reading a list's count first, which no body written
+         * in may do, so that its calls go to its own code. */
+        unsigned early[2], rank[2], gate[2], nums[2], mark[2], safe[2], deepret[2], mixr[2], nested[2], into[2], numr[2];
+        for (int own = 0; own < 2; ++own) {
+#define NEVER() (own ? (void)(P(LC, CALLS_ROWS, 0), NS(5)) : (void)0)
+            /* early(a): if a < 3 { return a + 1 }; a * 2 */
+            early[own] = calls_fn(1, 1, INT, INT, 0, 0);
+            NEVER(), LS(0), LL(0), PI(3), P(ICMP, PURE_LESS, 0), IF(), LL(0), PI(1), P(IADD, 0, 0), P(RET, early[own], 0), FI(), LL(0), PI(2), P(IMUL, 0, 0), P(RET, early[own], 0);
+            calls_fn_end();
+            /* rank(a): if a < 1 { return 11 }; if a < 2 { return 22 }; ... if a < 10 { return 110 }; a (ten bodies wait at once) */
+            rank[own] = calls_fn(1, 1, INT, INT, 0, 0);
+            NEVER(), LS(0);
+            for (int k = 1; k <= 10; ++k) LL(0), PI(k), P(ICMP, PURE_LESS, 0), IF(), PI(k * 11), P(RET, rank[own], 0), FI();
+            LL(0), P(RET, rank[own], 0);
+            calls_fn_end();
+            /* gate(a, p): if p { return a + 1 }; if not (a == 7) { return a * 2 }; -7 (a JZ of a bool as it is, and one through a NOT) */
+            gate[own] = calls_fn(2, 1, INT, BOOL, INT, 0);
+            NEVER(), BS(1), LS(0), BL(1), IF(), LL(0), PI(1), P(IADD, 0, 0), P(RET, gate[own], 0), FI();
+            LL(0), PI(7), P(ICMP, PURE_EQUAL, 0), P(PURE_OP_NOT, 0, 0), IF(), LL(0), PI(2), P(IMUL, 0, 0), P(RET, gate[own], 0), FI(), PI(-7), P(RET, gate[own], 0);
+            calls_fn_end();
+            /* nums(x, y): if x > 0 and y > 0 { return x * y }; if not (x < y) { return x - y }; -1 (numbers; an AND's JZ) */
+            nums[own] = calls_fn(2, 1, NUMBER, NUMBER, NUMBER, 0);
+            NEVER(), NS(1), NS(0), NL(0), NUM(0), P(PURE_OP_GT, 0, 0), NL(1), NUM(0), P(PURE_OP_GT, 0, 0), P(PURE_OP_AND, 0, 0), IF(), NL(0), NL(1), P(MUL, 0, 0), P(RET, nums[own], 0), FI();
+            NL(0), NL(1), P(PURE_OP_LT, 0, 0), P(PURE_OP_NOT, 0, 0), IF(), NL(0), NL(1), P(PURE_OP_SUB, 0, 0), P(RET, nums[own], 0), FI(), NUM(-1), P(RET, nums[own], 0);
+            calls_fn_end();
+            /* mark(a): if a < 0 { m = 1; return }; if a > 8 { m = m + 2; return }; n = a (no result: its returns come to its
+             * end with nothing, the first body's over the second) */
+            mark[own] = calls_fn(1, 0, INT, 0, 0, 0);
+            NEVER(), LS(0), LL(0), PI(0), P(ICMP, PURE_LESS, 0), IF(), NUM(1), P(ST, CALLS_M, 0), P(RET, mark[own], 0), FI();
+            LL(0), PI(8), P(ICMP, PURE_GREATER, 0), IF(), P(L, CALLS_M, 0), NUM(2), P(ADD, 0, 0), P(ST, CALLS_M, 0), P(RET, mark[own], 0), FI();
+            LL(0), P(NFROM, 0, 0), P(ST, CALLS_N, 0), P(RET, mark[own], 0);
+            calls_fn_end();
+            /* safe(a, b): if a < 0 { return a / b }; if a > 10 { return a + the greatest i64 }; a + b (a fault within a body set aside) */
+            safe[own] = calls_fn(2, 1, INT, INT, INT, 0);
+            NEVER(), LS(1), LS(0), LL(0), PI(0), P(ICMP, PURE_LESS, 0), IF(), LL(0), LL(1), calls_aside_divide[own] = calls_count, P(IDIV, 0, 0), P(RET, safe[own], 0), FI();
+            LL(0), PI(10), P(ICMP, PURE_GREATER, 0), IF(), LL(0), PI(INT64_MAX), calls_aside_overflow[own] = calls_count, P(IADD, 0, 0), P(RET, safe[own], 0), FI();
+            LL(0), LL(1), P(IADD, 0, 0), P(RET, safe[own], 0);
+            calls_fn_end();
+            /* deepret(a): a * 3 on the stack; if a < 5 { return a + 1 }; that + 7 (a value under the JZ, left under the body's result) */
+            deepret[own] = calls_fn(1, 1, INT, INT, 0, 0);
+            NEVER(), LS(0), LL(0), PI(3), P(IMUL, 0, 0), LL(0), PI(5), P(ICMP, PURE_LESS, 0), IF(), LL(0), PI(1), P(IADD, 0, 0), P(RET, deepret[own], 0), FI(), PI(7), P(IADD, 0, 0), P(RET, deepret[own], 0);
+            calls_fn_end();
+            /* mixr(a, b): if a < 0 { return -1 }; v = a > b ? a : b on the stack; if b == 9 { return v * 2 }; v + 1 (a place two
+             * ways meet with a value while a body waits, and a body whose branch finds that value in the place's register) */
+            mixr[own] = calls_fn(2, 1, INT, INT, INT, 0);
+            NEVER(), LS(1), LS(0), LL(0), PI(0), P(ICMP, PURE_LESS, 0), IF(), PI(-1), P(RET, mixr[own], 0), FI();
+            LL(0), LL(1), P(ICMP, PURE_GREATER, 0), IF(), LL(0), other = calls_count, P(JMP, 0, 0), FI(), LL(1);
+            calls_code[other].arg = calls_count, LL(1), PI(9), P(ICMP, PURE_EQUAL, 0), IF(), PI(2), P(IMUL, 0, 0), P(RET, mixr[own], 0), FI(), PI(1), P(IADD, 0, 0), P(RET, mixr[own], 0);
+            calls_fn_end();
+            /* nested(a): if a < 10 { if a < 5 { return 1 } }; a (the outer body ends in the inner's return and has a branch
+             * that goes past it: it stays where it is, and the inner one is set aside) */
+            nested[own] = calls_fn(1, 1, INT, INT, 0, 0);
+            NEVER(), LS(0), LL(0), PI(10), P(ICMP, PURE_LESS, 0), other = calls_count, P(JZ, 0, 0), LL(0), PI(5), P(ICMP, PURE_LESS, 0), IF(), PI(1), P(RET, nested[own], 0), FI();
+            calls_code[other].arg = calls_count, LL(0), P(RET, nested[own], 0);
+            calls_fn_end();
+            /* into(a): if not (a < 0) goto M; if a < -5 { t = 1; M: return t + 2 }; 30 (a way from before comes into the
+             * body: it stays where it is) */
+            into[own] = calls_fn(1, 1, INT, INT, 0, 0);
+            NEVER(), LS(0), LL(0), PI(0), P(ICMP, PURE_LESS, 0), other = calls_count, P(JZ, 0, 0), LL(0), PI(-5), P(ICMP, PURE_LESS, 0), IF(), PI(1), LS(1);
+            calls_code[other].arg = calls_count, LL(1), PI(2), P(IADD, 0, 0), P(RET, into[own], 0), FI(), PI(30), P(RET, into[own], 0);
+            calls_fn_end();
+            /* numr(x, y): x * 3 on the stack; if y > 4 { return that + y * 2 }; that - y (a number under the JZ that the body
+             * takes: its register is no one else's while the body's code is made) */
+            numr[own] = calls_fn(2, 1, NUMBER, NUMBER, NUMBER, 0);
+            NEVER(), NS(1), NS(0), NL(0), NUM(3), P(MUL, 0, 0), NL(1), NUM(4), P(PURE_OP_GT, 0, 0), IF(), NL(1), NUM(2), P(MUL, 0, 0), P(ADD, 0, 0), P(RET, numr[own], 0), FI();
+            NL(1), P(PURE_OP_SUB, 0, 0), P(RET, numr[own], 0);
+            calls_fn_end();
+#undef NEVER
+        }
+        /* find(k): acc = 0; for i in 0 .. 100 { acc = acc + i; if acc > k { return acc / 1 + acc / 2 + ... + acc / 12 + k + i + acc } }; -1 (in its own code: the
+         * body is set aside from within a loop that keeps its locals in registers, and reads them there).
+         * tail(a): if a > 1000 { t = a; u = a; return tail(t - u) }; t * 1000 + u + a (its code is made next after find's:
+         * t and u are 0, read where nothing wrote them, and their numbers are those find's loop kept) */
+        unsigned find = calls_fn(1, 1, INT, INT, 0, 0);
+        LS(0), PI(0), LS(2), PI(0), PI(100), LOOP(1, WHOLE), LL(2), LL(1), P(IADD, 0, 0), LS(2), LL(2), LL(0), P(ICMP, PURE_GREATER, 0), IF();
+        for (int j = 1; j <= 12; ++j) LL(2), PI(j), P(IDIV, 0, 0); /* (twelve quotients on the stack at once: one more than the registers left to values beside the loop's three) */
+        for (int j = 1; j < 12; ++j) P(IADD, 0, 0);
+        LL(0), P(IADD, 0, 0), LL(1), P(IADD, 0, 0), LL(2), P(IADD, 0, 0), P(RET, find, 0), FI(), CLOSE();
+        PI(-1), P(RET, find, 0);
+        calls_fn_end();
+        /* findn(x): s = 0; for i in 0 .. 100 { s = s + 1.5; if s > x { return (s + 1) + ... + (s + 6) + x + i + s } }; -1 (the
+         * same of numbers, six sums at once: what the body makes on the way is in no register the loop keeps a local in) */
+        unsigned findn = calls_fn(1, 1, NUMBER, NUMBER, 0, 0);
+        NS(0), NUM(0), NS(2), NUM(0), NUM(100), LOOP(1, 0), NL(2), NUM(1.5), P(ADD, 0, 0), NS(2), NL(2), NL(0), P(PURE_OP_GT, 0, 0), IF();
+        for (int j = 1; j <= 6; ++j) NL(2), NUM(j), P(ADD, 0, 0);
+        for (int j = 1; j < 6; ++j) P(ADD, 0, 0);
+        NL(0), P(ADD, 0, 0), NL(1), P(ADD, 0, 0), NL(2), P(ADD, 0, 0), P(RET, findn, 0), FI(), CLOSE();
+        NUM(-1), P(RET, findn, 0);
+        calls_fn_end();
+        unsigned tail = calls_fn(1, 1, INT, INT, 0, 0);
+        LS(0), LL(0), PI(1000), P(ICMP, PURE_GREATER, 0), IF(), LL(0), LS(1), LL(0), LS(2), LL(1), LL(2), P(ISUB, 0, 0), OWN(tail), P(RET, tail, 0), FI();
+        LL(1), PI(1000), P(IMUL, 0, 0), LL(2), P(IADD, 0, 0), LL(0), P(IADD, 0, 0), P(RET, tail, 0);
+        calls_fn_end();
+        /* scan(k): for i in 0 .. 10 { if i == k { s = 0; for j in 0 .. i { s = s + j }; return s + 100 } }; -1 (a body with a
+         * loop within stays where it is: its loop is the frame's second, and is counted there) */
+        unsigned scan = calls_fn(1, 1, INT, INT, 0, 0);
+        LS(0), PI(0), PI(10), LOOP(1, WHOLE), LL(1), LL(0), P(ICMP, PURE_EQUAL, 0), IF(), PI(0), LS(2), PI(0), LL(1);
+        within = calls_count, P(PURE_OP_LOOP, 3 | WHOLE, 0), LL(2), LL(3), P(IADD, 0, 0), LS(2), calls_code[within].arg |= (calls_count - within - 1) << 16;
+        LL(2), PI(100), P(IADD, 0, 0), P(RET, scan, 0), FI(), CLOSE();
+        PI(-1), P(RET, scan, 0);
+        calls_fn_end();
+        /* callret(a): 3 on the stack; if a < 0 { return fib(that) }; that + fib(a) (a body with a call within, here its
+         * first instruction, stays where it is: the place its call comes back to is before the one after it) */
+        unsigned callret = calls_fn(1, 1, INT, INT, 0, 0);
+        LS(0), PI(3), LL(0), PI(0), P(ICMP, PURE_LESS, 0), IF(), calls_ret_first = calls_count, OWN(fib), P(RET, callret, 0), FI();
+        LL(0), calls_ret_second = calls_count, OWN(fib), P(IADD, 0, 0), P(RET, callret, 0);
+        calls_fn_end();
+        /* walk(k): for i in 0 .. 3 { if i == k { s = 0; for row in rows { s = s + row.v }; return s + i } }; -1 (a body with
+         * a walk within, set aside from inside a loop: the walk's rounds are steps) */
+        unsigned walk = calls_fn(1, 1, INT, NUMBER, 0, 0);
+        LS(0), PI(0), PI(3), LOOP(1, WHOLE), LL(1), LL(0), P(ICMP, PURE_EQUAL, 0), IF(), NUM(0), NS(2);
+        within = calls_count, P(PURE_OP_EACH, WALKING(CALLS_ROWS, 0), 0), NL(2), P(ROW, CALLS_ROWS, 0), P(IG, ITEM(CALLS_ROWS, 0), 0), P(ADD, 0, 0), NS(2);
+        calls_code[within].arg |= (calls_count - within - 1) << 16;
+        NL(2), LL(1), P(NFROM, 0, 0), P(ADD, 0, 0), P(RET, walk, 0), FI(), CLOSE();
+        NUM(-1), P(RET, walk, 0);
+        calls_fn_end();
+        if (statement != CALLS_ASIDE) { /* `x = early(x)` or `x = rank(x)` so many times over */
+            BEGIN();
+            PI(5), LS(1);
+            calls_first_statement = calls_count;
+            for (unsigned t = 0; t < times; ++t) LL(1), P(CALL, (statement == CALLS_EARLY ? early : rank)[0], 0), LS(1);
+            LL(1), P(ST, CALLS_I, 0);
+            END();
+            return calls_count;
+        }
+        /* 0 and 1 the bodies set aside, in bodies written in and in the functions' own code: each function's every way, in
+         * a loop (which keeps its locals where the calls are written in), a value waiting under each call; and the numbers' */
+        for (int own = 0; own < 2; ++own) {
+#define F(f) calls_call((f)[own], own)
+            BEGIN();
+            PI(0), LS(1), PI(-6), PI(11), LOOP(0, WHOLE), LL(1), PI(3), BIT(SHL), LL(0), F(early), LL(0), F(rank), P(IADD, 0, 0), LL(0), F(deepret), P(IADD, 0, 0);
+            LL(0), FLAG(1), F(gate), P(IADD, 0, 0), LL(0), FLAG(0), F(gate), P(IADD, 0, 0), LL(0), PI(9), F(mixr), P(IADD, 0, 0), LL(0), PI(4), F(mixr), P(IADD, 0, 0);
+            LL(0), PI(4), F(safe), P(IADD, 0, 0), LL(0), F(nested), P(IADD, 0, 0), LL(0), F(into), P(IADD, 0, 0), BIT(XOR_), LS(1), LL(0), F(mark), CLOSE();
+            LL(1), P(ST, CALLS_I, 0);
+            P(L, CALLS_N, 0), P(L, CALLS_M, 0), P(ADD, 0, 0), NUM(2), NUM(3), F(nums), P(ADD, 0, 0), NUM(5), NUM(-1), F(nums), P(ADD, 0, 0), NUM(-2), NUM(3), F(nums), P(ADD, 0, 0);
+            NUM(3), NUM(3), F(nums), NUM(100), P(MUL, 0, 0), P(ADD, 0, 0), NUM(1.5), NUM(6), F(numr), P(ADD, 0, 0), NUM(2.5), NUM(1), F(numr), P(ADD, 0, 0), P(ST, CALLS_N, 0);
+            acc = 0;
+            for (int64_t a = -6; a < 11; ++a)
+                acc = (int64_t)((uint64_t)acc << 3) ^ (c_early(a) + c_rank(a) + c_deepret(a) + c_gate(a, true) + c_gate(a, false) + c_mixr(a, 9) + c_mixr(a, 4) + c_safe(a, 4) + c_nested(a) + c_into(a));
+            WANT_I(acc), WANT_N(8 + 5 + c_nums(2, 3) + c_nums(5, -1) + c_nums(-2, 3) + c_nums(3, 3) * 100 + c_numr(1.5, 6) + c_numr(2.5, 1)), WANT_M(5); /* (mark: n the last a of 0 to 8, m 1 and 2 twice) */
+            END();
+#undef F
+        }
+        /* 2 a body set aside from within a loop that keeps its locals, and the code made after it; a body with a loop within
+         * and one with a call within, which stay where they are */
+        BEGIN();
+        PI(50), OWN(find), PI(7), OWN(tail), P(IADD, 0, 0), PI(100000), OWN(find), P(IADD, 0, 0), PI(2000), OWN(tail), P(IADD, 0, 0), PI(4), OWN(scan), P(IADD, 0, 0);
+        PI(20), OWN(scan), P(IADD, 0, 0), PI(-5), OWN(callret), P(IADD, 0, 0), PI(6), OWN(callret), P(IADD, 0, 0), P(ST, CALLS_I, 0), NUM(40), OWN(findn), NUM(1000), OWN(findn), P(ADD, 0, 0), P(ST, CALLS_N, 0);
+        WANT_I(c_find(50) + 7 + c_find(100000) + 0 + c_scan(4) + c_scan(20) + c_fib(3) + 3 + c_fib(6)), WANT_N(c_findn(40) + c_findn(1000));
+        END();
+        /* 3 to 6 a fault within a body set aside, at the body's instruction: a division by 0 and an overflow, in a body
+         * written in and in the function's own code */
+        for (int own = 0; own < 2; ++own) {
+            BEGIN();
+            PI(-6), LS(1), LL(1), PI(0), calls_call(safe[own], own), P(ST, CALLS_I, 0);
+            WANT_FAULT(PURE_FAULT_DIVIDE, calls_aside_divide[own]);
+            END();
+            BEGIN();
+            PI(11), PI(1), calls_call(safe[own], own), P(ST, CALLS_I, 0);
+            WANT_FAULT(PURE_FAULT_OVERFLOW, calls_aside_overflow[own]);
+            END();
+        }
+        /* 7 and 8 each once, under no loop: what a work budget of a few hundred lets through */
+        for (int own = 0; own < 2; ++own) {
+#define F(f) calls_call((f)[own], own)
+            BEGIN();
+            PI(1), F(early), PI(5), F(early), P(IADD, 0, 0), PI(3), F(rank), P(IADD, 0, 0), PI(20), F(rank), P(IADD, 0, 0), PI(2), FLAG(1), F(gate), P(IADD, 0, 0);
+            PI(7), FLAG(0), F(gate), P(IADD, 0, 0), PI(2), F(deepret), P(IADD, 0, 0), PI(8), F(deepret), P(IADD, 0, 0), PI(-4), PI(2), F(safe), P(IADD, 0, 0), PI(-2), F(mark);
+            P(ST, CALLS_I, 0), NUM(4), NUM(0.5), F(nums), P(ST, CALLS_N, 0);
+            WANT_I(c_early(1) + c_early(5) + c_rank(3) + c_rank(20) + c_gate(2, true) + c_gate(7, false) + c_deepret(2) + c_deepret(8) + c_safe(-4, 2)), WANT_N(2), WANT_M(1);
+            END();
+#undef F
+        }
+        /* 9 a body with a walk within: two rows more each time, and their sum */
+        BEGIN();
+        NUM(7), P(LA, CALLS_ROWS, 0), NUM(5), P(LA, CALLS_ROWS, 0), PI(2), OWN(walk), PI(9), OWN(walk), P(ADD, 0, 0), P(ST, CALLS_N, 0);
+        WANT_N(7 + 5 + 2 - 1);
+        END();
+        CHECK(calls_cases == CALLS_ASIDE_CASES && calls_count <= LEN(calls_code) && calls_fn_count <= CALLS_FNS && calls_site_count <= CALLS_SITES);
         return calls_count;
     }
     /* add3(a, b, c) = a + b + c: each local is the register its argument is in */
@@ -10503,7 +10774,7 @@ static unsigned calls_build(int statement, unsigned times) {
     /* fib(n) (it calls itself: never written in) */
     unsigned fib = calls_fn(1, 1, INT, INT, 0, 0);
     LS(0), LL(0), PI(2), P(ICMP, PURE_LESS, 0), IF(), LL(0), P(RET, fib, 0), FI();
-    LL(0), PI(1), P(ISUB, 0, 0), OWN(fib), LL(0), PI(2), P(ISUB, 0, 0), OWN(fib), P(IADD, 0, 0), P(RET, fib, 0);
+    LL(0), PI(1), P(ISUB, 0, 0), calls_fib_first = calls_count, OWN(fib), LL(0), PI(2), P(ISUB, 0, 0), OWN(fib), P(IADD, 0, 0), P(RET, fib, 0);
     calls_fn_end();
     /* bump(): n = n + 1; put(v): m = v (a state's 8 bytes; no result) */
     unsigned bump = calls_fn(0, 0, 0, 0, 0, 0);
@@ -10925,6 +11196,44 @@ static bool calls_same(const PureApp *a, const PureApp *b) {
            !memcmp(&a->values[CALLS_M], &b->values[CALLS_M], sizeof(a->values[CALLS_M]));
 }
 
+/* The first so many handlers, each on the emitted code and on the executor alone: the same result, fault and its place,
+ * work, growth, what is spent and states, and what is wanted of it; then the same under every work budget from 1 to
+ * 700 (a call's work is counted where the executor counts it: at the CALL, before any of the body). How many passed
+ * under a budget. */
+static unsigned calls_agree(PureApp *a, PureApp *b, uint32_t cases) {
+    for (uint32_t k = 0; k < cases; ++k) {
+        PureResult ra = press(a, k), rb = press(b, k);
+        bool right = calls_wanted[k].fault ? rb != PURE_OK && b->fault == calls_wanted[k].fault && b->fault_pc == calls_wanted[k].fault_pc : rb == PURE_OK;
+        right = right && (!calls_wanted[k].has_i || b->values[CALLS_I].i64 == calls_wanted[k].i) && (!calls_wanted[k].has_n || b->values[CALLS_N].num == calls_wanted[k].n) &&
+                (!calls_wanted[k].has_m || b->values[CALLS_M].num == calls_wanted[k].m);
+        if (ra != rb || !calls_same(a, b) || !right) {
+            fprintf(stderr, "emitted calls: case %u (instruction %u): result %d and %d, fault %d at %u and %d at %u (wanted %d at %u), work %llu and %llu, "
+                            "spent %lld and %lld, i %lld and %lld (wanted %lld), n %g and %g (wanted %g), m %g and %g (wanted %g)\n",
+                    (unsigned)k, (unsigned)calls_handlers[k].start, ra, rb, a->fault, (unsigned)a->fault_pc, b->fault, (unsigned)b->fault_pc,
+                    calls_wanted[k].fault, (unsigned)calls_wanted[k].fault_pc, (unsigned long long)a->work, (unsigned long long)b->work,
+                    (long long)a->spent, (long long)b->spent, (long long)a->values[CALLS_I].i64, (long long)b->values[CALLS_I].i64, (long long)calls_wanted[k].i,
+                    a->values[CALLS_N].num, b->values[CALLS_N].num, calls_wanted[k].n, a->values[CALLS_M].num, b->values[CALLS_M].num, calls_wanted[k].m);
+            abort();
+        }
+    }
+    unsigned passed = 0;
+    for (uint64_t budget = 1; budget <= 700; ++budget) {
+        pure_app_work(a, budget), pure_app_work(b, budget);
+        for (uint32_t k = 0; k < cases; ++k) {
+            PureResult ra = press(a, k), rb = press(b, k);
+            if (ra != rb || !calls_same(a, b)) {
+                fprintf(stderr, "emitted calls: case %u with %llu of work: result %d and %d, fault %d at %u and %d at %u, work %llu and %llu\n", (unsigned)k,
+                        (unsigned long long)budget, ra, rb, a->fault, (unsigned)a->fault_pc, b->fault, (unsigned)b->fault_pc, (unsigned long long)a->work,
+                        (unsigned long long)b->work);
+                abort();
+            }
+            passed += ra == PURE_OK;
+        }
+    }
+    pure_app_work(a, 0), pure_app_work(b, 0);
+    return passed;
+}
+
 static void emitted_calls(void) {
     enum { N = CALLS_N, M = CALLS_M, IV = CALLS_I, DEEP = CALLS_DEEP_CASE };
     static const S nums[] = {{"n", 0}, {"m", 0}};
@@ -10954,39 +11263,8 @@ static void emitted_calls(void) {
     CHECK(!made || !module_a.jit->sites[calls_dead + 1]); /* (a function no call goes to has no code) */
     PureApp a, b;
     CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
-    for (uint32_t k = 0; k < DEEP; ++k) {
-        PureResult ra = press(&a, k), rb = press(&b, k);
-        bool right = calls_wanted[k].fault ? rb != PURE_OK && b.fault == calls_wanted[k].fault && b.fault_pc == calls_wanted[k].fault_pc : rb == PURE_OK;
-        right = right && (!calls_wanted[k].has_i || b.values[IV].i64 == calls_wanted[k].i) && (!calls_wanted[k].has_n || b.values[N].num == calls_wanted[k].n) &&
-                (!calls_wanted[k].has_m || b.values[M].num == calls_wanted[k].m);
-        if (ra != rb || !calls_same(&a, &b) || !right) {
-            fprintf(stderr, "emitted calls: case %u (instruction %u): result %d and %d, fault %d at %u and %d at %u (wanted %d at %u), work %llu and %llu, "
-                            "spent %lld and %lld, i %lld and %lld (wanted %lld), n %g and %g (wanted %g), m %g and %g (wanted %g)\n",
-                    (unsigned)k, (unsigned)calls_handlers[k].start, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc,
-                    calls_wanted[k].fault, (unsigned)calls_wanted[k].fault_pc, (unsigned long long)a.work, (unsigned long long)b.work,
-                    (long long)a.spent, (long long)b.spent, (long long)a.values[IV].i64, (long long)b.values[IV].i64, (long long)calls_wanted[k].i,
-                    a.values[N].num, b.values[N].num, calls_wanted[k].n, a.values[M].num, b.values[M].num, calls_wanted[k].m);
-            abort();
-        }
-    }
-    /* Under every work budget: the same result, fault, place, work and states (a call's work is counted where the
-     * executor counts it: at the CALL, before any of the body). */
-    unsigned passed = 0;
-    for (uint64_t budget = 1; budget <= 700; ++budget) {
-        pure_app_work(&a, budget), pure_app_work(&b, budget);
-        for (uint32_t k = 0; k < DEEP; ++k) {
-            PureResult ra = press(&a, k), rb = press(&b, k);
-            if (ra != rb || !calls_same(&a, &b)) {
-                fprintf(stderr, "emitted calls: case %u with %llu of work: result %d and %d, fault %d at %u and %d at %u, work %llu and %llu\n", (unsigned)k,
-                        (unsigned long long)budget, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc, (unsigned long long)a.work,
-                        (unsigned long long)b.work);
-                abort();
-            }
-            passed += ra == PURE_OK;
-        }
-    }
+    unsigned passed = calls_agree(&a, &b, DEEP);
     CHECK(passed > 700 && passed < 700 * (DEEP - 4));
-    pure_app_work(&a, 0), pure_app_work(&b, 0);
     /* What a frame would count, held at the CALL as the executor's call holds it. rec opens frames until the event's
      * room is spent, and where it faults is by what is left of the room then: less than ha's frame counts, at the call
      * of ha (written in); less than ha's and hb's together, at the call of hb within ha's body; else at rec's own call. */
@@ -11014,6 +11292,24 @@ static void emitted_calls(void) {
     pure_app_stop(&b);
     pure_module_release(&module_b);
     pure_module_release(&module_a);
+    /* The bodies set aside: their module's cases the same way. A body with a call within is where it was: the place its
+     * call comes back to is before the one the call after it has. */
+    spec.no = calls_build(CALLS_ASIDE, 0), spec.ni = spec.nh = calls_cases;
+    unsigned aside_calls = calls_site_count;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load_functions(spec, calls_fns, calls_fn_count, &module_a) != PURE_OK) { fprintf(stderr, "emitted calls: the bodies set aside: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load_functions(spec, calls_fns, calls_fn_count, &module_b) == PURE_OK && !module_b.jit && (module_a.jit != NULL) == made);
+    CHECK(!made || !calls_misplaced(&module_a));
+    CHECK(!made || module_a.jit->sites[calls_ret_first + 1] < module_a.jit->sites[calls_ret_second + 1]);
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    passed = calls_agree(&a, &b, CALLS_ASIDE_CASES);
+    if (passed < 700 || passed >= 700 * (CALLS_ASIDE_CASES - 4)) { fprintf(stderr, "emitted calls: the bodies set aside: %u passed under a work budget\n", passed); abort(); }
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_b);
+    pure_module_release(&module_a);
     /* What it is for, counted in the code's length: `x = f(x)` written five times over is four times a statement's words
      * longer. Written in (ident): the local's read; the work counted, 6; what the frame would count held, 5; the body, a
      * move; the local's write; and out of the way the two faults' exits, 3 and 6. bits' body is 5 and an exit; four
@@ -11025,13 +11321,14 @@ static void emitted_calls(void) {
     enum { OWN_WORDS = 14 };
 #endif
     static const struct { unsigned words; bool own; } statements[] = {{23, false},  {30, false},       {30, false},       {32, false},      {120, false},
-                                                                      {OWN_WORDS, true}, {OWN_WORDS, true}, {OWN_WORDS, true}, {58, false}, {35, false}};
+                                                                      {OWN_WORDS, true}, {OWN_WORDS, true}, {OWN_WORDS, true}, {58, false}, {35, false},
+                                                                      {40, false}, {64, false}}; /* (early and rank: with the one jump over the bodies set aside) */
     setenv("PURE_EMIT", "1", 1);
     unsetenv("PURE_JIT");
     for (int f = 0; made && f < (int)LEN(statements); ++f) {
         size_t bytes[2];
         for (unsigned times = 1; times <= 5; times += 4) {
-            spec.no = calls_build(f, times), spec.ni = spec.nh = 1;
+            spec.no = calls_build(f < CALLS_NEST3 ? f : CALLS_EARLY + f - CALLS_NEST3, times), spec.ni = spec.nh = 1;
             if (load_functions(spec, calls_fns, calls_fn_count, &module_a) != PURE_OK || !module_a.jit) { fprintf(stderr, "emitted calls: statement %d: %s\n", f, error); abort(); }
             bytes[times > 1] = (size_t)((const unsigned char *)module_a.jit->sites - module_a.jit->memory);
             CHECK((module_a.jit->sites[calls_first_statement + 2] != 0) == statements[f].own);
@@ -11076,13 +11373,42 @@ static void emitted_calls(void) {
         CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && press(&a, 0) == PURE_OK && a.values[0].num == 7 && a.values[4095].num == 2 && a.values[4096].num == 3);
         pure_app_stop(&a);
         pure_module_release(&module_a);
+        /* A body its way leaves the function by is set aside in a function's own code too. The code of a return there
+         * ends in the one `br x1`. fib's `if n < 2 { return n }`: no return's code lies before the place the first call
+         * within fib comes back to (the body's lay there), and two after it: the function's last, and FIB_BODY words
+         * after that the body's (the frame is not read again where a body set aside begins). And a body set aside does
+         * not wait far behind its branch: lng's first body is written before the place the call at lng's end comes
+         * back to, where more than ASIDE_FAR words lie after its branch, and the way from above goes over it; its
+         * second, set aside 690 sums on, is written with the first (how far is counted from the first that
+         * waits: from the second's own branch the function's end is not far); the body of its `if t == 7`, set aside
+         * after those were written and with the function's end near, waits for that end as fib's does. kept, whose code
+         * is the module's last: its body set aside is KEPT_BODY words after its last return (the loop's kept locals are
+         * registers there too, and what is stored in one is made in it). */
+        enum { FIB_BODY = 10, KEPT_BODY = 18 };
+        for (int late = 0; late < 2; ++late) {
+            spec.no = late ? calls_build(CALLS_LATE, 0) : calls_build(6, 1), spec.ni = spec.nh = 1;
+            if (load_functions(spec, calls_fns, calls_fn_count, &module_a) != PURE_OK || !module_a.jit) { fprintf(stderr, "emitted calls: %s: %s\n", late ? "lng" : "fib", error); abort(); }
+            const uint32_t *code = (const uint32_t *)(const void *)module_a.jit->memory;
+            uint32_t back = module_a.jit->sites[(late ? calls_late : calls_fib_first) + 1], before = 0, all = 0;
+            size_t count = (size_t)((const unsigned char *)module_a.jit->sites - module_a.jit->memory) / sizeof(uint32_t), last = 0, body = 0;
+            for (size_t w = 0; w < count; ++w)
+                if (code[w] == 0xD61F0020) ++all, before += w < back, body = w - last, last = w;
+            if (!back || before != (late ? 2u : 0u) || all != (late ? 7u : 2u) || body != (late ? KEPT_BODY : FIB_BODY)) {
+                fprintf(stderr, "emitted calls: %s: the code of %u returns before the place its call comes back to (word %u of %zu), of %u in all, the last %zu words after the one before it\n",
+                        late ? "lng" : "fib", (unsigned)before, (unsigned)back, count, (unsigned)all, body);
+                abort();
+            }
+            CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && press(&a, 0) == PURE_OK && a.values[IV].i64 == (late ? 5 + CALLS_LATE_SUMS * INT64_C(65537) - 3 + c_kept(50) : c_fib(5)));
+            pure_app_stop(&a);
+            pure_module_release(&module_a);
+        }
     }
     if (emit) setenv("PURE_EMIT", emit, 1);
     else unsetenv("PURE_EMIT");
     if (jit) setenv("PURE_JIT", jit, 1);
     else unsetenv("PURE_JIT");
     free(emit), free(jit);
-    printf("{\"emitted_calls\":{\"cases\":%u,\"calls\":%u}}\n", cases, calls);
+    printf("{\"emitted_calls\":{\"cases\":%u,\"calls\":%u,\"aside_cases\":%u,\"aside_calls\":%u}}\n", cases, calls, (unsigned)CALLS_ASIDE_CASES, aside_calls);
 }
 
 int main(void) {
