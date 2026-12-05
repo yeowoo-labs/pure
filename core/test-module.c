@@ -9137,15 +9137,16 @@ static void emitted_values(void) {
 }
 
 /* An index the emitted code holds in a register is of its list where the executor reads that (an index's move: it is
- * held within its list's count): one made by INDEX_AT, and one read from a local. Two lists, so that another list's
- * count gives another answer; both ways the same, and the answer the one written here. */
+ * held within its list's count): one made by INDEX_AT, one read from a local, and a copy of either (PICK). Two lists,
+ * so that another list's count gives another answer; both ways the same, and the answer the one written here. */
 static void emitted_lists(void) {
     enum { N, XS, YS, LS_ = PURE_OP_LOCAL_STORE, LL_ = PURE_OP_LOCAL_LOAD, AT_ = PURE_OP_INDEX_AT };
     static const S nums[] = {{"n", 0}};
     static const T states[] = {{"let.xs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}, {"let.ys", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}};
     static const RF fields[] = {{"v", 0, 0}};
     static const R records[] = {{"One", fields, 1}};
-    static const I inputs[] = {KEY("made", "KeyM"), KEY("kept", "KeyK"), KEY("slow", "KeyS"), KEY("sets", "KeyT"), KEY("meet", "KeyJ"), KEY("loop", "KeyL")};
+    static const I inputs[] = {KEY("made", "KeyM"), KEY("kept", "KeyK"), KEY("slow", "KeyS"), KEY("sets", "KeyT"), KEY("meet", "KeyJ"), KEY("loop", "KeyL"),
+                               KEY("copy", "KeyC"), KEY("other", "KeyO"), KEY("read", "KeyR"), KEY("under", "KeyU")};
 #define FILL {C, 0, 1}, {LA, XS, 0}, {C, 0, 2}, {LA, XS, 0}, {C, 0, 3}, {LA, XS, 0}, {C, 0, 4}, {LA, XS, 0}, {C, 0, 5}, {LA, XS, 0}, \
              {C, 0, 6}, {LA, YS, 0}, {C, 0, 7}, {LA, YS, 0}
     const O code[] = {
@@ -9175,10 +9176,23 @@ static void emitted_lists(void) {
         {LL_, 2 | 1u << 8 | (uint32_t)XS << 16, 0}, {PURE_OP_SLIDE, 1, 0}, {C, 0, 1}, {XM, XS, 0}, {IG, ITEM(XS, 0), 0},
         {LL_, 0 | 1u << 8 | (uint32_t)XS << 16, 0}, {IG, ITEM(XS, 0), 0}, {ADD, 0, 0},
         {LL_, 2 | 1u << 8 | (uint32_t)XS << 16, 0}, {IG, ITEM(XS, 0), 0}, {ADD, 0, 0}, {L, N, 0}, {ADD, 0, 0}, {ST, N, 0},
+        /* copy at 169: n = the position of a copy of the index of xs's item 1, moved on by 3 (22): the copy is in a
+         * register too, and goes to its slot for the move with its list beside it, as the index it was copied from */
+        FILL, {C, 0, 1}, {AT_, XS, 0}, {PURE_OP_PICK, 0, 0}, {C, 0, 3}, {XM, XS, 0}, {PURE_OP_SLIDE, 1, 0}, {XN, XS, 0}, {ST, N, 0},
+        /* other at 191: the same of ys's item 0 (22): held within ys's two items, not xs's five */
+        FILL, {C, 0, 0}, {AT_, YS, 0}, {PURE_OP_PICK, 0, 0}, {C, 0, 3}, {XM, YS, 0}, {PURE_OP_SLIDE, 1, 0}, {XN, YS, 0}, {ST, N, 0},
+        /* read at 213: and of an index read from a local, which no loop keeps (24) */
+        FILL, {C, 0, 1}, {AT_, XS, 0}, {LS_, 0 | 1u << 8 | (uint32_t)XS << 16, 0}, {LL_, 0 | 1u << 8 | (uint32_t)XS << 16, 0},
+        {PURE_OP_PICK, 0, 0}, {C, 0, 3}, {XM, XS, 0}, {PURE_OP_SLIDE, 1, 0}, {XN, XS, 0}, {ST, N, 0},
+        /* under at 237: and of the index of xs's item 1 under one of ys's item 0 (24): the copy is of xs, not of the
+         * list of the index above the one copied */
+        FILL, {C, 0, 1}, {AT_, XS, 0}, {C, 0, 0}, {AT_, YS, 0}, {PURE_OP_PICK, 1, 0}, {C, 0, 3}, {XM, XS, 0}, {PURE_OP_SLIDE, 2, 0},
+        {XN, XS, 0}, {ST, N, 0},
     };
 #undef FILL
-    static const H handlers[] = {{1, 0, 20}, {3, 20, 22}, {5, 42, 29}, {7, 71, 30}, {9, 101, 26}, {11, 127, 42}};
-    CHECK(LEN(code) == 169);
+    static const H handlers[] = {{1, 0, 20}, {3, 20, 22}, {5, 42, 29}, {7, 71, 30}, {9, 101, 26}, {11, 127, 42},
+                                 {13, 169, 22}, {15, 191, 22}, {17, 213, 24}, {19, 237, 24}};
+    CHECK(LEN(code) == 261);
     Spec spec = {nums, 1, inputs, LEN(inputs), NULL, 0, handlers, LEN(handlers), code, LEN(code), NULL, 0, states, 2,
                  NULL, 0, NULL, 0, records, 1, NULL, 0};
     char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
@@ -9212,6 +9226,16 @@ static void emitted_lists(void) {
     for (int high = 0; high < 2; ++high) {
         a.values[N].num = b.values[N].num = high ? 100 : 0;
         CHECK(press(&a, 5) == PURE_OK && press(&b, 5) == PURE_OK && a.work == b.work && a.values[N].num == (high ? 127 : 33) && b.values[N].num == a.values[N].num);
+    }
+    /* The copies: 1 + 3 held within xs's five, 0 + 3 within ys's two. Each of xs after one of ys and each of ys after
+     * one of xs: the slot the copy goes to has the other list's number, left by the event before, until the copy's own
+     * is written there. */
+    static const uint8_t copies[] = {6, 7, 6, 7, 8, 7, 9};
+    for (unsigned k = 0; k < LEN(copies); ++k) {
+        a.values[N].num = b.values[N].num = 0;
+        const double want = copies[k] == 7 ? 1 : 4;
+        CHECK(press(&a, copies[k]) == PURE_OK && a.values[N].num == want);
+        CHECK(press(&b, copies[k]) == PURE_OK && a.work == b.work && b.values[N].num == want);
     }
     pure_app_stop(&a);
     pure_app_stop(&b);

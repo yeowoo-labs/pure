@@ -1239,10 +1239,12 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         d = from->where == IN_D || (from->where == IN_SLOT && d);
         unsigned to;
         uint8_t registers[2] = {(uint8_t)in_register(e, h - 1 - arg, d), 0}, kind = from->kind;
+        uint16_t owner = from->owner;
         registers[1] = (uint8_t)result_in(e, pc, d, 0, NULL, NULL, 0, &to);
         place(e, d ? ST_MOVE_NUM : ST_MOVE, registers, NULL, 0, pc);
         release(e);
         push_in(e, d, registers[1], kind, to);
+        e->stack[e->height - 1].owner = owner; /* (an index's copy is of its list) */
         return true;
     }
     case PURE_OP_SLIDE: { /* the top in the place of the values under it: of one a register holds, or a constant */
