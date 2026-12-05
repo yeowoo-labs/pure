@@ -52,6 +52,36 @@ def run(*args, stdin=None, check=True):
                           check=check, timeout=60)
 
 
+GIVEN_PORTS = set()
+
+
+def free_port(kind=None):
+    """A port for a host that a check starts, and may start again, on it: a free one outside the range the kernel gives
+    ports from to sockets that name none (Linux's ip_local_port_range; elsewhere IANA's 49152 to 65535). A port got by
+    binding port 0 is from that range, and while its host is down it is free again: a socket that names no port may be
+    given it, and the host then does not start ("Address already in use"). The link's sender opens such a socket when
+    a send is refused, which is while its receiver is down; a client's connection has such a port too, and holds it
+    while it is open and for a minute after it closed first. No port is given twice in one run of the checks (two
+    hosts of one check are not up yet when the second asks). kind: socket.SOCK_DGRAM for a --link-port."""
+    import random
+    import socket
+    kind = socket.SOCK_STREAM if kind is None else kind
+    try:
+        low, high = (int(n) for n in Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
+    except OSError:
+        low, high = 49152, 65535
+    outside = [port for port in range(10000, 65536) if not low <= port <= high and port not in GIVEN_PORTS]
+    while True:
+        port = random.choice(outside)
+        try:
+            with socket.socket(socket.AF_INET, kind) as probe:
+                probe.bind(('0.0.0.0', port))
+        except OSError:
+            continue
+        GIVEN_PORTS.add(port)
+        return port
+
+
 def compile_module(aup, source_path, out):
     run(aup, 'build', source_path, '-o', out)
     return out.read_bytes()
@@ -936,11 +966,6 @@ def server_links(aup, pure, work):
         source.write_text(text)
         compile_module(aup, source, module)
 
-    def free_port():
-        with socket.socket() as probe:
-            probe.bind(('127.0.0.1', 0))
-            return probe.getsockname()[1]
-
     def start(args, port):
         process = subprocess.Popen([str(a) for a in args] + ['--port', str(port)], stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE)
@@ -1049,11 +1074,6 @@ def server_links_udp(aup, pure, work, netem=None):
         source = module.with_suffix('.aup')
         source.write_text(text)
         compile_module(aup, source, module)
-
-    def free_port(kind=socket.SOCK_STREAM):
-        with socket.socket(socket.AF_INET, kind) as probe:
-            probe.bind(('127.0.0.1', 0))
-            return probe.getsockname()[1]
 
     def start(args, port):
         process = subprocess.Popen([str(a) for a in args] + ['--port', str(port)], stdout=subprocess.PIPE,
@@ -3304,11 +3324,6 @@ def server_links_refused(aup, pure, work):
         source.write_text(text)
         compile_module(aup, source, module)
 
-    def free_port(kind=socket.SOCK_STREAM):
-        with socket.socket(socket.AF_INET, kind) as probe:
-            probe.bind(('127.0.0.1', 0))
-            return probe.getsockname()[1]
-
     def start(args, port):
         process = subprocess.Popen([str(a) for a in args] + ['--port', str(port)], stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE)
@@ -3412,11 +3427,6 @@ def server_memory(aup, pure, work):
         source = module.with_suffix('.aup')
         source.write_text(text)
         compile_module(aup, source, module)
-
-    def free_port(kind=socket.SOCK_STREAM):
-        with socket.socket(socket.AF_INET, kind) as probe:
-            probe.bind(('127.0.0.1', 0))
-            return probe.getsockname()[1]
 
     def start(args, port):
         process = subprocess.Popen([str(a) for a in args] + ['--port', str(port)], stdout=subprocess.PIPE,
@@ -3535,11 +3545,6 @@ def server_windows(aup, pure, work):
         source.write_text(text)
         compile_module(aup, source, module)
 
-    def free_port(kind=socket.SOCK_STREAM):
-        with socket.socket(socket.AF_INET, kind) as probe:
-            probe.bind(('127.0.0.1', 0))
-            return probe.getsockname()[1]
-
     def start(args, port):
         process = subprocess.Popen([str(a) for a in args] + ['--port', str(port)], stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE)
@@ -3648,11 +3653,6 @@ def server_upgrade(aup, pure, work):
         source = work / f'upgrade-{name}.aup'
         source.write_text(text)
         modules[name] = compile_module(aup, source, source.with_suffix('.pmod')) and source.with_suffix('.pmod')
-
-    def free_port(kind=socket.SOCK_STREAM):
-        with socket.socket(socket.AF_INET, kind) as probe:
-            probe.bind(('127.0.0.1', 0))
-            return probe.getsockname()[1]
 
     def start(args, port):
         process = subprocess.Popen([str(a) for a in args] + ['--port', str(port)], stdout=subprocess.PIPE,
@@ -3830,11 +3830,6 @@ def server_fields(aup, pure, work):
         compile_module(aup, source, source.with_suffix('.pmod'))
         modules[name] = source.with_suffix('.pmod')
 
-    def free_port(kind=socket.SOCK_STREAM):
-        with socket.socket(socket.AF_INET, kind) as probe:
-            probe.bind(('127.0.0.1', 0))
-            return probe.getsockname()[1]
-
     def start(args, port):
         process = subprocess.Popen([str(a) for a in args] + ['--port', str(port)], stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE)
@@ -3975,9 +3970,7 @@ def server_links_independent(aup, pure, work):
     my_public = raw(mine)
     link = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     link.bind(('127.0.0.1', 0))
-    with socket.socket() as probe:
-        probe.bind(('127.0.0.1', 0))
-        port = probe.getsockname()[1]
+    port = free_port()
     node, info = start([pure / 'build/pure-serve', '--module', module, '--store', work / 'independent-a',
                         '--key', work / 'independent.key', '--send',
                         f'ordered=pure://127.0.0.1:{link.getsockname()[1]}/order', '--seal', f'ordered={my_public.hex()}'],
@@ -4169,11 +4162,6 @@ def server_links_moved_inside(aup, pure, work, hosts, ip):
         source = module.with_suffix('.aup')
         source.write_text(text)
         compile_module(aup, source, module)
-
-    def free_port(kind=socket.SOCK_STREAM):
-        with socket.socket(socket.AF_INET, kind) as probe:
-            probe.bind(('127.0.0.1', 0))
-            return probe.getsockname()[1]
 
     def start(args, port):
         process = subprocess.Popen([str(a) for a in args] + ['--port', str(port)], stdout=subprocess.PIPE,
@@ -5241,9 +5229,7 @@ def server_answers(aup, pure, work):
     server = ThreadingHTTPServer(('127.0.0.1', 0), Payments)
     server.handle_error = lambda request, address: None  # a sender killed mid-request
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    with socket.socket() as probe:
-        probe.bind(('127.0.0.1', 0))
-        port = probe.getsockname()[1]
+    port = free_port()
     args = [pure / 'build/pure-serve', '--module', module, '--store', work / 'pay-store', '--port', port,
             '--send', f'charge=http://127.0.0.1:{server.server_address[1]}/charge', '--reply', 'charge=charged']
 
@@ -5914,9 +5900,7 @@ def server_meaning(aup, pure, work):
         host = HttpHost([serve, '--module', modules['end'], '--store', work / 'meaning-keys', '--key', work / f'meaning-{name}.key'])
         keys[name] = host.info['public_key']
         host.stop()
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        probe.bind(('127.0.0.1', 0))
-        link_port = probe.getsockname()[1]
+    link_port = free_port(socket.SOCK_DGRAM)
 
     def start(name, module):
         args = [serve, '--module', modules[module], '--store', work / f'meaning-{name}', '--key', work / f'meaning-{name}.key',
@@ -6379,9 +6363,7 @@ def server_apps_links(aup, pure, work):
         (work / f'{name}.aup').write_text(text)
         compile_module(aup, work / f'{name}.aup', work / f'{name}.pmod')
     serve = pure / 'build/pure-serve'
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        probe.bind(('127.0.0.1', 0))
-        link_port = probe.getsockname()[1]
+    link_port = free_port(socket.SOCK_DGRAM)
     keys = {}
     for side in ('sender', 'receiver'):
         (work / f'links-{side}.conf').write_text(f"x {work / 'links-taker.pmod'} {work / f'links-keys-{side}'}\n")
@@ -6515,9 +6497,7 @@ def server_apps_lifecycle(aup, pure, work):
         (work / f'{name}.aup').write_text(text)
         compile_module(aup, work / f'{name}.aup', work / f'{name}.pmod')
     serve = pure / 'build/pure-serve'
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        probe.bind(('127.0.0.1', 0))
-        link_port = probe.getsockname()[1]
+    link_port = free_port(socket.SOCK_DGRAM)
     keys = {}
     for side in ('host', 'far'):
         (work / f'life-{side}-key.conf').write_text(f"x {work / 'life.pmod'} {work / f'life-keys-{side}'}\n")
