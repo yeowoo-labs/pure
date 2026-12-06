@@ -193,4 +193,12 @@ static inline __attribute__((always_inline)) PureFault pure_op_num_from(int64_t 
     *out = (double)v;
     return PURE_FAULT_NONE;
 }
+
+/* A LOOP's rounds: one for each whole value from low up to before high. An i64's bounds are any two; a number's are
+ * whole and within 2^53 in size (PURE_LOOP_WHOLE), else the LOOP's fault is PURE_FAULT_LIMIT. (Macros, not functions:
+ * the executor's loop entry is compiled from these tokens as it was from its own, and as functions gcc 14 gave it
+ * other code.) */
+#define PURE_LOOP_COUNT(low, high) ((high) > (low) ? (uint64_t)(high) - (uint64_t)(low) : 0)
+#define PURE_LOOP_WHOLE(low, high) (fabs(low) <= 0x1p53 && fabs(high) <= 0x1p53 && (low) == floor(low) && (high) == floor(high))
+#define PURE_LOOP_COUNT_NUM(low, high) ((high) > (low) ? (uint64_t)((high) - (low)) : 0)
 #endif

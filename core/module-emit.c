@@ -602,6 +602,14 @@ static void read_frame(Emit *e, bool whole) {
     place(e, ST_BUDGET, registers, NULL, 0, 0);
 }
 
+/* The place of the frame's loop at a depth, its address in a register: where the frame's loops begin, and that many
+ * places on. */
+static void loop_at(Emit *e, uint32_t depth, unsigned reg) {
+    uint8_t loops[2] = {X_FRAME, (uint8_t)(depth ? X_TEMP : reg)}, address[2] = {X_TEMP, (uint8_t)reg};
+    place_with(e, ST_LOAD_AT, loops, offsetof(Frame, loops) / 8, 0);
+    if (depth) place_with(e, ST_OFFSET, address, (int64_t)(depth * sizeof(Loop)), 0);
+}
+
 /* ---- A loop's locals in registers */
 
 /* The kept locals of a set read from memory into their registers, or written there from them. */
@@ -690,7 +698,7 @@ static unsigned result_in(Emit *e, uint32_t pc, bool d, unsigned pops, unsigned 
  * its operands are numbers, bools and i64s: what a body written in where its call is may be made of. */
 static const uint8_t owned[PURE_OP_STEPS] = {
     [PURE_OP_CONST] = 1, [PURE_OP_PICK] = 2, [PURE_OP_SLIDE] = 2, [PURE_OP_STORE] = 1, [PURE_OP_LIST_COUNT] = 1, [PURE_OP_INDEX_AT] = 1,
-    [PURE_OP_BUFFER_GET] = 1, [PURE_OP_BUFFER_SET] = 1, [PURE_OP_I64_ADD] = 2, [PURE_OP_I64_SUB] = 2, [PURE_OP_I64_MUL] = 2,
+    [PURE_OP_BUFFER_GET] = 1, [PURE_OP_BUFFER_SET] = 1, [PURE_OP_BUFFER_APPEND] = 1, [PURE_OP_BUFFER_DROP] = 1, [PURE_OP_I64_ADD] = 2, [PURE_OP_I64_SUB] = 2, [PURE_OP_I64_MUL] = 2,
     [PURE_OP_I64_BITS] = 2, [PURE_OP_I64_NEG] = 2, [PURE_OP_I64_DIV] = 2, [PURE_OP_I64_MOD] = 2, [PURE_OP_I64_MIN] = 2, [PURE_OP_I64_MAX] = 2,
     [PURE_OP_I64_COMPARE] = 2, [PURE_OP_ADD] = 2, [PURE_OP_SUB] = 2, [PURE_OP_MUL] = 2, [PURE_OP_DIV] = 2, [PURE_OP_MIN] = 2, [PURE_OP_MAX] = 2,
     [PURE_OP_LT] = 2, [PURE_OP_LE] = 2, [PURE_OP_GT] = 2, [PURE_OP_GE] = 2, [PURE_OP_EQ] = 2, [PURE_OP_NE] = 2, [PURE_OP_AND] = 2, [PURE_OP_OR] = 2,
@@ -1257,12 +1265,10 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         Value *value = &e->stack[h - 1];
         bool number = value->where == IN_D;
         uint8_t position = (uint8_t)in_register(e, h - 2, true), bits = (uint8_t)in_register(e, h - 1, number);
-        uint32_t back = new_label(e), slow = slow_step(e, pc, below, 2, false, false, 0, back);
         uint8_t list[2] = {X_LISTS, X_TEMP}, cells[2] = {X_TEMP, (uint8_t)take(e, false)}, moved[2] = {bits, 0};
-        if (!number) { /* (the 8 bytes are stored from a number's register) */
-            moved[1] = (uint8_t)take(e, true);
-            place(e, ST_BITS_NUM, moved, NULL, 0, pc);
-        }
+        if (!number) moved[1] = (uint8_t)take(e, true); /* (the 8 bytes are stored from a number's register) */
+        uint32_t back = new_label(e), slow = slow_step(e, pc, below, 2, false, false, 0, back); /* (after the registers taken, as an append's) */
+        if (!number) place(e, ST_BITS_NUM, moved, NULL, 0, pc);
         uint8_t registers[4] = {X_TEMP, cells[1], position, number ? bits : moved[1]};
         place_with(e, ST_LOAD_AT, list, list_of(arg), pc);
         place(e, ST_BUFFER_CELLS, cells, NULL, slow, pc);
@@ -1273,6 +1279,47 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         e->used_x &= (uint16_t)~(1u << cells[1]);
         if (!number) e->used_d &= (uint16_t)~(1u << moved[1]);
         pop(e, 2);
+        return true;
+    }
+    case PURE_OP_BUFFER_APPEND: case PURE_OP_BUFFER_DROP: { /* an item at a typed buffer's end, its last item taken off: the step where the list is not
+                                                              * held as one, its column has no room for one more, or the position is not its last. That
+                                                              * step is no fault's (a column grows in it), so what it must leave as it was is noted after
+                                                              * every register this takes: a value given up for one is in its slot by then.
+                                                              * An item that is a constant is the step's whole: such an item is put where a
+                                                              * table or an array is first made (a literal written out an item at a time, a
+                                                              * loop that fills with one value), which runs once for work that then reads
+                                                              * the items, and this code is five times a step's call, each word of it paid
+                                                              * by every load. */
+        if (arg > 4095 || !h || e->stack[h - 1].where == IN_CONST) return false; /* (a position taken off is no constant) */
+        ripen_all(e);
+        bool drop = op->op == PURE_OP_BUFFER_DROP, moved = !drop && e->stack[h - 1].where == IN_D;
+        uint8_t item[3] = {X_TEMP, 0, (uint8_t)in_register(e, h - 1, drop || moved)}, bits[2] = {item[2], 0};
+        if (!drop) item[1] = (uint8_t)take(e, false);
+        if (moved) bits[1] = (uint8_t)take(e, false); /* (a number's 8 bytes: stored from an i64's register) */
+        uint32_t back = new_label(e), slow = slow_step(e, pc, below, 1, false, false, 0, back);
+        uint8_t list[2] = {X_LISTS, X_TEMP}, held[2] = {X_APP, X_TEMP}, last[2] = {X_TEMP, item[2]};
+        place_with(e, ST_LOAD_AT, list, arg, pc);
+        if (drop) {
+            place(e, ST_BUFFER_LAST, last, NULL, slow, pc);
+            place(e, ST_BUFFER_TAKE, last, NULL, 0, pc);
+            place(e, ST_BUFFER_SHORTER, last, NULL, 0, pc);
+            place(e, ST_HELD_LESS, held, NULL, 0, pc);
+        } else {
+            place(e, ST_BUFFER_END, item, NULL, slow, pc);
+            if (moved) {
+                place(e, ST_NUM_BITS, bits, NULL, 0, pc);
+                item[2] = bits[1];
+            }
+            place(e, ST_BUFFER_ITEM, item, NULL, 0, pc);
+            place(e, ST_BUFFER_LONGER, item, NULL, 0, pc);
+            place(e, ST_HELD_MORE, held, NULL, 0, pc);
+            e->used_x &= (uint16_t)~(1u << item[1]);
+            if (moved) e->used_x &= (uint16_t)~(1u << bits[1]);
+        }
+        place(e, ST_HELD_WITHIN, held, NULL, 0, pc);
+        bind(e, back);
+        release(e);
+        pop(e, 1);
         return true;
     }
     case PURE_OP_LIST_BIND: { /* a list's name made to read the list on top, as the executor's step does: the list the name read before is kept
@@ -1797,15 +1844,12 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
             const Open *loop = &open[--depth];
             bind(e, loop->iterate);
             if (loop->own) {
-                /* A count's round as the executor's iterate makes it, on the frame's loop (the depth'th of this
+                /* A count's round as the executor's iterate makes it, on the loop's place (the depth'th of this
                  * frame's): the arena as the loop began; the round counted, and past the last the loop closed; the
                  * round's work counted, or the fault, at the LOOP; the loop's value in its local. */
-                uint8_t at = (uint8_t)take(e, false), loops[2] = {X_FRAME, X_TEMP}, address[2] = {X_TEMP, at}, frame[2] = {X_FRAME, at},
-                        work[2] = {X_APP, X_BUDGET};
+                uint8_t at = (uint8_t)take(e, false), frame[2] = {X_FRAME, at}, work[2] = {X_APP, X_BUDGET};
                 uint32_t closed = new_label(e);
-                place_with(e, ST_LOAD_AT, loops, offsetof(Frame, loops) / 8, 0);
-                if (depth) place_with(e, ST_OFFSET, address, (int64_t)(depth * sizeof(Loop)), 0);
-                else place(e, ST_MOVE, address, NULL, 0, 0); /* (the frame's first loop: where its loops begin) */
+                loop_at(e, depth, at);
                 place(e, ST_ROUND_ARENA, frame, NULL, 0, 0);
                 place(e, ST_ROUND_COUNT, &at, NULL, closed, 0);
                 place_with(e, ST_ROUND_WORK, work, loop->amount, loop->pc);
@@ -1814,14 +1858,19 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
                 if (loop->kept && kept_in(e, own, &d, &reg)) { /* (its local a register's: the round writes no memory) */
                     uint8_t value[2] = {at, (uint8_t)reg};
                     place(e, loop->integer ? ST_ROUND_I64_IN : ST_ROUND_NUM_IN, value, NULL, 0, 0);
-                } else place(e, loop->integer ? ST_ROUND_I64 : ST_ROUND_NUM, &at, NULL, 0, 0);
+                } else { /* made in a register and stored (the code knows which local: the loop's place does not hold where it lies) */
+                    uint8_t value[2] = {at, (uint8_t)take(e, !loop->integer)}, local[2] = {X_LOCALS, value[1]};
+                    place(e, loop->integer ? ST_ROUND_I64_IN : ST_ROUND_NUM_IN, value, NULL, 0, 0);
+                    place_with(e, loop->integer ? ST_STORE_AT : ST_STORE_NUM_AT, local, own, 0);
+                    *(loop->integer ? &e->used_x : &e->used_d) &= (uint16_t)~(1u << value[1]);
+                }
                 branch(e, B, loop->body);
                 bind(e, closed);
                 if (loop->kept) { /* the locals its block kept in registers are memory's again, for what follows */
                     move_kept(e, loop->kept, e->kepts[loop->kept - 1].set, true);
                     e->keeping = 0, e->lent_x = e->lent_d = 0;
                 }
-                place(e, ST_LOOP_DONE, frame, NULL, 0, 0);
+                place(e, ST_LOOP_CLOSE, frame, NULL, 0, 0);
                 e->used_x &= (uint16_t)~(1u << at);
             } else {
                 put(e, MOV_X0_FRAME);
@@ -1916,18 +1965,55 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
                            op->op == PURE_OP_LOOP && taking(ST_ROUND_WORK, amount, &written) != STENCIL_NONE &&
                                (!depth || taking(ST_OFFSET, (int64_t)(depth * sizeof(Loop)), &written) != STENCIL_NONE),
                            op->arg & PURE_LOOP_INTEGER};
+            if (loop->own && e->height < 2) { e->failed = true; break; }
             if (loop->own) loop->kept = keep_locals(e, pc); /* (none where a loop is within it: no loop opens while one keeps) */
             ++depth;
-            settle(e);
-            put(e, MOV_X0_FRAME);
-            put(e, movz_w(1, pc));
-            call(e, op->op == PURE_OP_LOOP ? V_LOOP : V_EACH);
-            forget(e);
-            put(e, 0x340000A0); /* cbz w0, .+20: its block */
-            put(e, cmp_w0(STEP_SKIP));
-            put(e, BEQ_OVER);
-            branch(e, B, e->leave);
-            branch(e, B, loop->after); /* none to run: past its block */
+            if (loop->own) {
+                /* A count's loop opened as the executor's enter_loop opens it, in the code: its bounds off the stack
+                 * (what is under them in its slots, frame->sp what is left: its block is come to again from its
+                 * end); how many rounds they give, past its block where none, or the fault of a number's bound that
+                 * is no whole number within 2^53; the first round's work counted, or the fault; then its place among
+                 * the frame's loops (the depth'th) written, and its local the low bound. */
+                bool d = !loop->integer;
+                /* Bounds that are both constants give their rounds as the code is made: neither is asked whether it is
+                 * a whole number, the high one is in no register, and how many is the code's constant. (Where they give
+                 * no round, or are no whole numbers, the code is the other: it goes past the block, or faults.) */
+                const Value *low = &e->stack[e->height - 2], *high = &e->stack[e->height - 1];
+                uint64_t rounds = 0;
+                if (low->where == IN_CONST && high->where == IN_CONST) {
+                    double from, to;
+                    memcpy(&from, &low->bits, sizeof(from)), memcpy(&to, &high->bits, sizeof(to));
+                    if (!d) rounds = PURE_LOOP_COUNT(low->bits, high->bits);
+                    else if (PURE_LOOP_WHOLE(from, to)) rounds = PURE_LOOP_COUNT_NUM(from, to);
+                }
+                uint8_t counted[3] = {(uint8_t)in_register(e, e->height - 2, d), rounds ? 0 : (uint8_t)in_register(e, e->height - 1, d), 0};
+                Value bounds[2] = {e->stack[e->height - 2], e->stack[e->height - 1]};
+                e->height -= 2;
+                settle(e);
+                uint8_t opened[4] = {X_FRAME, (uint8_t)take(e, false), 0, counted[0]}, work[2] = {X_APP, X_BUDGET}, local[2] = {X_LOCALS, counted[0]};
+                opened[2] = counted[2] = (uint8_t)take(e, false);
+                if (rounds) set_bits(e, counted[2], (int64_t)rounds);
+                else place(e, d ? ST_LOOP_COUNT_NUM : ST_LOOP_COUNT, counted, NULL, loop->after, pc);
+                place_with(e, ST_ROUND_WORK, work, amount, pc);
+                loop_at(e, depth - 1, opened[1]);
+                place(e, d ? ST_LOOP_OPEN_NUM : ST_LOOP_OPEN, opened, NULL, 0, 0);
+                place(e, ST_LOOP_ENTER, opened, NULL, 0, 0);
+                place_with(e, d ? ST_STORE_NUM_AT : ST_STORE_AT, local, op->arg & 0xFF, 0);
+                release(e);
+                e->used_x &= (uint16_t)~(1u << opened[1] | 1u << opened[2]);
+                free_value(e, &bounds[0]), free_value(e, &bounds[1]);
+            } else {
+                settle(e);
+                put(e, MOV_X0_FRAME);
+                put(e, movz_w(1, pc));
+                call(e, op->op == PURE_OP_LOOP ? V_LOOP : V_EACH);
+                forget(e);
+                put(e, 0x340000A0); /* cbz w0, .+20: its block */
+                put(e, cmp_w0(STEP_SKIP));
+                put(e, BEQ_OVER);
+                branch(e, B, e->leave);
+                branch(e, B, loop->after); /* none to run: past its block */
+            }
             if (loop->kept) { /* its block's locals into their registers, which are no value's until the loop is closed */
                 const Kept *k = &e->kepts[loop->kept - 1];
                 e->keeping = loop->kept, e->kept_end = ends;
@@ -1943,8 +2029,16 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
             if (!depth || written) { e->failed = true; break; }
             settle(e);
             if (e->keeping) move_kept(e, e->keeping, e->kepts[e->keeping - 1].set, true); /* (as where the loop is closed) */
-            put(e, MOV_X0_FRAME);
-            call(e, V_BREAK);
+            if (open[depth - 1].own) { /* the code's own loop, closed as the executor's leave_loop closes one: the arena as it began */
+                uint8_t frame[2] = {X_FRAME, (uint8_t)take(e, false)};
+                loop_at(e, depth - 1, frame[1]);
+                place(e, ST_ROUND_ARENA, frame, NULL, 0, 0);
+                place(e, ST_LOOP_CLOSE, frame, NULL, 0, 0);
+                e->used_x &= (uint16_t)~(1u << frame[1]);
+            } else {
+                put(e, MOV_X0_FRAME);
+                call(e, V_BREAK);
+            }
             branch(e, B, open[depth - 1].after);
             apart = true;
             break;

@@ -10539,6 +10539,579 @@ static void emitted_locals(void) {
     puts("{\"emitted_locals\":\"kept-in-place-waiting\"}");
 }
 
+/* A count's loop opened, gone round and broken out of by the emitted code itself, and a typed buffer's item put at its
+ * end and taken off it by stencils (core/module-emit.c), against the executor. A LOOP's bounds of every relation, an
+ * i64's and a number's (the local as it was where there is no round; a number's bound that is no whole number within
+ * 2^53 the LOOP's fault; a first round's -0), and bounds that are constants, whose rounds the code has as a constant
+ * (three rounds, 2^53 and 2^64 less 1 of them, none, and constants that are no whole numbers: the fault); loops three
+ * deep, each left by its BREAK; a count's loop in a walk, a walk in a count's loop and a walk in a walk, the inner
+ * one left by its BREAK (the runtime's); a loop whose block is longer than a round's stencil counts (the runtime's own) with the
+ * code's own within; a function's loops with calls and texts in their rounds, the function called where the arena
+ * holds little and where it holds more (a round leaves the arena as its loop began it: above the function's own
+ * frame), its caller's loop open; and 400 loops each left by a BREAK after a text.
+ * Items appended from a number's register, an i64's, a constant, a slot and an operation that waits, past the column's
+ * room (the step) and with every register holding a value under the item; a literal's items (constants one after
+ * another to one list: each the step's); an item put by a function, whose list is the call's own; the last item
+ * taken off by both ways of saying it, down to none. Each handler both ways: the same result, fault, place, work, what the event holds and
+ * states, under every work budget and under memory budgets too; with the lists not held as buffers (every item the
+ * step's); the answers are the ones computed here. And what it is for is counted: the code's length a statement, and
+ * the steps the emitted code calls. */
+enum { LOOPS_N, LOOPS_M, LOOPS_K, LOOPS_LO, LOOPS_HI, LOOPS_I, LOOPS_J, LOOPS_ILO, LOOPS_IHI, LOOPS_XS, LOOPS_YS, LOOPS_BS, LOOPS_SAID,
+       LOOPS_SAID2, LOOPS_SAID3, LOOPS_STATES,
+       LOOPS_RANGE = 0, LOOPS_RANGE_NUM, LOOPS_KNOWN, LOOPS_LIMIT_A, LOOPS_LIMIT_B, LOOPS_LIMIT_C, LOOPS_MARKS, LOOPS_BREAKS, LOOPS_DEEP, LOOPS_WALKS, LOOPS_APART, LOOPS_LONG,
+       LOOPS_FILL, LOOPS_FILL_I64, LOOPS_DROPS, LOOPS_FULL, LOOPS_BOOLS, LOOPS_CASES };
+#define LOOPS_TEXT INT64_C(1234567890123456789)
+static O loops_code[9000];
+static H loops_handlers[LOOPS_CASES];
+static I loops_inputs[LOOPS_CASES];
+static char loops_names[LOOPS_CASES][8], loops_keys[LOOPS_CASES][8];
+#define P(...) (code[count++] = (O){__VA_ARGS__})
+#define PI(v) (code[count++] = IC(v))
+#define LL(slot) P(PURE_OP_LOCAL_LOAD, I64_LOCAL(slot), 0)
+#define LS(slot) P(PURE_OP_LOCAL_STORE, I64_LOCAL(slot), 0)
+#define NL(slot) P(PURE_OP_LOCAL_LOAD, (slot), 0)
+#define NS(slot) P(PURE_OP_LOCAL_STORE, (slot), 0)
+#define BIT(how) P(BITS, (how), 0)
+#define BEGIN() (snprintf(loops_names[cases], 8, "c%u", cases), snprintf(loops_keys[cases], 8, "Key%c", 'A' + (int)cases), \
+                 loops_inputs[cases] = (I){loops_names[cases], loops_keys[cases], 0, NULL, 0}, loops_handlers[cases] = (H){2 * cases + 1, count, 0})
+#define END() (loops_handlers[cases].length = count - loops_handlers[cases].start, ++cases)
+#define LOOP(slot, flags) (opened[depth++] = count, P(PURE_OP_LOOP, (slot) | (flags), 0))
+#define WALK(list) (opened[depth++] = count, P(PURE_OP_EACH, WALKING(list, 0), 0))
+#define CLOSE() (--depth, code[opened[depth]].arg |= (count - opened[depth] - 1) << 16)
+#define UNLESS(...) (__VA_ARGS__, at = count, P(JZ, 0, 0)) /* a condition, and what follows it up to THEN() where it holds */
+#define THEN() (code[at].arg = count)
+
+/* The handlers, and two functions before them; how many instructions. */
+static unsigned loops_cases(FN *functions) {
+    enum { N = LOOPS_N, M = LOOPS_M, K = LOOPS_K, LO = LOOPS_LO, HI = LOOPS_HI, IV = LOOPS_I, JV = LOOPS_J, ILO = LOOPS_ILO, IHI = LOOPS_IHI,
+           XS_ = LOOPS_XS, YS_ = LOOPS_YS, BS_ = LOOPS_BS, SAID = LOOPS_SAID, SAID2 = LOOPS_SAID2, SAID3 = LOOPS_SAID3,
+           INT = PURE_LOOP_INTEGER, AT_ = PURE_OP_INDEX_AT, BREAK_ = PURE_OP_BREAK, TSET_ = PURE_OP_TEXT_SET,
+           AND_ = PURE_BITS_AND, XOR_ = PURE_BITS_XOR, SHL = PURE_BITS_LEFT };
+    O *code = loops_code;
+    unsigned count = 0, cases = 0, depth = 0, opened[4], at;
+    /* square(k): acc = 0; for i in 0 .. k { acc = acc + k }; return acc (a loop of its own frame, never written in) */
+    LS(0), PI(0), LS(2), PI(0), LL(0), LOOP(1, INT), LL(2), LL(0), P(IADD, 0, 0), LS(2), CLOSE(), LL(2), P(RET, 0, 0);
+    functions[0] = (FN){0, count, 1, 1, {FN_I64, FN_I64}, {0}};
+    /* rounds(k): acc = 0; for a in 0 .. 3 { acc = acc + square(k + a); said2 = acc as a text; for b in 0 .. 2 { acc = acc +
+     * square(b + k); said2 = acc as a text } }; return acc (calls and texts in the rounds of its two loops: each takes
+     * room in the arena above this function's own frame, and a round gives it back) */
+    LS(0), PI(0), LS(3), PI(0), PI(3), LOOP(1, INT), LL(3), LL(0), LL(1), P(IADD, 0, 0), P(CALL, 0, 0), P(IADD, 0, 0), LS(3);
+    LL(3), P(NTX, 2, 0), P(TSET_, SAID2, 0), PI(0), PI(2), LOOP(2, INT);
+    LL(3), LL(2), LL(0), P(IADD, 0, 0), P(CALL, 0, 0), P(IADD, 0, 0), LS(3), LL(3), P(NTX, 2, 0), P(TSET_, SAID2, 0), CLOSE(), CLOSE();
+    LL(3), P(RET, 1, 0);
+    functions[1] = (FN){functions[0].length, count - functions[0].length, 1, 1, {FN_I64, FN_I64}, {0}};
+    /* put(k): ys.append(k); return k (a function of scalars that is never written in where it is called: the ys it
+     * names is the call's own, an empty list its return lets go, and an item's code holds what the event holds to
+     * what it may, which a body written in does not count its frame into) */
+    LS(0), LL(0), P(LA, YS_, 0), LL(0), P(RET, 2, 0);
+    functions[2] = (FN){functions[1].start + functions[1].length, count - functions[1].start - functions[1].length, 1, 1, {FN_I64, FN_I64}, {0}};
+    /* RANGE: v = 77; for v in ilo .. ihi { acc = acc ^ v ^ (rounds << 8); rounds = rounds + 1; if rounds == 5 { break } };
+     * i = acc, j = v, n = rounds */
+    BEGIN();
+    PI(77), LS(0), PI(0), LS(1), PI(0), LS(2), P(L, ILO, 0), P(L, IHI, 0), LOOP(0, INT);
+    LL(1), LL(0), BIT(XOR_), LL(2), PI(8), BIT(SHL), BIT(XOR_), LS(1), LL(2), PI(1), P(IADD, 0, 0), LS(2);
+    UNLESS(LL(2), PI(5), P(ICMP, PURE_EQUAL, 0)), P(BREAK_, 0, 0), THEN(), CLOSE();
+    LL(1), P(ST, IV, 0), LL(0), P(ST, JV, 0), LL(2), P(NFROM, 0, 0), P(ST, N, 0);
+    END();
+    /* RANGE_NUM: the same of numbers: v = 77; for v in lo .. hi { if rounds == 0 { m = v }; acc = acc + v + rounds; ... };
+     * n = acc, k = v, i = rounds */
+    BEGIN();
+    P(C, 0, 77), NS(0), P(C, 0, 0), NS(1), P(C, 0, 0), NS(2), P(L, LO, 0), P(L, HI, 0), LOOP(0, 0);
+    UNLESS(NL(2), P(C, 0, 0), P(PURE_OP_EQ, 0, 0)), NL(0), P(ST, M, 0), THEN();
+    NL(1), NL(0), P(ADD, 0, 0), NL(2), P(ADD, 0, 0), NS(1), NL(2), P(C, 0, 1), P(ADD, 0, 0), NS(2);
+    UNLESS(NL(2), P(C, 0, 5), P(PURE_OP_EQ, 0, 0)), P(BREAK_, 0, 0), THEN(), CLOSE();
+    NL(1), P(ST, N, 0), NL(0), P(ST, K, 0), NL(2), P(IFROM, 0, 0), P(ST, IV, 0);
+    END();
+    /* KNOWN: bounds that are constants. Of i64s: 0 .. 3 and -2 .. 2 { acc = acc << 3 ^ v }; 3 .. 0 and 7 .. 7 (no
+     * round: the local as it was); the least i64 .. the most { acc = acc ^ v } (2^64 less 1 rounds; left at the
+     * second); 0 .. 100000 { acc = acc ^ v } left at 70000 (a count of two words). Of numbers: 0 .. 5 { s = s + x }; -3 .. 2 { s = s * 2 + x };
+     * 5 .. 2 (none); -0 .. 3 { if x == 0 { m = x }; s = s + x } (the first round's local is -0); 0 .. 2^53 left at 2;
+     * 2^53 - 2 .. 2^53 { s = s + (x - 2^53) }. And one bound a constant, the other a local's (2, and 1): of i64s
+     * the local .. 6 { acc = acc + v } and -5 .. the local { acc = acc ^ v }; of numbers the local .. 4 { s = s + x }
+     * and -2 .. the local { s = s * 2 + x }. i = acc, j = v after the i64s' BREAK, n = s, k = x after the last */
+    BEGIN();
+    PI(0), LS(1), PI(0), PI(3), LOOP(0, INT), LL(1), PI(3), BIT(SHL), LL(0), BIT(XOR_), LS(1), CLOSE();
+    PI(-2), PI(2), LOOP(0, INT), LL(1), PI(3), BIT(SHL), LL(0), BIT(XOR_), LS(1), CLOSE();
+    PI(3), PI(0), LOOP(0, INT), LL(1), PI(1000), P(IADD, 0, 0), LS(1), CLOSE();
+    PI(7), PI(7), LOOP(0, INT), LL(1), PI(1000), P(IADD, 0, 0), LS(1), CLOSE();
+    PI(INT64_MIN), PI(INT64_MAX), LOOP(0, INT), LL(1), LL(0), BIT(XOR_), LS(1);
+    UNLESS(LL(0), PI(INT64_MIN + 1), P(ICMP, PURE_EQUAL, 0)), P(BREAK_, 0, 0), THEN(), CLOSE();
+    LL(0), P(ST, JV, 0);
+    PI(0), PI(100000), LOOP(0, INT), LL(1), LL(0), BIT(XOR_), LS(1), UNLESS(LL(0), PI(70000), P(ICMP, PURE_EQUAL, 0)), P(BREAK_, 0, 0), THEN(), CLOSE();
+    PI(2), LS(4), LL(4), PI(6), LOOP(0, INT), LL(1), LL(0), P(IADD, 0, 0), LS(1), CLOSE();
+    PI(-5), LL(4), LOOP(0, INT), LL(1), LL(0), BIT(XOR_), LS(1), CLOSE();
+    LL(1), P(ST, IV, 0);
+    P(C, 0, 0), NS(2), P(C, 0, 0), P(C, 0, 5), LOOP(3, 0), NL(2), NL(3), P(ADD, 0, 0), NS(2), CLOSE();
+    P(C, 0, -3), P(C, 0, 2), LOOP(3, 0), NL(2), P(C, 0, 2), P(MUL, 0, 0), NL(3), P(ADD, 0, 0), NS(2), CLOSE();
+    P(C, 0, 5), P(C, 0, 2), LOOP(3, 0), NL(2), P(C, 0, 1000), P(ADD, 0, 0), NS(2), CLOSE();
+    P(C, 0, -0.0), P(C, 0, 3), LOOP(3, 0), UNLESS(NL(3), P(C, 0, 0), P(PURE_OP_EQ, 0, 0)), NL(3), P(ST, M, 0), THEN();
+    NL(2), NL(3), P(ADD, 0, 0), NS(2), CLOSE();
+    P(C, 0, 1), NS(5), NL(5), P(C, 0, 4), LOOP(3, 0), NL(2), NL(3), P(ADD, 0, 0), NS(2), CLOSE();
+    P(C, 0, -2), NL(5), LOOP(3, 0), NL(2), P(C, 0, 2), P(MUL, 0, 0), NL(3), P(ADD, 0, 0), NS(2), CLOSE();
+    P(C, 0, 0), P(C, 0, 0x1p53), LOOP(3, 0), NL(2), NL(3), P(ADD, 0, 0), NS(2), UNLESS(NL(3), P(C, 0, 2), P(PURE_OP_EQ, 0, 0)), P(BREAK_, 0, 0), THEN(), CLOSE();
+    P(C, 0, 0x1p53 - 2), P(C, 0, 0x1p53), LOOP(3, 0), NL(2), NL(3), P(C, 0, 0x1p53), P(PURE_OP_SUB, 0, 0), P(ADD, 0, 0), NS(2), CLOSE();
+    NL(2), P(ST, N, 0), NL(3), P(ST, K, 0);
+    END();
+    /* LIMIT_A, _B, _C: constants that are no whole numbers within 2^53: the LOOP's fault, as of any other bounds */
+    for (int f = 0; f < 3; ++f) {
+        BEGIN();
+        P(C, 0, f == 0 ? 0.5 : 0), P(C, 0, f == 0 ? 3 : f == 1 ? 2.5 : 0x1p53 + 2), LOOP(0, 0), NL(0), P(ST, N, 0), CLOSE(), P(C, 0, 1), P(ST, N, 0);
+        END();
+    }
+    /* MARKS: said = a text; x = rounds(5); said3 = another text; i = x + rounds(7) * 1000 (the second call's frame lies
+     * higher in the arena than the first's, x under it on the stack) */
+    BEGIN();
+    PI(LOOPS_TEXT), P(NTX, 2, 0), P(TSET_, SAID, 0), PI(5), P(CALL, 1, 0), LS(1), PI(LOOPS_TEXT - 1), P(NTX, 2, 0), P(TSET_, SAID3, 0);
+    LL(1), PI(7), P(CALL, 1, 0), PI(1000), P(IMUL, 0, 0), P(IADD, 0, 0), P(ST, IV, 0);
+    END();
+    /* BREAKS: 400 loops one after another, each left by a BREAK after it made a text (the arena as each began it) */
+    BEGIN();
+    for (int r = 0; r < 400; ++r)
+        PI(0), PI(3), LOOP(0, INT), PI(LOOPS_TEXT - r), P(NTX, 2, 0), P(TSET_, SAID2, 0), P(BREAK_, 0, 0), CLOSE();
+    END();
+    /* DEEP: for a in 0 .. 4 { for b in 0 .. 5 { for c in 0 .. 6 { if c == 3 { break }; acc = acc + a * 100 + b * 10 + c };
+     * if b == a { break } }; if a == 2 { break } }; i = acc * 1000 + a * 100 + b * 10 + c */
+    BEGIN();
+    PI(0), LS(3), PI(0), PI(4), LOOP(0, INT), PI(0), PI(5), LOOP(1, INT), PI(0), PI(6), LOOP(2, INT);
+    UNLESS(LL(2), PI(3), P(ICMP, PURE_EQUAL, 0)), P(BREAK_, 0, 0), THEN();
+    LL(3), LL(0), PI(100), P(IMUL, 0, 0), P(IADD, 0, 0), LL(1), PI(10), P(IMUL, 0, 0), P(IADD, 0, 0), LL(2), P(IADD, 0, 0), LS(3), CLOSE();
+    UNLESS(LL(1), LL(0), P(ICMP, PURE_EQUAL, 0)), P(BREAK_, 0, 0), THEN(), CLOSE();
+    UNLESS(LL(0), PI(2), P(ICMP, PURE_EQUAL, 0)), P(BREAK_, 0, 0), THEN(), CLOSE();
+    LL(3), PI(1000), P(IMUL, 0, 0), LL(0), PI(100), P(IMUL, 0, 0), P(IADD, 0, 0), LL(1), PI(10), P(IMUL, 0, 0), P(IADD, 0, 0), LL(2), P(IADD, 0, 0),
+        P(ST, IV, 0);
+    END();
+    /* WALKS: xs = [1, 2, 3, 4]; ys = [5, 6]; for x in xs { for j in 0 .. 10 { if j == 2 { break }; s = s + x * j }; if x == 3 { break } };
+     * for j in 0 .. 3 { for x in xs { if x == 2 { break }; s = s + x + j }; if j == 1 { break } };
+     * for x in xs { for y in ys { if y == 5 { break } }; s = s + x } (the walk's BREAK is the runtime's, which makes
+     * the walk around it the event's again: the row read after it is xs's); n = s */
+    BEGIN();
+    P(C, 0, 1), P(LA, XS_, 0), P(C, 0, 2), P(LA, XS_, 0), P(C, 0, 3), P(LA, XS_, 0), P(C, 0, 4), P(LA, XS_, 0), P(C, 0, 0), NS(1);
+    PI(5), P(LA, YS_, 0), PI(6), P(LA, YS_, 0);
+    WALK(XS_), PI(0), PI(10), LOOP(2, INT), UNLESS(LL(2), PI(2), P(ICMP, PURE_EQUAL, 0)), P(BREAK_, 0, 0), THEN();
+    NL(1), P(ROW, XS_, 0), P(IG, ITEM(XS_, 0), 0), LL(2), P(NFROM, 0, 0), P(MUL, 0, 0), P(ADD, 0, 0), NS(1), CLOSE();
+    UNLESS(P(ROW, XS_, 0), P(IG, ITEM(XS_, 0), 0), P(C, 0, 3), P(PURE_OP_EQ, 0, 0)), P(BREAK_, 0, 0), THEN(), CLOSE();
+    PI(0), PI(3), LOOP(2, INT), WALK(XS_), UNLESS(P(ROW, XS_, 0), P(IG, ITEM(XS_, 0), 0), P(C, 0, 2), P(PURE_OP_EQ, 0, 0)), P(BREAK_, 0, 0), THEN();
+    NL(1), P(ROW, XS_, 0), P(IG, ITEM(XS_, 0), 0), P(ADD, 0, 0), LL(2), P(NFROM, 0, 0), P(ADD, 0, 0), NS(1), CLOSE();
+    UNLESS(LL(2), PI(1), P(ICMP, PURE_EQUAL, 0)), P(BREAK_, 0, 0), THEN(), CLOSE();
+    WALK(XS_), WALK(YS_), UNLESS(P(ROW, YS_, 0), P(IG, ITEM(YS_, 0), 0), PI(5), P(ICMP, PURE_EQUAL, 0)), P(BREAK_, 0, 0), THEN(), CLOSE();
+    NL(1), P(ROW, XS_, 0), P(IG, ITEM(XS_, 0), 0), P(ADD, 0, 0), NS(1), CLOSE();
+    NL(1), P(ST, N, 0);
+    END();
+    /* APART: a number's loop whose local is memory's (a loop within), and one within it that keeps its own:
+     * for a in 0 .. 4 { for b in 0 .. 3 { s = s + a * b + 0.25 }; s = s + b + a }; n = s + a */
+    BEGIN();
+    P(C, 0, 0), NS(2), P(C, 0, 0), P(C, 0, 4), LOOP(0, 0), P(C, 0, 0), P(C, 0, 3), LOOP(1, 0);
+    NL(2), NL(0), NL(1), P(MUL, 0, 0), P(ADD, 0, 0), P(C, 0, 0.25), P(ADD, 0, 0), NS(2), CLOSE();
+    NL(2), NL(1), P(ADD, 0, 0), NL(0), P(ADD, 0, 0), NS(2), CLOSE();
+    NL(2), NL(0), P(ADD, 0, 0), P(ST, N, 0);
+    END();
+    /* LONG: a loop whose block is longer than a round's stencil counts (the runtime opens and closes it), the code's
+     * own within it, each left by a BREAK: for o in 0 .. 3 { for j in 0 .. 4 { acc = acc + j; if j == 2 { break } };
+     * acc = acc + 1, 1030 times; if o == 1 { break } }; i = acc */
+    BEGIN();
+    PI(0), LS(1), PI(0), PI(3), LOOP(0, INT), PI(0), PI(4), LOOP(2, INT), LL(1), LL(2), P(IADD, 0, 0), LS(1);
+    UNLESS(LL(2), PI(2), P(ICMP, PURE_EQUAL, 0)), P(BREAK_, 0, 0), THEN(), CLOSE();
+    for (int f = 0; f < 1030; ++f) LL(1), PI(1), P(IADD, 0, 0), LS(1);
+    UNLESS(LL(0), PI(1), P(ICMP, PURE_EQUAL, 0)), P(BREAK_, 0, 0), THEN(), CLOSE();
+    LL(1), P(ST, IV, 0);
+    END();
+    /* FILL: numbers appended from a register, a constant and a slot (a step's result), 120 of them from none:
+     * for k in 0 .. 40 { xs.append(k * 1.5); xs.append(2.5); xs.append(k as a text, read again) };
+     * n = sum(xs[j] * (j + 1)), m = xs.count */
+    BEGIN();
+    P(C, 0, 0), P(C, 0, 40), LOOP(0, 0), NL(0), P(C, 0, 1.5), P(MUL, 0, 0), P(LA, XS_, 0), P(C, 0, 2.5), P(LA, XS_, 0);
+    NL(0), P(PURE_OP_NUM_TEXT, 0, 0), P(PURE_OP_NUM_PARSE, 0, 0), P(LA, XS_, 0), CLOSE();
+    P(C, 0, 0), NS(1), P(C, 0, 0), P(LC, XS_, 0), LOOP(2, 0);
+    NL(1), NL(2), P(AT_, XS_, 0), P(IG, ITEM(XS_, 0), 0), NL(2), P(C, 0, 1), P(ADD, 0, 0), P(MUL, 0, 0), P(ADD, 0, 0), NS(1), CLOSE();
+    NL(1), P(ST, N, 0), P(LC, XS_, 0), P(ST, M, 0);
+    END();
+    /* FILL_I64: i64s appended from a kept local's register, a constant and an operation that waits, then from a slot
+     * (a call's result, the call's own loop run while this one is open):
+     * for k in 0 .. 30 { ys.append(k); ys.append(-7); ys.append(k & 3) }; for k in 0 .. 9 { ys.append(square(k)) };
+     * for k in 0 .. 5 { x = put(k) } (the function's own code puts each in the call's own ys: the handler's has
+     * none of the five); i = each ys[j] + j * 1000, ^ed; m = ys.count, j = x */
+    BEGIN();
+    PI(0), PI(30), LOOP(0, INT), LL(0), P(LA, YS_, 0), PI(-7), P(LA, YS_, 0), LL(0), PI(3), BIT(AND_), P(LA, YS_, 0), CLOSE();
+    PI(0), PI(9), LOOP(0, INT), LL(0), P(CALL, 0, 0), P(LA, YS_, 0), CLOSE();
+    PI(0), PI(5), LOOP(0, INT), LL(0), P(CALL, 2, 0), LS(3), CLOSE();
+    PI(0), LS(1), P(C, 0, 0), P(LC, YS_, 0), LOOP(2, 0);
+    LL(1), NL(2), P(AT_, YS_, 0), P(IG, ITEM(YS_, 0), 0), NL(2), P(IFROM, 0, 0), PI(1000), P(IMUL, 0, 0), P(IADD, 0, 0), BIT(XOR_), LS(1), CLOSE();
+    LL(1), P(ST, IV, 0), P(LC, YS_, 0), P(ST, M, 0), LL(3), P(ST, JV, 0);
+    END();
+    /* DROPS: xs = [1 .. 6] less its last by its count, less its last by name, then four more in a loop (none left);
+     * xs.append(9); xs.append(8); less its last; ys = [5, 6] less its last; n = xs[0] * 10 + xs.count, i = ys[0]
+     * (a list an item is taken out of anywhere but its end is no typed buffer: the load says which removes take the
+     * last, so no handler here can ask the code for another) */
+    BEGIN();
+    for (int k = 1; k <= 6; ++k) P(C, 0, k), P(LA, XS_, 0);
+    P(LC, XS_, 0), P(C, 0, 1), P(PURE_OP_SUB, 0, 0), P(AT_, XS_, 0), P(LR, XS_, 0), P(XE, XS_, 0), P(LR, XS_, 0);
+    P(C, 0, 0), P(C, 0, 4), LOOP(0, 0), P(XE, XS_, 0), P(LR, XS_, 0), CLOSE();
+    P(LC, XS_, 0), P(ST, M, 0);
+    P(C, 0, 9), P(LA, XS_, 0), P(C, 0, 8), P(LA, XS_, 0), P(XE, XS_, 0), P(LR, XS_, 0);
+    PI(5), P(LA, YS_, 0), PI(6), P(LA, YS_, 0), P(LC, YS_, 0), P(C, 0, 1), P(PURE_OP_SUB, 0, 0), P(AT_, YS_, 0), P(LR, YS_, 0);
+    P(C, 0, 0), P(AT_, XS_, 0), P(IG, ITEM(XS_, 0), 0), P(C, 0, 10), P(MUL, 0, 0), P(LC, XS_, 0), P(ADD, 0, 0), P(ST, N, 0);
+    P(C, 0, 0), P(AT_, YS_, 0), P(IG, ITEM(YS_, 0), 0), P(ST, IV, 0);
+    END();
+    /* FULL: every register a value's as an item is put: thirteen i64s read from locals lie under an i64 appended (the
+     * cells' register is the lowest's, which goes to its slot); two more, and a number appended (the cells' and the
+     * bits' are the next two's); i = the fifteen, ^ed, n = xs[0], j = ys[0] */
+    BEGIN();
+    for (int k = 1; k <= 13; ++k) PI(INT64_C(0x1111111) * k), LS(k);
+    P(C, 0, 6.5), NS(14);
+    for (int k = 1; k <= 13; ++k) LL(k);
+    LL(13), P(LA, YS_, 0), LL(1), LL(2), NL(14), P(LA, XS_, 0);
+    for (int k = 0; k < 14; ++k) BIT(XOR_);
+    P(ST, IV, 0), P(C, 0, 0), P(AT_, XS_, 0), P(IG, ITEM(XS_, 0), 0), P(ST, N, 0), P(C, 0, 0), P(AT_, YS_, 0), P(IG, ITEM(YS_, 0), 0), P(ST, JV, 0);
+    END();
+    /* BOOLS: a list of bools, which a number's register holds: for k in 0 .. 12 { bs.append(k < 5) } of i64s; then
+     * for k in 0 .. 3 { bs.append(k < 2) } of numbers, a loop the load plans for the executor's lanes, in whose block
+     * it leaves a typed buffer's instructions as they were (each append there the list's own step); less its last;
+     * n = how many hold, m = bs.count */
+    BEGIN();
+    PI(0), PI(12), LOOP(0, INT), LL(0), PI(5), P(ICMP, PURE_LESS, 0), P(LA, BS_, 0), CLOSE();
+    P(C, 0, 0), P(C, 0, 3), LOOP(3, 0), NL(3), P(C, 0, 2), P(PURE_OP_LT, 0, 0), P(LA, BS_, 0), CLOSE();
+    P(XE, BS_, 0), P(LR, BS_, 0), P(C, 0, 0), NS(1), P(C, 0, 0), P(LC, BS_, 0), LOOP(2, 0);
+    UNLESS(NL(2), P(AT_, BS_, 0), P(IG, ITEM(BS_, 0), 0)), NL(1), P(C, 0, 1), P(ADD, 0, 0), NS(1), THEN(), CLOSE();
+    NL(1), P(ST, N, 0), P(LC, BS_, 0), P(ST, M, 0);
+    END();
+    CHECK(cases == LOOPS_CASES && count <= LEN(loops_code) && !depth);
+    return count;
+}
+
+/* What it is for, counted in the code's length: a handler's statement written five times over is four times that
+ * statement's words longer than the handler with it once. */
+static void loops_lengths(Spec spec, const FN *functions) {
+    enum { IV = LOOPS_I, XS_ = LOOPS_XS, YS_ = LOOPS_YS, INT = PURE_LOOP_INTEGER, AT_ = PURE_OP_INDEX_AT, BREAK_ = PURE_OP_BREAK };
+#ifdef PURE_STACK_TEST
+    static const unsigned words[] = {54, 59, 56, 79, 80, 112, 141, 33, 58, 86, 210, 166, 16 * 79, 16 * 80, 34}; /* (a step's way is 24 words longer in the builds that check) */
+#else
+    static const unsigned words[] = {54, 59, 56, 55, 56, 64, 93, 9, 58, 86, 162, 142, 16 * 55, 16 * 56, 14};
+#endif
+    O *code = loops_code;
+    for (unsigned k = 0; k < LEN(words); ++k) {
+        size_t bytes[2];
+        for (unsigned times = 1; times <= 5; times += 4) {
+            unsigned count = functions[0].length + functions[1].length + functions[2].length, start = count, depth = 0, opened[2], at;
+            PI(3), P(LA, YS_, 0), P(C, 0, 4), P(LA, XS_, 0), PI(1), LS(1), P(C, 0, 2), NS(2);
+            for (unsigned t = 0; t < times; ++t) {
+                if (k == 0) PI(0), PI(3), LOOP(0, INT), LL(1), LL(0), P(IADD, 0, 0), LS(1), CLOSE(); /* for i in 0 .. 3 { x = x + i } */
+                if (k == 1) P(C, 0, 0), P(C, 0, 3), LOOP(0, 0), NL(2), NL(0), P(ADD, 0, 0), NS(2), CLOSE(); /* the same of numbers */
+                if (k == 2) /* for i in 0 .. 3 { if i == x { break } } */
+                    PI(0), PI(3), LOOP(0, INT), UNLESS(LL(0), LL(1), P(ICMP, PURE_EQUAL, 0)), P(BREAK_, 0, 0), THEN(), CLOSE();
+                if (k == 3) LL(1), P(LA, YS_, 0);  /* ys.append(x) */
+                if (k == 4) NL(2), P(LA, XS_, 0);  /* xs.append(y) */
+                if (k == 5) LL(1), P(LA, YS_, 0), P(C, 0, 2.5), P(LA, XS_, 0);  /* ys.append(x); xs.append(2.5): an item that is a constant is the step's call */
+                if (k == 6) P(C, 0, 5), P(LA, XS_, 0), P(LC, XS_, 0), P(C, 0, 1), P(PURE_OP_SUB, 0, 0), P(AT_, XS_, 0), P(LR, XS_, 0); /* xs.append(5); xs less its last */
+                if (k == 7) P(C, 0, 2.5), P(LA, XS_, 0);  /* xs.append(2.5) */
+                if (k == 8) LL(1), PI(3), LOOP(0, INT), LL(1), LL(0), P(IADD, 0, 0), LS(1), CLOSE(); /* for i in x .. 3 { x = x + i }: a bound that is no constant */
+                if (k == 9) NL(2), P(C, 0, 3), LOOP(0, 0), NL(2), NL(0), P(ADD, 0, 0), NS(2), CLOSE(); /* the same of numbers */
+                /* an item put, and one taken off, is no step where a loop's locals are chosen: x a register's through the block */
+                if (k == 10) PI(0), PI(3), LOOP(0, INT), LL(1), P(LA, YS_, 0), LL(1), P(LA, YS_, 0), CLOSE(); /* for i in 0 .. 3 { ys.append(x); ys.append(x) } */
+                if (k == 11) /* for i in 0 .. 3 { x = x + x; xs less its last } */
+                    PI(0), PI(3), LOOP(0, INT), LL(1), LL(1), P(IADD, 0, 0), LS(1), P(LC, XS_, 0), P(C, 0, 1), P(PURE_OP_SUB, 0, 0), P(AT_, XS_, 0), P(LR, XS_, 0), CLOSE();
+                /* sixteen one after another, more than there are registers: each gives back those it took */
+                if (k == 12) for (int f = 0; f < 16; ++f) LL(1), P(LA, YS_, 0);
+                if (k == 13) for (int f = 0; f < 16; ++f) NL(2), P(LA, XS_, 0);
+                if (k == 14) LL(1), P(CALL, 2, 0), LS(1); /* x = put(x): a call of the function's own code, the item's code not written in here */
+            }
+            LL(1), P(ST, IV, 0);
+            H one = {1, start, count - start};
+            spec.in = loops_inputs, spec.ni = 1, spec.h = &one, spec.nh = 1, spec.o = code, spec.no = count;
+            if (load_functions(spec, functions, 3, &module_a) != PURE_OK || !module_a.jit) { fprintf(stderr, "emitted loops: statement %u: %s\n", k, error); abort(); }
+            bytes[times > 1] = (size_t)((const unsigned char *)module_a.jit->sites - module_a.jit->memory);
+            pure_module_release(&module_a);
+        }
+        if (bytes[1] - bytes[0] != 4 * words[k] * sizeof(uint32_t)) {
+            fprintf(stderr, "emitted loops: statement %u is %zu words of code a time, not %u\n", k, (bytes[1] - bytes[0]) / 16, words[k]);
+            abort();
+        }
+    }
+}
+#undef P
+#undef PI
+#undef LL
+#undef LS
+#undef NL
+#undef NS
+#undef BIT
+#undef BEGIN
+#undef END
+#undef LOOP
+#undef WALK
+#undef CLOSE
+#undef UNLESS
+#undef THEN
+
+/* Whether a text state is the same text in two apps. */
+static bool texts_same(const PureApp *a, const PureApp *b, uint32_t state) {
+    char first[128];
+    snprintf(first, sizeof(first), "%s", state_text(a, state));
+    return !strcmp(first, state_text(b, state));
+}
+
+static void emitted_loops(void) {
+    enum { N = LOOPS_N, M = LOOPS_M, K = LOOPS_K, LO = LOOPS_LO, HI = LOOPS_HI, IV = LOOPS_I, JV = LOOPS_J, ILO = LOOPS_ILO, IHI = LOOPS_IHI,
+           XS_ = LOOPS_XS, YS_ = LOOPS_YS, BS_ = LOOPS_BS, SAID = LOOPS_SAID, SAID2 = LOOPS_SAID2, SAID3 = LOOPS_SAID3, CASES = LOOPS_CASES };
+    static const S nums[] = {{"n", 0}, {"m", 0}, {"k", 0}, {"lo", 0}, {"hi", 0}};
+    static const T states[] = {{"i", PURE_STATE_I64, 0}, {"j", PURE_STATE_I64, 0}, {"ilo", PURE_STATE_I64, 0}, {"ihi", PURE_STATE_I64, 0},
+                               {"let.xs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}, {"let.ys", 3 | (uint32_t)PURE_LIST_ROWS << 8, 1},
+                               {"let.bs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 2}, {"said", 1, 0}, {"said2", 1, 0}, {"said3", 1, 0}};
+    static const RF of_number[] = {{"v", 0, 0}}, of_i64[] = {{"v", 3, 0}}, of_bool[] = {{"v", 2, 0}};
+    static const R records[] = {{"One", of_number, 1}, {"Big", of_i64, 1}, {"Flag", of_bool, 1}};
+    static const char *const constants[] = {""};
+    FN functions[3];
+    unsigned count = loops_cases(functions);
+    Spec spec = {nums, LEN(nums), loops_inputs, CASES, NULL, 0, loops_handlers, CASES, loops_code, count, NULL, 0, states, LEN(states),
+                 constants, 1, NULL, 0, records, LEN(records), NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load_functions(spec, functions, 3, &module_a) != PURE_OK) { fprintf(stderr, "emitted loops: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load_functions(spec, functions, 3, &module_b) == PURE_OK && !module_b.jit);
+    bool made = module_a.jit != NULL; /* (none where the emitter makes no code for the machine) */
+#if defined(__aarch64__) && defined(__linux__)
+    CHECK(made);
+#endif
+    CHECK(module_a.list_buffer[XS_] && module_a.list_buffer[YS_] && module_a.list_buffer[BS_]);
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+#define BOTH(...) for (PureApp *app = &a; app; app = app == &a ? &b : NULL) { __VA_ARGS__; }
+#define SAME() (ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.grown == b.grown && a.spent == b.spent && \
+                !memcmp(a.values, b.values, (IHI + 1) * sizeof(*a.values)) && texts_same(&a, &b, SAID) && texts_same(&a, &b, SAID2) && \
+                texts_same(&a, &b, SAID3))
+#ifdef PURE_STACK_TEST
+#define STEPPED() pure_emit_steps
+#else
+#define STEPPED() UINT64_C(0)
+#endif
+    unsigned events = 0, faults = 0;
+    uint64_t ranged = 0;
+    /* The bounds of an i64's loop, each pair both ways and against this C. */
+    static const int64_t wholes[][2] = {{0, 3}, {0, 0}, {3, 0}, {-2, 2}, {5, 6}, {INT64_MAX - 2, INT64_MAX}, {INT64_MIN, INT64_MIN + 2},
+                                        {INT64_MIN, INT64_MAX}, {INT64_MAX, INT64_MIN}, {-1, INT64_MAX}, {7, 7}, {INT64_MIN, INT64_MIN},
+                                        {INT64_MAX - 1, INT64_MAX}, {-9, 0}, {0, 40}};
+    for (size_t p = 0; p < LEN(wholes); ++p) {
+        const int64_t low = wholes[p][0], high = wholes[p][1];
+        BOTH(app->values[ILO].i64 = low, app->values[IHI].i64 = high, app->values[IV].i64 = app->values[JV].i64 = -5, app->values[N].num = -5)
+        const uint64_t before = STEPPED();
+        PureResult ra = press(&a, LOOPS_RANGE), rb = press(&b, LOOPS_RANGE);
+        ranged += STEPPED() - before;
+        int64_t acc = 0, v = 77, rounds = 0;
+        for (uint64_t k = 0, n = high > low ? (uint64_t)high - (uint64_t)low : 0; k < n; ++k) {
+            v = (int64_t)((uint64_t)low + k), acc ^= v ^ (rounds << 8);
+            if (++rounds == 5) break;
+        }
+        if (!SAME() || rb != PURE_OK || b.values[IV].i64 != acc || b.values[JV].i64 != v || b.values[N].num != (double)rounds) {
+            fprintf(stderr, "emitted loops: from %lld to %lld: result %d and %d, work %llu and %llu, i %lld and %lld (wanted %lld), j %lld and %lld "
+                            "(wanted %lld), n %g and %g (wanted %lld)\n", (long long)low, (long long)high, ra, rb, (unsigned long long)a.work,
+                    (unsigned long long)b.work, (long long)a.values[IV].i64, (long long)b.values[IV].i64, (long long)acc,
+                    (long long)a.values[JV].i64, (long long)b.values[JV].i64, (long long)v, a.values[N].num, b.values[N].num, (long long)rounds);
+            abort();
+        }
+        ++events;
+    }
+    /* And a number's: no whole number within 2^53, the LOOP's fault. */
+    static const double numbers[][2] = {{0, 5}, {2, 2}, {5, 2}, {-3, 2}, {0.5, 3}, {0, 2.5}, {0x1p53 - 2, 0x1p53}, {0x1p53, 0x1p53 + 2},
+                                        {-0x1p53, -0x1p53 + 3}, {-0.0, 3}, {0, -0.0}, {-0x1p53 - 2, 0}, {-0x1p53, 0x1p53}, {1e300, 2e300},
+                                        {3, 1e15}, {-0.0, 0.0}, {-7, -6}, {0, 0x1p53 + 2}, {-0.5, -0.5}, {4, 3.5}};
+    for (size_t p = 0; p < LEN(numbers); ++p) {
+        const double low = numbers[p][0], high = numbers[p][1];
+        BOTH(app->values[LO].num = low, app->values[HI].num = high, app->values[N].num = app->values[M].num = app->values[K].num = -5,
+             app->values[IV].i64 = -5)
+        const uint64_t before = STEPPED();
+        PureResult ra = press(&a, LOOPS_RANGE_NUM), rb = press(&b, LOOPS_RANGE_NUM);
+        ranged += STEPPED() - before;
+        const bool whole_ = fabs(low) <= 0x1p53 && fabs(high) <= 0x1p53 && low == floor(low) && high == floor(high);
+        double acc = 0, v = 77, first = -5;
+        int64_t rounds = 0;
+        for (uint64_t k = 0, n = whole_ && high > low ? (uint64_t)(high - low) : 0; k < n; ++k) {
+            v = k ? low + (double)k : low, first = k ? first : v, acc = acc + v + (double)rounds;
+            if (++rounds == 5) break;
+        }
+        bool right = whole_ ? rb == PURE_OK && !memcmp(&b.values[N].num, &acc, 8) && !memcmp(&b.values[K].num, &v, 8) &&
+                                  !memcmp(&b.values[M].num, &first, 8) && b.values[IV].i64 == rounds
+                            : rb != PURE_OK && b.fault == PURE_FAULT_LIMIT && b.values[N].num == -5;
+        if (!SAME() || !right) {
+            fprintf(stderr, "emitted loops: from %.17g to %.17g: result %d and %d, fault %d at %u and %d at %u, work %llu and %llu, n %.17g and %.17g "
+                            "(wanted %.17g), k %.17g and %.17g (wanted %.17g), m %.17g and %.17g (wanted %.17g)\n", low, high, ra, rb, a.fault,
+                    (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc, (unsigned long long)a.work, (unsigned long long)b.work, a.values[N].num,
+                    b.values[N].num, acc, a.values[K].num, b.values[K].num, v, a.values[M].num, b.values[M].num, first);
+            abort();
+        }
+        ++events, faults += !whole_;
+    }
+    /* The answers of the others, as this C computes them. */
+    struct { bool has_i, has_j, has_n, has_m, has_k, limit; int64_t i, j; double n, m, k; } wanted[CASES] = {{0}};
+    int64_t acc = 0, x, y, z;
+    double s = 0;
+    uint64_t bits = 0;
+    for (int64_t v = 0; v < 3; ++v) bits = bits << 3 ^ (uint64_t)v;
+    for (int64_t v = -2; v < 2; ++v) bits = bits << 3 ^ (uint64_t)v;
+    bits ^= (uint64_t)INT64_MIN, bits ^= (uint64_t)(INT64_MIN + 1);
+    for (int64_t v = 0; v <= 70000; ++v) bits ^= (uint64_t)v;
+    bits += 2 + 3 + 4 + 5;
+    for (int64_t v = -5; v < 2; ++v) bits ^= (uint64_t)v;
+    for (x = 0; x < 5; ++x) s = s + (double)x;
+    for (x = -3; x < 2; ++x) s = s * 2 + (double)x;
+    for (x = 0; x < 3; ++x) s = s + (double)x;
+    for (x = 1; x < 4; ++x) s = s + (double)x;
+    for (x = -2; x < 1; ++x) s = s * 2 + (double)x;
+    for (x = 0; x <= 2; ++x) s = s + (double)x;
+    s = s + (0x1p53 - 2 - 0x1p53) + (0x1p53 - 1 - 0x1p53);
+    wanted[LOOPS_KNOWN].has_i = wanted[LOOPS_KNOWN].has_j = wanted[LOOPS_KNOWN].has_n = wanted[LOOPS_KNOWN].has_m = wanted[LOOPS_KNOWN].has_k = true;
+    wanted[LOOPS_KNOWN].i = (int64_t)bits, wanted[LOOPS_KNOWN].j = INT64_MIN + 1, wanted[LOOPS_KNOWN].n = s, wanted[LOOPS_KNOWN].m = -0.0,
+    wanted[LOOPS_KNOWN].k = 0x1p53 - 1;
+    wanted[LOOPS_LIMIT_A].limit = wanted[LOOPS_LIMIT_B].limit = wanted[LOOPS_LIMIT_C].limit = true;
+    s = 0;
+    int64_t called[2] = {0, 0};
+    for (int c = 0; c < 2; ++c)
+        for (int64_t k = c ? 7 : 5, a_ = 0; a_ < 3; ++a_) {
+            called[c] += (k + a_) * (k + a_);
+            for (int64_t b_ = 0; b_ < 2; ++b_) called[c] += (b_ + k) * (b_ + k);
+        }
+    wanted[LOOPS_MARKS].has_i = true, wanted[LOOPS_MARKS].i = called[0] + called[1] * 1000;
+    for (acc = 0, x = 0; x < 4; ++x) {
+        for (y = 0; y < 5; ++y) {
+            for (z = 0; z < 6 && z != 3; ++z) acc += x * 100 + y * 10 + z;
+            if (y == x) break;
+        }
+        if (x == 2) break;
+    }
+    wanted[LOOPS_DEEP].has_i = true, wanted[LOOPS_DEEP].i = acc * 1000 + x * 100 + y * 10 + z;
+    wanted[LOOPS_WALKS].has_n = true, wanted[LOOPS_WALKS].n = (1 + 2 + 3) + (1 + 0) + (1 + 1) + (1 + 2 + 3 + 4);
+    for (int a_ = 0; a_ < 4; ++a_) {
+        for (int b_ = 0; b_ < 3; ++b_) s = s + a_ * b_ + 0.25;
+        s = s + 2 + a_;
+    }
+    wanted[LOOPS_APART].has_n = true, wanted[LOOPS_APART].n = s + 3;
+    wanted[LOOPS_LONG].has_i = true, wanted[LOOPS_LONG].i = 2 * (0 + 1 + 2 + 1030);
+    double filled[120];
+    for (int k = 0; k < 40; ++k) filled[3 * k] = k * 1.5, filled[3 * k + 1] = 2.5, filled[3 * k + 2] = k;
+    for (s = 0, x = 0; x < 120; ++x) s = s + filled[x] * (double)(x + 1);
+    wanted[LOOPS_FILL].has_n = wanted[LOOPS_FILL].has_m = true, wanted[LOOPS_FILL].n = s, wanted[LOOPS_FILL].m = 120;
+    for (acc = 0, x = 0; x < 99; ++x) acc ^= (x < 90 ? x % 3 == 0 ? x / 3 : x % 3 == 1 ? -7 : (x / 3) & 3 : (x - 90) * (x - 90)) + x * 1000;
+    wanted[LOOPS_FILL_I64].has_i = wanted[LOOPS_FILL_I64].has_j = wanted[LOOPS_FILL_I64].has_m = true;
+    wanted[LOOPS_FILL_I64].i = acc, wanted[LOOPS_FILL_I64].j = 4, wanted[LOOPS_FILL_I64].m = 99;
+    wanted[LOOPS_DROPS].has_i = wanted[LOOPS_DROPS].has_n = wanted[LOOPS_DROPS].has_m = true, wanted[LOOPS_DROPS].i = 5, wanted[LOOPS_DROPS].n = 91,
+    wanted[LOOPS_DROPS].m = 0;
+    for (acc = 0, x = 1; x <= 13; ++x) acc ^= INT64_C(0x1111111) * x;
+    wanted[LOOPS_FULL].has_i = wanted[LOOPS_FULL].has_j = wanted[LOOPS_FULL].has_n = true;
+    wanted[LOOPS_FULL].i = acc ^ INT64_C(0x1111111) ^ INT64_C(0x1111111) * 2, wanted[LOOPS_FULL].j = INT64_C(0x1111111) * 13, wanted[LOOPS_FULL].n = 6.5;
+    wanted[LOOPS_BOOLS].has_n = wanted[LOOPS_BOOLS].has_m = true, wanted[LOOPS_BOOLS].n = 7, wanted[LOOPS_BOOLS].m = 14;
+    /* Each as the lists are first met (no column yet: its first item is the step's), again (the column of the event
+     * before), and with the lists not held as buffers (each item the step's: the pin taken off here). */
+    uint64_t steps[3][CASES] = {{0}};
+    for (unsigned round = 0; round < 3; ++round) {
+        BOTH(app->lists[XS_]->pinned = app->lists[YS_]->pinned = app->lists[BS_]->pinned = round < 2)
+        for (uint32_t k = LOOPS_KNOWN; k < CASES; ++k) {
+            BOTH(app->values[N].num = app->values[M].num = app->values[K].num = -5, app->values[IV].i64 = app->values[JV].i64 = -5)
+            const uint64_t before = STEPPED();
+            PureResult ra = press(&a, k), rb = press(&b, k);
+            steps[round][k] = STEPPED() - before;
+            bool right = rb == PURE_OK && (!wanted[k].has_i || b.values[IV].i64 == wanted[k].i) && (!wanted[k].has_j || b.values[JV].i64 == wanted[k].j) &&
+                         (!wanted[k].has_n || b.values[N].num == wanted[k].n) && (!wanted[k].has_m || !memcmp(&b.values[M].num, &wanted[k].m, 8)) &&
+                         (!wanted[k].has_k || b.values[K].num == wanted[k].k);
+            if (wanted[k].limit) right = rb != PURE_OK && b.fault == PURE_FAULT_LIMIT && b.values[N].num == -5, faults += right;
+            if (k == LOOPS_MARKS) {
+                char first[32], third[32], last[32];
+                snprintf(first, sizeof(first), "%lld", (long long)LOOPS_TEXT), snprintf(third, sizeof(third), "%lld", (long long)LOOPS_TEXT - 1);
+                snprintf(last, sizeof(last), "%lld", (long long)called[1]);
+                right = right && !strcmp(state_text(&b, SAID), first) && !strcmp(state_text(&b, SAID3), third) && !strcmp(state_text(&b, SAID2), last);
+            }
+            if (!SAME() || !right) {
+                fprintf(stderr, "emitted loops: case %u (instruction %u), round %u: result %d and %d, fault %d at %u and %d at %u, work %llu and %llu, "
+                                "grown %lld and %lld, i %lld and %lld (wanted %lld), j %lld and %lld, n %.17g and %.17g (wanted %.17g), m %g and %g\n",
+                        (unsigned)k, (unsigned)loops_handlers[k].start, round, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc,
+                        (unsigned long long)a.work, (unsigned long long)b.work, (long long)a.grown, (long long)b.grown, (long long)a.values[IV].i64,
+                        (long long)b.values[IV].i64, (long long)wanted[k].i, (long long)a.values[JV].i64, (long long)b.values[JV].i64, a.values[N].num,
+                        b.values[N].num, wanted[k].n, a.values[M].num, b.values[M].num);
+                abort();
+            }
+            ++events;
+        }
+    }
+    BOTH(app->lists[XS_]->pinned = app->lists[YS_]->pinned = app->lists[BS_]->pinned = true)
+    /* (a BREAK left the arena as its loop began it, 400 times: no text of the 400 is held past its loop) */
+    CHECK(a.arena.capacity == b.arena.capacity && a.arena.capacity <= 4096);
+#ifdef PURE_STACK_TEST
+    /* The steps the emitted code called. A count's loop and its BREAK are none: the bounds' handlers, DEEP, APART and
+     * LONG call no step at all (the runtime's opening of LONG's long loop is no instruction's step), MARKS and BREAKS
+     * the texts' alone (a NUM_TEXT and a TEXT_SET: twice in MARKS' handler and in each of its functions' eighteen
+     * rounds, once in each of the 400 loops), WALKS its 23 ROWs and its literals' six items. An item that is a
+     * constant is a step wherever it is put (FILL's 40 and FILL_I64's 30 in their loops, DROPS' ten); any other the
+     * code puts is a step where the list has no column yet or its column no room (the first event: ys's column grown
+     * in FILL_I64, its first WALKS' literal's, and the first item a call of put puts, in a new list that is the
+     * call's own; xs's grown in FILL, bs's first in BOOLS), and none else: FILL's other 80 are its texts made and
+     * read, DROPS' other six its INDEX_LASTs, BOOLS' 4 an INDEX_LAST and the appends of the loop left to the lanes.
+     * With the lists not held as buffers each item appended, taken off and read is a step, but what a call of put
+     * puts: its list is held as one whatever the handler's is. */
+    static const uint64_t stepped[3][LOOPS_CASES] = {{0, 0, 0, 0, 0, 0, 40, 800, 0, 29, 0, 0, 121, 32, 16, 0, 5}, {0, 0, 0, 0, 0, 0, 40, 800, 0, 29, 0, 0, 120, 30, 16, 0, 4},
+                                                     {0, 0, 0, 0, 0, 0, 40, 800, 0, 23 + 6 + 23, 0, 0, 80 + 120 + 120, 99 + 99, 6 + 10 + 8 + 2, 2 + 2, 4 + 12 + 1 + 14}};
+    for (unsigned round = 0; made && round < 3; ++round)
+        for (unsigned k = 0; k < CASES; ++k)
+            if (steps[round][k] != stepped[round][k]) {
+                fprintf(stderr, "emitted loops: case %u, round %u: the emitted code called %llu steps, not %llu\n", k, round,
+                        (unsigned long long)steps[round][k], (unsigned long long)stepped[round][k]);
+                abort();
+            }
+    CHECK(!ranged);
+#else
+    (void)steps, (void)ranged;
+#endif
+    /* Under every work budget: the same result, fault, place, work, what is held and states. */
+    unsigned passed = 0;
+    BOTH(app->values[ILO].i64 = -3, app->values[IHI].i64 = INT64_MAX, app->values[LO].num = -0.0, app->values[HI].num = 0x1p53)
+    for (uint64_t budget = 1; budget <= 700; ++budget) {
+        pure_app_work(&a, budget), pure_app_work(&b, budget);
+        for (uint32_t k = 0; k < CASES; ++k) {
+            PureResult ra = press(&a, k), rb = press(&b, k);
+            if (!SAME()) {
+                fprintf(stderr, "emitted loops: case %u under %llu of work: result %d and %d, fault %d at %u and %d at %u, work %llu and %llu\n", (unsigned)k,
+                        (unsigned long long)budget, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc, (unsigned long long)a.work,
+                        (unsigned long long)b.work);
+                abort();
+            }
+            passed += ra == PURE_OK, ++events, faults += ra != PURE_OK;
+        }
+    }
+    CHECK(passed > 700 && passed < 700 * CASES);
+    pure_app_work(&a, 0), pure_app_work(&b, 0);
+    /* Under memory budgets, of every size an item more or less: the fault at the item that passes it. */
+    unsigned held = 0;
+    for (size_t memory = 1; memory <= 1000; memory += memory < 64 ? 1 : 8) {
+        pure_app_memory(&a, memory), pure_app_memory(&b, memory);
+        for (uint32_t k = LOOPS_WALKS; k < CASES; k += k == LOOPS_WALKS ? LOOPS_FILL - LOOPS_WALKS : 1) {
+            PureResult ra = press(&a, k), rb = press(&b, k);
+            if (!SAME() || (ra != PURE_OK && a.fault != PURE_FAULT_MEMORY)) {
+                fprintf(stderr, "emitted loops: case %u under %zu bytes: result %d and %d, fault %d at %u and %d at %u, work %llu and %llu, grown %lld and %lld\n",
+                        (unsigned)k, memory, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc, (unsigned long long)a.work,
+                        (unsigned long long)b.work, (long long)a.grown, (long long)b.grown);
+                abort();
+            }
+            held += ra == PURE_OK, ++events, faults += ra != PURE_OK;
+        }
+    }
+    CHECK(held > 100 && faults > 100);
+    pure_app_memory(&a, 0), pure_app_memory(&b, 0);
+#undef BOTH
+#undef SAME
+#undef STEPPED
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_b);
+    pure_module_release(&module_a);
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (made) loops_lengths(spec, functions);
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"emitted_loops\":{\"cases\":%u,\"events\":%u,\"faults\":%u,\"passed\":%u,\"held\":%u}}\n", (unsigned)CASES, events, faults, passed, held);
+}
+
 /* A number's MOD and FLOORDIV in the emitted code (docs/design/030). By a constant power of two from 1 to 2^971: of any
  * number, a product with the constant's inverse and its floor, no division, no way out. Else of two whole numbers below
  * 2^53 in size the code's own integer division (a zero's sign as the runtime has it), and of any other pair the
@@ -13033,6 +13606,7 @@ int main(void) {
     emitted_bytes();
     emitted_rounds();
     emitted_locals();
+    emitted_loops();
     emitted_wholes();
     emitted_branches();
     emitted_calls();

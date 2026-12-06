@@ -104,21 +104,42 @@ static inline void pure_buffer_set(PureList *list, int64_t *cells, size_t at, in
     ++list->version;
 }
 
-/* An item of bits at its end, as pure_list_insert there; false where its column has no room for one more (the list's
- * own function grows it, or refuses the item past PURE_LIST_ITEMS). */
-static inline bool pure_buffer_append(PureList *list, int64_t *cells, int64_t bits) {
-    if (list->count >= list->room || list->count >= PURE_LIST_ITEMS) return false;
+/* Whether its column has room for one more item (where it has none the list's own function grows it, or refuses the
+ * item past PURE_LIST_ITEMS). */
+static inline bool pure_buffer_room(const PureList *list) {
+    return list->count < list->room && list->count < PURE_LIST_ITEMS;
+}
+
+/* An item of bits at its end, which has room for it: as pure_list_insert there. In two parts, the item and the bytes
+ * the list says it holds: each is a text the emitted code's stencils are compiled from (tools/stencils.py), and one
+ * function of the three things needs more registers than a stencil has. */
+static inline void pure_buffer_item(PureList *list, int64_t *cells, int64_t bits) {
     cells[list->count++] = bits;
-    list->bytes += list->layout.number_bytes;
     ++list->version;
+}
+static inline void pure_buffer_longer(PureList *list) {
+    list->bytes += list->layout.number_bytes;
+}
+
+/* An item of bits at its end; false where its column has no room for one more. */
+static inline bool pure_buffer_append(PureList *list, int64_t *cells, int64_t bits) {
+    if (!pure_buffer_room(list)) return false;
+    pure_buffer_item(list, cells, bits);
+    pure_buffer_longer(list);
     return true;
 }
 
-/* Its last item taken off (it has one), as pure_list_remove of it. */
-static inline void pure_buffer_drop(PureList *list) {
+/* Its last item taken off (it has one), as pure_list_remove of it: in the same two parts. */
+static inline void pure_buffer_take(PureList *list) {
     --list->count;
-    list->bytes -= list->layout.number_bytes;
     ++list->version;
+}
+static inline void pure_buffer_shorter(PureList *list) {
+    list->bytes -= list->layout.number_bytes;
+}
+static inline void pure_buffer_drop(PureList *list) {
+    pure_buffer_take(list);
+    pure_buffer_shorter(list);
 }
 
 #endif

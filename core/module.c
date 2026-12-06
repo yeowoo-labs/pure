@@ -3152,25 +3152,11 @@ static inline bool charge(PureApp *app, uint64_t instructions) {
     return true;
 }
 
-/* What a state (or an event's list) holds: its stored form, and what the
- * app keeps for it besides while the event runs (a list's records to save
- * and to undo). */
-typedef struct { size_t stored, kept; } Held;
-
 static inline Held list_held(const PureApp *app, const PureList *list) {
     return (Held){pure_list_size(list), pure_list_changes(list).size + pure_undo_size(&app->undo) + pure_list_extra(list)};
 }
 
 static inline Held text_held(const PureApp *app, uint32_t text) { return (Held){pure_draft_size(app->texts[text]), 0}; }
-
-/* A state of the event running went from before to after: false once what
- * the event has added passes the memory budget (in stored form, as the
- * budget counts), or what it holds for it all passes its room. */
-static inline bool grows(PureApp *app, Held before, Held after) {
-    app->grown += (int64_t)after.stored - (int64_t)before.stored;
-    app->spent += (int64_t)(after.stored + after.kept) - (int64_t)(before.stored + before.kept);
-    return (!app->memory || app->grown <= (int64_t)app->memory) && app->spent <= (int64_t)app->room;
-}
 
 static bool reserve(PureArena *arena, size_t more) {
     if (more <= arena->capacity - arena->used) return true;
@@ -4586,12 +4572,11 @@ static inline __attribute__((always_inline)) int enter_loop(Frame *frame, const 
     bool integer = arg & PURE_LOOP_INTEGER;
     uint64_t count = 0;
     frame->fault_pc = pc;
-    if (integer) count = high.i64 > low.i64 ? (uint64_t)high.i64 - (uint64_t)low.i64 : 0;
-    else if (!(fabs(low.num) <= 0x1p53 && fabs(high.num) <= 0x1p53 && low.num == floor(low.num) &&
-               high.num == floor(high.num))) {
+    if (integer) count = PURE_LOOP_COUNT(low.i64, high.i64);
+    else if (!PURE_LOOP_WHOLE(low.num, high.num)) {
         frame->kind = PURE_FAULT_LIMIT;
         return STEP_FAULT;
-    } else count = high.num > low.num ? (uint64_t)(high.num - low.num) : 0;
+    } else count = PURE_LOOP_COUNT_NUM(low.num, high.num);
     *next = pc + 1;
     if (!count) {
         *next += length;

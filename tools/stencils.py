@@ -693,17 +693,56 @@ def shapes():
         'CELL_SET_NUM': spec('store', ('raw', '((double *)p1)[at] = p3', ('x', 'x', 'd', 'd'), (),
                                        f'uint64_t at = (uint64_t)p2; if (__builtin_expect(at >= ((const PureList *)p0)->count, 0)) {{ lose2_{OTHER}(); return; }}')),
         'LIST_CHANGED': spec('store', ('raw', '++((PureList *)p0)->version', ('x',))),
-        # a loop's round, as the executor's iterate makes it (core/module.c), in pieces no bigger than the compiler
-        # keeps in its own registers: the address a constant past another; the work an event may count (the app's
-        # budget, or the default); the arena as the loop began; the round counted, the other way out where the rounds
-        # are done; the round's work counted, or the fault; the loop's value in its local (a number's, an i64's); and
-        # the loop closed
+        # an item at a typed buffer's end and its last item taken off, as the executor's buffer_step does them
+        # (core/module.c) with the list's own functions, each in the parts the compiler makes without a frame. An item:
+        # the list's cells where it is held as a buffer and its column has room for one more (the other way out where
+        # not); the item's 8 bytes there, from an i64's register (from a number's, gcc 14 makes a frame); the bytes the list says it holds; what
+        # the event holds moved by them; and that held to what the app may hold, or the fault. The last item: the list
+        # held as a buffer and the position its last (the other way out where not); the item off; the bytes; what the
+        # event holds; and the same check.
+        'BUFFER_END': spec('set', ('raw', '(i64)cells', ('x',), (),
+                                   'const PureList *list = (const PureList *)p0; int64_t *cells = pure_buffer_cells(list); '
+                                   f'if (__builtin_expect(!(cells && pure_buffer_room(list)), 0)) {{ lose2_{OTHER}(); return; }}')),
+        'BUFFER_ITEM': spec('store', ('raw', 'pure_buffer_item((PureList *)p0, (int64_t *)p1, p2)', ('x', 'x', 'x'))),
+        'BUFFER_LONGER': spec('store', ('raw', 'pure_buffer_longer((PureList *)p0)', ('x',))),
+        'HELD_MORE': spec('store', ('raw', 'HELD_MOVED(app, more, more)', ('x', 'x'), (),
+                                    'PureApp *app = (PureApp *)p0; int64_t more = (int64_t)((const PureList *)p1)->layout.number_bytes;')),
+        'HELD_WITHIN': spec('store', ('raw', '(void)0', ('x',), (),
+                                      f'if (__builtin_expect(!HELD_WITHIN((const PureApp *)p0), 0)) {{ lose2_{FAULT["MEMORY"]}(); return; }}')),
+        'BUFFER_LAST': spec('store', ('raw', '(void)0', ('x', 'd'), (),
+                                      'const PureList *list = (const PureList *)p0; '
+                                      f'if (__builtin_expect(!(pure_buffer_cells(list) && (size_t)p1 + 1 == list->count), 0)) {{ lose2_{OTHER}(); return; }}')),
+        'BUFFER_TAKE': spec('store', ('raw', 'pure_buffer_take((PureList *)p0)', ('x',))),
+        'BUFFER_SHORTER': spec('store', ('raw', 'pure_buffer_shorter((PureList *)p0)', ('x',))),
+        'HELD_LESS': spec('store', ('raw', 'HELD_MOVED(app, -less, -less)', ('x', 'x'), (),
+                                    'PureApp *app = (PureApp *)p0; int64_t less = (int64_t)((const PureList *)p1)->layout.number_bytes;')),
+        # a count's loop in the code, its place among the frame's loops (core/module-run.h's Loop) holding the four things
+        # the code reads of it again: where the arena was, how many rounds, which round, the low bound. What else the
+        # executor keeps there, and in the frame for it (where its block begins and ends, what kind it is, where its
+        # local lies, the block's end around it), is what its own loop reads to find its way: the code's way is the code.
+        # In pieces no bigger than the compiler keeps in its own registers: the address a constant past another; the
+        # work an event may count (the app's budget, or the default); how many rounds the bounds give, as the
+        # executor's enter_loop counts them (an i64's pair; a number's pair, each a whole number within 2^53 or the
+        # fault), the other way out where none; the loop opened (p0: the frame, p1: its place, p2: the rounds, p3: the
+        # low bound); a round, as the executor's iterate makes it: the arena as the loop began, the round counted (the
+        # other way out where the rounds are done), the round's work counted or the fault; and the loop closed
         'OFFSET': spec('set', ('raw', '(i64)((uint64_t)p0 + (uint64_t)kI0)', ('x',), ('I',))),
         'BUDGET': spec('set', ('raw', '(i64)(app->work_budget ? app->work_budget : PURE_WORK_DEFAULT)', ('x',), (), 'const PureApp *app = (const PureApp *)p0;')),
+        'LOOP_COUNT': spec('set', ('raw', '(i64)count', ('x', 'x'), (),
+                                   f'uint64_t count = PURE_LOOP_COUNT(p0, p1); if (__builtin_expect(!count, 0)) {{ lose2_{OTHER}(); return; }}')),
+        'LOOP_COUNT_NUM': spec('set', ('raw', '(i64)count', ('d', 'd'), (),
+                                       f'if (__builtin_expect(!PURE_LOOP_WHOLE(p0, p1), 0)) {{ lose2_{FAULT["LIMIT"]}(); return; }} '
+                                       f'uint64_t count = PURE_LOOP_COUNT_NUM(p0, p1); if (__builtin_expect(!count, 0)) {{ lose2_{OTHER}(); return; }}')),
+        'LOOP_OPEN': spec('store', ('raw', 'loop->mark = ((const Frame *)p0)->arena->used', ('x', 'x', 'x', 'x'), (),
+                                    'Loop *loop = (Loop *)p1; loop->count = (uint64_t)p2, loop->k = 0; loop->low.i64 = p3;')),
+        'LOOP_OPEN_NUM': spec('store', ('raw', 'loop->mark = ((const Frame *)p0)->arena->used', ('x', 'x', 'x', 'd'), (),
+                                        'Loop *loop = (Loop *)p1; loop->count = (uint64_t)p2, loop->k = 0; loop->low.num = p3;')),
+        'LOOP_ENTER': spec('store', ('raw', '++((Frame *)p0)->depth', ('x',))),
         'ROUND_ARENA': spec('store', ('raw', '((Frame *)p0)->arena->used = ((const Loop *)p1)->mark', ('x', 'x'))),
         'ROUND_COUNT': spec('store', ('raw', '(void)0', ('x',), (), f'Loop *loop = (Loop *)p0; if (++loop->k >= loop->count) {{ lose2_{OTHER}(); return; }}')),
         'ROUND_WORK': spec('store', ('raw', 'app->work += kI0', ('x', 'x'), ('I',),
                                      f'PureApp *app = (PureApp *)p0; if (__builtin_expect((uint64_t)kI0 > (uint64_t)p1 - app->work, 0)) {{ lose2_{FAULT["WORK"]}(); return; }}')),
+        'LOOP_CLOSE': spec('store', ('raw', '--((Frame *)p0)->depth', ('x',))),
         # a call written in where it is opens no frame: what the executor's call counts for one (enter_call's grows) is
         # held here against the event's room, and not added (the body has no step that reads the count). grows holds the
         # event's growth against the budget too: that is as the last step that grew a state left it, which faulted if it
@@ -711,10 +750,7 @@ def shapes():
         'CALL_ROOM': spec('store', ('raw', '(void)0', ('x',), ('I',),
                                     f'const PureApp *app = (const PureApp *)p0; if (__builtin_expect(app->spent + (int64_t)kI0 > (int64_t)app->room, 0)) {{ lose2_{FAULT["MEMORY"]}(); return; }}')),
         'CALL_SPENT': spec('store', ('raw', 'app->spent += (int64_t)kI0', ('x',), ('I',), 'PureApp *app = (PureApp *)p0;')),
-        'ROUND_NUM': spec('store', ('raw', 'loop->slot->num = loop->low.num + (double)loop->k', ('x',), (), 'Loop *loop = (Loop *)p0;')),
-        'ROUND_I64': spec('store', ('raw', 'loop->slot->i64 = (int64_t)((uint64_t)loop->low.i64 + loop->k)', ('x',), (), 'Loop *loop = (Loop *)p0;')),
-        'LOOP_DONE': spec('store', ('raw', '(frame->end = loop->outer, --frame->depth)', ('x', 'x'), (), 'Frame *frame = (Frame *)p0; const Loop *loop = (const Loop *)p1;')),
-        # the loop's value where its local is a register's (the emitter keeps it there through the loop's block)
+        # the loop's value in a round (the emitter keeps its local in a register through the loop's block, or stores it)
         'ROUND_NUM_IN': spec('set', ('raw', '((const Loop *)p0)->low.num + (double)((const Loop *)p0)->k', ('x',)), out='d'),
         'ROUND_I64_IN': spec('set', ('raw', '(i64)((uint64_t)((const Loop *)p0)->low.i64 + ((const Loop *)p0)->k)', ('x',))),
         # a slot whole to another slot (the two slots' addresses), as the executor copies a value of any kind

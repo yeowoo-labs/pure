@@ -108,6 +108,24 @@ enum { PLAN_BUFFER = PLAN_RECUR };
 static inline uint32_t list_of(uint32_t arg) { return arg & 0xFFFF; }
 static inline uint32_t item_field(uint32_t arg) { return arg >> 16; }
 
+/* What a state (or an event's list) holds: its stored form, and what the
+ * app keeps for it besides while the event runs (a list's records to save
+ * and to undo). */
+typedef struct { size_t stored, kept; } Held;
+
+/* A state of the event running went from before to after: false once what
+ * the event has added passes the memory budget (in stored form, as the
+ * budget counts), or what it holds for it all passes its room. Its two parts are macros, and here: each is a text the
+ * emitted code's stencils are compiled from too (tools/stencils.py), which count an item appended to a typed buffer
+ * as the executor's step counts it. */
+#define HELD_MOVED(app, stored, all) ((app)->grown += (stored), (app)->spent += (all))
+#define HELD_WITHIN(app) ((!(app)->memory || (app)->grown <= (int64_t)(app)->memory) && (app)->spent <= (int64_t)(app)->room)
+static inline bool grows(PureApp *app, Held before, Held after) {
+    HELD_MOVED(app, (int64_t)after.stored - (int64_t)before.stored,
+               (int64_t)(after.stored + after.kept) - (int64_t)(before.stored + before.kept));
+    return HELD_WITHIN(app);
+}
+
 /* Where a value's bytes lie (PureBytes.source): in the event's payload, the app's copy of what it was given, the module's
  * constants, a text (owner: which), the event's arena, the arguments given, or held by name (owner: which). */
 enum { FROM_PAYLOAD, FROM_COPY, FROM_CONSTANT, FROM_TEXT, FROM_ARENA, FROM_ARGUMENTS, FROM_HELD };
