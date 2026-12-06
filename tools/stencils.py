@@ -622,6 +622,19 @@ BUFFER_READ = ('const PureList *list = (const PureList *)p0; const int64_t *cell
 WHOLE_PAIR = (f'if (__builtin_expect(p1 == 0, 0)) {{ lose2_{FAULT["DIVIDE"]}(); return; }} '
               f'if (__builtin_expect(!whole_pair(p0, p1), 0)) {{ lose2_{OTHER}(); return; }}')
 
+# BYTE_AT of held bytes as BYTES_LOAD gives them (p0: the app; p1: where it has the held value; p2: the position): the
+# position held to the value's length, as the executor's step holds it ({outside}: a number's, an i64's), then where the
+# bytes lie: where a value of the payload, the arguments or the constants is held as it is (by_ref: the executor's
+# hold), there, the payload's first; else the held value's own
+def held_bytes(outside):
+    return ('const PureApp *app = (const PureApp *)p0; const __typeof__(app->held[0]) *held = (const void *)p1; '
+            f'if (__builtin_expect({outside}, 0)) {{ lose2_{FAULT["LIMIT"]}(); return; }} '
+            'const unsigned char *bytes = held->data; '
+            'if (held->by_ref) { bytes = app->payload.data; '
+            'if (held->ref.source != FROM_PAYLOAD) bytes = held->ref.source == FROM_ARGUMENTS ? app->arguments.data : app->module->constant_data; '
+            'bytes += held->ref.offset; }')
+
+
 def leaves_of(op):
     return [R] + [('c', cls) for cls in RIGHT.get(op, ())] + [('n', v) for v in NAMED.get(op, ())]
 
@@ -728,6 +741,16 @@ def shapes():
                                   'const unsigned char *at = (const unsigned char *)p0 + 8 * kO0;')),
         'FIELD_U32': spec('set', ('raw', '(double)read32((const unsigned char *)p0 + 4 * kO0)', ('x',), ('O',)), out='d'),
         'FIELD_BOOL': spec('set', ('raw', '(double)((const unsigned char *)p0)[kO0]', ('x',), ('O',)), out='d'),
+        # held bytes not yet made in a slot (BYTES_LOAD's value while it waits): the byte at a position, a number's or
+        # an i64's (above); the value made in a slot as the executor's BYTES_LOAD makes it (p0: the app; p1: the
+        # stack, and the bytes past it the value lies at; p2: which held value); and a count of bytes as a number (LEN's)
+        'HELD_BYTE': spec('set', ('raw', '(i64)bytes[(uint64_t)p2]', ('x', 'x', 'd'), (), held_bytes('!(p2 >= 0 && p2 < (double)held->size) || p2 != floor(p2)'))),
+        'HELD_BYTE_I64': spec('set', ('raw', '(i64)bytes[(uint64_t)p2]', ('x', 'x', 'x'), (), held_bytes('(uint64_t)p2 >= held->size'))),
+        'HELD_MAKE': spec('store', ('raw', '*to = held->by_ref ? held->ref : (PureBytes){FROM_HELD, (uint16_t)p2, {0, 0}, 0, held->size}', ('x', 'x', 'x'), ('I',),
+                                    'const __typeof__(((const PureApp *)0)->held[0]) *held = &((const PureApp *)p0)->held[(uint64_t)p2]; '
+                                    # (the value's address in a register before its 40 bytes are written: one addition, whatever the place)
+                                    'PureBytes *to = (PureBytes *)((uint64_t)p1 + (uint64_t)kI0); __asm__("" : "+r"(to));')),
+        'SIZE_NUM': spec('set', ('raw', '(double)(uint64_t)p0', ('x',)), out='d'),
     }
     for name, sym in (('ADD', '+'), ('SUB', '-'), ('MUL', '*'), ('DIV', '/'), ('MIN', 'min'), ('MAX', 'max'), ('LT', '<'), ('LE', '<='),
                       ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!='), ('AND', 'and'), ('OR', 'or')):

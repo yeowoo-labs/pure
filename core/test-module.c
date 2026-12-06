@@ -252,7 +252,8 @@ static size_t build(unsigned char *out, Spec spec) {
         p = put32(p, spec.t[i].ref);
         p = put32(p, (spec.t[i].type & ~TR) >> 8);
     }
-    uint32_t field_offsets[64], field_start = 0;
+    uint32_t field_offsets[255], field_start = 0; /* (the fields' count above is a byte of this header: emitted_bytes has 66) */
+    CHECK(fields <= 255);
     size_t nf = 0;
     for (size_t i = 0; i < spec.ni; ++i) {
         const I *in = &spec.in[i];
@@ -9384,12 +9385,12 @@ static void emitted_binds(void) {
     /* What each leaves (n is 1 and i is 5 before each), and how many steps its emitted code calls: those of the
      * instructions that have no code of their own here (the filling's seven: five appends and two lists made values;
      * an item's read; a list made a value; an append into a field; a text's constant, its join, its store; bytes of
-     * a text, a byte, their length; an index's first, its move, its number), and of this test's own a bind of no
-     * list alone. */
+     * a text, a byte of them; an index's first, its move, its number), and of this test's own a bind of no list
+     * alone. (The bytes' length is the code's own: a load from the slot.) */
     static const struct { double n; int64_t i; const char *said; unsigned steps; } wanted[BINDS_CASES] = {
         {12323, 5, "", 7 + 3}, {1332, 8, "", 7 + 2}, {102030, 7, "", 7 + 3 + 2 + 3}, {123234, 5, "", 7 + 2 + 3}, {13, 7, "", 7 + 3 + 1 + 1},
-        {122323322, 5, "", 7 + 5}, {5, 'a' + 'b', "x-abcabc", 5 + 4 + 3 + 3}, {2, 5, "", 7 + 3}, {1, 5, "", 7 + 3}, {134, 5, "", 7 + 6},
-        {3, 35, "abc", 4},
+        {122323322, 5, "", 7 + 5}, {5, 'a' + 'b', "x-abcabc", 5 + 4 + 2 + 2}, {2, 5, "", 7 + 3}, {1, 5, "", 7 + 3}, {134, 5, "", 7 + 6},
+        {3, 35, "abc", 3},
     };
     static O code[1024];
     H handlers[BINDS_CASES];
@@ -9671,9 +9672,9 @@ static void emitted_fields(void) {
                     abort();
                 }
 #ifdef PURE_STACK_TEST
-                /* the steps the emitted code calls: of the bytes' field and its length (two of each where the bytes are
-                 * read), and of the rows' appends, their fold and the field read in its block, a row a time */
-                if (made && !budget && finite && !over && stepped != (k == 3 ? 4u : k == 4 ? 3u + 1u + 3u : 0u)) {
+                /* the steps the emitted code calls: of the bytes' field (two where the bytes are read: their length
+                 * is the code's own), and of the rows' appends, their fold and the field read in its block, a row a time */
+                if (made && !budget && finite && !over && stepped != (k == 3 ? 2u : k == 4 ? 3u + 1u + 3u : 0u)) {
                     fprintf(stderr, "emitted fields: case %u: %llu steps\n", k, (unsigned long long)stepped);
                     abort();
                 }
@@ -9736,6 +9737,357 @@ static void emitted_fields(void) {
     else unsetenv("PURE_JIT");
     free(emit), free(jit);
     printf("{\"emitted_fields\":{\"cases\":%u,\"passed\":%u}}\n", (unsigned)FIELDS_CASES, passed);
+}
+
+/* The bytes a name holds, in the emitted code (BYTES_LOAD, BYTE_AT, LEN, TEXT_BYTES): BYTES_LOAD makes no code and its
+ * value waits; a byte is read and a length taken where the app has the held bytes (those it holds by reference, of the
+ * message, of a view's arguments or of the module's constants, and those that are its own); and the value is made in
+ * its slot, as the executor's BYTES_LOAD makes it, where a step takes the stack, a call or a return does, or a way goes
+ * to a place other ways come to. Each handler on the emitted code and on the executor alone over 160 messages (bytes of
+ * four lengths, 0 to 300; positions as numbers and as i64s on both sides of each length, negative, not whole, past an
+ * i64): the same result, fault and its place, work, growth, what is spent and states, and the answer C computes here;
+ * then the same under every work budget to 200 for twenty-three of them. */
+enum { BYTES_CASES = 16, BYTES_STATEMENTS = 11 };
+static unsigned bytes_build(O *code, H *handlers, V *views, FN *fns, int statement, unsigned times) {
+    enum { N, X, IV, JV, F_P = 0, F_Q, F_FLAG, F_D, LS_ = PURE_OP_LOCAL_STORE, LL_ = PURE_OP_LOCAL_LOAD, LOOP_ = PURE_OP_LOOP,
+           BF = PURE_OP_BYTES_FROM, TB = PURE_OP_TEXT_BYTES };
+    unsigned count = 0;
+#define P(...) (code[count++] = (O){__VA_ARGS__})
+#define HELD_D(name) (P(FIELD, F_D, 0), P(HST, name, 0))                                     /* the message's bytes, by reference */
+#define HELD_DD(name) (HELD_D(name), P(FIELD, F_D, 0), P(HST, (name) | PURE_HELD_APPEND, 0)) /* them twice: the app's own bytes */
+#define HELD_K(name) (P(TK, 0, 0), P(BF, 0, 0), P(HST, name, 0))                             /* a constant's, by reference */
+#define READS(name) (P(HLD, name, 0), P(FIELD, F_P, 0), P(BAT, 0, 0), P(ST, IV, 0), P(HLD, name, 0), P(LEN_, 0, 0), P(ST, N, 0), \
+                     P(HLD, name, 0), P(FIELD, F_Q, 0), P(BAT, 1, 0), P(ST, JV, 0))           /* i = h[p]; n = len(h); j = h[q] */
+    /* the view: v = num(h[q]) + len(h), h its arguments' bytes held by name */
+    views[0].name = "v", views[0].start = count;
+    P(FIELD, 1, 0), P(HST, 0, 0), P(HLD, 0, 0), P(FIELD, 0, 0), P(BAT, 1, 0), P(NFROM, 0, 0), P(HLD, 0, 0), P(LEN_, 0, 0), P(ADD, 0, 0);
+    views[0].length = count - views[0].start;
+    /* at(b, q): b[q], b held by the function's own name 0 */
+    fns[0] = (FN){count, 6, 2, 1, {5, 3, 3}, {0}};
+    P(LS_, I64_LOCAL(0), 0), P(HST, 0, 0), P(HLD, 0, 0), P(LL_, I64_LOCAL(0), 0), P(BAT, 1, 0), P(RET, 0, 0);
+    /* twice(b): b + b, made in its name 0 and returned as that name's value waits */
+    fns[1] = (FN){count, 5, 1, 1, {5, 5}, {0}};
+    P(PICK, 0, 0), P(HST, 0, 0), P(HST, 0 | PURE_HELD_APPEND, 0), P(HLD, 0, 0), P(RET, 1, 0);
+    /* least0(q): q < 0 ? 0 : q, of scalars alone: written in where it is called, its two ways meeting at its end */
+    fns[2] = (FN){count, 9, 1, 1, {3, 3}, {0}};
+    P(LS_, I64_LOCAL(0), 0), P(LL_, I64_LOCAL(0), 0), P(C, 2, integer_bits(0)), P(ICMP, PURE_LESS, 0), P(JZ, fns[2].start + 7, 0);
+    P(C, 2, integer_bits(0)), P(RET, 2, 0), P(LL_, I64_LOCAL(0), 0), P(RET, 2, 0);
+    /* own(q): q + len(h), h the function's own name 0, which is empty: no body written in where it is called (there
+     * the name would be the caller's) */
+    fns[3] = (FN){count, 7, 1, 1, {3, 3}, {0}};
+    P(LS_, I64_LOCAL(0), 0), P(HLD, 0, 0), P(LEN_, 0, 0), P(IFROM, 0, 0), P(LL_, I64_LOCAL(0), 0), P(IADD, 0, 0), P(RET, 3, 0);
+    if (statement >= 0) { /* one statement so many times over, for its code's length */
+        handlers[0].event = 1, handlers[0].start = count;
+        const bool i64s = statement == 5, loop = statement == 5 || statement == 6;
+        static const uint8_t lengths[BYTES_STATEMENTS] = {4, 4, 3, 3, 3, 4, 4, 6, 4, 5, 5};
+        if (loop) P(C, i64s ? 2 : 0, 0), P(C, i64s ? 2 : 0, i64s ? integer_bits(9) : 9), P(LOOP_, 0 | (i64s ? PURE_LOOP_INTEGER : 0) | (lengths[statement] * times) << 16, 0);
+        for (unsigned t = 0; t < times; ++t)
+            switch (statement) {
+            case 0: P(HLD, 0, 0), P(FIELD, F_Q, 0), P(BAT, 1, 0), P(ST, IV, 0); break;                     /* i = h[m.q] */
+            case 1: P(HLD, 0, 0), P(FIELD, F_P, 0), P(BAT, 0, 0), P(ST, IV, 0); break;                     /* i = h[m.p] */
+            case 2: P(HLD, 0, 0), P(LEN_, 0, 0), P(ST, N, 0); break;                                       /* n = len(h) */
+            case 3: P(HLD, 16, 0), P(TB, 0, 0), P(ST, N, 0); break;                                        /* n = bytes(t), t a text held */
+            case 4: P(FIELD, F_D, 0), P(LEN_, 0, 0), P(ST, N, 0); break;                                   /* n = len(m.data): the bytes a step's, their length the code's */
+            case 5: P(HLD, 0, 0), P(LL_, I64_LOCAL(1), 0), P(BAT, 1, 0), P(LS_, I64_LOCAL(1), 0); break;   /* y = h[y], in a loop that keeps y */
+            case 6: P(HLD, 0, 0), P(LL_, 0, 0), P(BAT, 0, 0), P(LS_, I64_LOCAL(1), 0); break;              /* y = h[c], c the loop's number */
+            case 7: P(HLD, 0, 0), P(FIELD, F_P, 0), P(C, 0, 3), P(MOD, 0, 0), P(BAT, 0, 0), P(ST, IV, 0); break; /* i = h[m.p mod 3]: h waits around the remainder's step */
+            case 8: P(FIELD, F_P, 0), P(C, 0, 3), P(MOD, 0, 0), P(ST, N, 0); break;                        /* n = m.p mod 3 */
+            case 9: P(HLD, 0, 0), P(FIELD, F_D, 0), P(LEN_, 0, 0), P(SLIDE, 1, 0), P(ST, N, 0); break;     /* statement 4 with h under it: made in its slot for the step */
+            default: P(HLD, 0, 0), P(PICK, 0, 0), P(LEN_, 0, 0), P(SLIDE, 1, 0), P(ST, N, 0); break;       /* n = len(h) of a copy: a copy and what lies under it are no code */
+            }
+        handlers[0].length = count - handlers[0].start;
+        return count;
+    }
+    unsigned k = 0;
+#define CASE() (k ? (void)(handlers[k - 1].length = count - handlers[k - 1].start) : (void)0, handlers[k].event = 2 * k + 1, handlers[k++].start = count)
+    /* 0 by reference: the message's bytes; 1 the app's own: them twice; 2 a constant's */
+    CASE(), HELD_D(0), READS(0);
+    CASE(), HELD_DD(2), READS(2);
+    CASE(), HELD_K(3), READS(3);
+    /* 3 lengths, of three names at once, no read that may fault; and a waiting value let go from under a number */
+    CASE(), HELD_D(1), HELD_DD(14), HELD_K(15), P(HLD, 1, 0), P(LEN_, 0, 0), P(ST, N, 0), P(HLD, 14, 0), P(LEN_, 0, 0), P(ST, X, 0);
+    P(HLD, 15, 0), P(LEN_, 0, 0), P(IFROM, 0, 0), P(ST, IV, 0), P(HLD, 15, 0), P(HLD, 1, 0), P(LEN_, 0, 0), P(SLIDE, 1, 0), P(IFROM, 0, 0), P(ST, JV, 0);
+    /* 4 names: i = 2 * k[p] + len(m.data), k of name 15, the byte in its slot around the step that reads the message's
+     * bytes and copied from there; j = d[q] of name 1 */
+    CASE(), HELD_D(1), HELD_K(15), P(HLD, 15, 0), P(FIELD, F_P, 0), P(BAT, 0, 0), P(FIELD, F_D, 0), P(LEN_, 0, 0), P(IFROM, 0, 0), P(PICK, 1, 0);
+    P(IADD, 0, 0), P(IADD, 0, 0), P(ST, IV, 0), P(HLD, 1, 0), P(FIELD, F_Q, 0), P(BAT, 1, 0), P(ST, JV, 0);
+    /* 5 copies: i = h[q] by copies of both with the two let go after (a reader's shape); j = h[p], h moved down over a
+     * number; n = len of a copy, the one under it let go */
+    CASE(), HELD_DD(0), P(HLD, 0, 0), P(FIELD, F_Q, 0), P(PICK, 1, 0), P(PICK, 1, 0), P(BAT, 1, 0), P(SLIDE, 2, 0), P(ST, IV, 0);
+    P(C, 0, 7), P(HLD, 0, 0), P(SLIDE, 1, 0), P(FIELD, F_P, 0), P(BAT, 0, 0), P(ST, JV, 0);
+    P(HLD, 0, 0), P(PICK, 0, 0), P(LEN_, 0, 0), P(SLIDE, 1, 0), P(ST, N, 0);
+    /* 6 made for a step: the message's bytes read over the waiting value (a step), which is then in its slot, by
+     * reference and the app's own: read there by the step, and copied whole */
+    CASE(), HELD_D(0), HELD_DD(2), P(HLD, 0, 0), P(FIELD, F_D, 0), P(LEN_, 0, 0), P(ST, N, 0), P(FIELD, F_P, 0), P(BAT, 0, 0), P(ST, IV, 0);
+    P(HLD, 2, 0), P(FIELD, F_D, 0), P(LEN_, 0, 0), P(ST, X, 0), P(PICK, 0, 0), P(FIELD, F_Q, 0), P(BAT, 1, 0), P(SLIDE, 1, 0), P(ST, JV, 0);
+    /* 7 a store between the load and the read: the value is the one loaded (by reference: the message's, where the
+     * name holds a constant's after; its own: as long as it was, where the name holds more after) */
+    CASE(), HELD_D(0), P(HLD, 0, 0), P(TK, 0, 0), P(BF, 0, 0), P(HST, 0, 0), P(FIELD, F_P, 0), P(BAT, 0, 0), P(ST, IV, 0), P(HLD, 0, 0), P(LEN_, 0, 0), P(ST, N, 0);
+    HELD_DD(2), P(HLD, 2, 0), P(FIELD, F_D, 0), P(HST, 2 | PURE_HELD_APPEND, 0), P(FIELD, F_Q, 0), P(BAT, 1, 0), P(ST, JV, 0), P(HLD, 2, 0), P(LEN_, 0, 0), P(ST, X, 0);
+    /* 8 ways meet: a waiting value and another name's; a waiting value and bytes in a slot, either way round; a
+     * waiting value under a place two ways bring a position to */
+    CASE(), HELD_D(0), HELD_K(1);
+    unsigned at = count; /* i = (flag ? h0 : h1)[p] */
+    P(FIELD, F_FLAG, 0), P(JZ, at + 4, 0), P(HLD, 0, 0), P(JMP, at + 5, 0), P(HLD, 1, 0), P(FIELD, F_P, 0), P(BAT, 0, 0), P(ST, IV, 0);
+    at = count; /* j = (flag ? h0 : bytes of a constant)[q] */
+    P(FIELD, F_FLAG, 0), P(JZ, at + 4, 0), P(HLD, 0, 0), P(JMP, at + 6, 0), P(TK, 0, 0), P(BF, 0, 0), P(FIELD, F_Q, 0), P(BAT, 1, 0), P(ST, JV, 0);
+    at = count; /* n = len(flag ? bytes of a constant : h0) */
+    P(FIELD, F_FLAG, 0), P(JZ, at + 5, 0), P(TK, 0, 0), P(BF, 0, 0), P(JMP, at + 6, 0), P(HLD, 0, 0), P(LEN_, 0, 0), P(ST, N, 0);
+    at = count; /* x = h1[flag ? 1 : 2] */
+    P(HLD, 1, 0), P(FIELD, F_FLAG, 0), P(JZ, at + 5, 0), P(C, 0, 1), P(JMP, at + 6, 0), P(C, 0, 2), P(BAT, 0, 0), P(NFROM, 0, 0), P(ST, X, 0);
+    /* 9 a stencil's other way: i = h[p mod 3], h waiting under the remainder, whose pair is the step's where p is not
+     * whole or too large */
+    CASE(), HELD_DD(0), P(HLD, 0, 0), P(FIELD, F_P, 0), P(C, 0, 3), P(MOD, 0, 0), P(BAT, 0, 0), P(ST, IV, 0), P(HLD, 0, 0), P(LEN_, 0, 0), P(ST, N, 0);
+    /* 10 loops that keep their locals in registers: n = the bytes' sum by a number's position; i = their fold by an
+     * i64's, an operation waiting as the byte is read; j = y after five rounds of y = h[y], the result in its
+     * position's register */
+    CASE(), HELD_DD(0), P(C, 0, 0), P(LS_, 1, 0), P(C, 0, 0), P(HLD, 0, 0), P(LEN_, 0, 0), P(LOOP_, 0 | 7u << 16, 0);
+    P(LL_, 1, 0), P(HLD, 0, 0), P(LL_, 0, 0), P(BAT, 0, 0), P(NFROM, 0, 0), P(ADD, 0, 0), P(LS_, 1, 0), P(LL_, 1, 0), P(ST, N, 0);
+    P(C, 2, integer_bits(0)), P(LS_, I64_LOCAL(3), 0), P(C, 2, integer_bits(0)), P(HLD, 0, 0), P(LEN_, 0, 0), P(IFROM, 0, 0), P(LOOP_, 2 | PURE_LOOP_INTEGER | 10u << 16, 0);
+    P(LL_, I64_LOCAL(3), 0), P(C, 2, integer_bits(3)), P(IMUL, 0, 0), P(HLD, 0, 0), P(LL_, I64_LOCAL(2), 0), P(BAT, 1, 0), P(IADD, 0, 0);
+    P(C, 2, integer_bits(0xFFFFFF)), P(BITS, PURE_BITS_AND, 0), P(LS_, I64_LOCAL(3), 0), P(LL_, I64_LOCAL(3), 0), P(ST, IV, 0);
+    P(FIELD, F_Q, 0), P(LS_, I64_LOCAL(5), 0), P(C, 2, integer_bits(0)), P(C, 2, integer_bits(5)), P(LOOP_, 4 | PURE_LOOP_INTEGER | 4u << 16, 0);
+    P(HLD, 0, 0), P(LL_, I64_LOCAL(5), 0), P(BAT, 1, 0), P(LS_, I64_LOCAL(5), 0), P(LL_, I64_LOCAL(5), 0), P(ST, JV, 0);
+    /* 11 a function's own code: a waiting value is a call's argument (made in its slot for it), read there by the
+     * function's own name; and a function returns its name's value as it waits */
+    CASE(), HELD_D(5), P(HLD, 5, 0), P(FIELD, F_Q, 0), P(CALL, 0, 0), P(ST, IV, 0), P(HLD, 5, 0), P(CALL, 1, 0), P(FIELD, F_P, 0), P(BAT, 0, 0), P(ST, JV, 0);
+    P(HLD, 5, 0), P(CALL, 1, 0), P(LEN_, 0, 0), P(ST, N, 0);
+    /* 12 a waiting value under a body written in, across the place its two ways meet; and a function that reads its own
+     * name 0, empty, where the handler's name 0 holds bytes */
+    CASE(), HELD_DD(0), P(HLD, 0, 0), P(FIELD, F_Q, 0), P(CALL, 2, 0), P(BAT, 1, 0), P(ST, IV, 0), P(FIELD, F_Q, 0), P(CALL, 3, 0), P(ST, JV, 0);
+    /* 13 texts held (names from 16): their bytes counted, by reference and the app's own, of the last name; and one
+     * made in its slot for a step */
+    CASE(), P(TK, 1, 0), P(HST, 16, 0), P(HLD, 16, 0), P(TB, 0, 0), P(ST, N, 0);
+    P(TK, 1, 0), P(HST, 17, 0), P(TK, 0, 0), P(HST, 17 | PURE_HELD_APPEND, 0), P(HLD, 17, 0), P(TB, 0, 0), P(ST, X, 0);
+    P(TK, 0, 0), P(HST, 31, 0), P(HLD, 31, 0), P(TB, 0, 0), P(IFROM, 0, 0), P(ST, JV, 0);
+    P(HLD, 16, 0), P(BF, 0, 0), P(FIELD, F_P, 0), P(BAT, 0, 0), P(ST, IV, 0);
+    /* 14 the length of bytes in a slot: the message's, a constant's, a text's */
+    CASE(), P(FIELD, F_D, 0), P(LEN_, 0, 0), P(ST, N, 0), P(TK, 0, 0), P(BF, 0, 0), P(LEN_, 0, 0), P(ST, X, 0), P(TK, 1, 0), P(TB, 0, 0), P(IFROM, 0, 0), P(ST, IV, 0);
+    /* 15 deep in the stack: thirty numbers under a waiting value, which is made at its slot for a step with a copy
+     * of it two slots on, the copy read by the step; and read as it waits there */
+    CASE(), HELD_DD(9);
+    for (unsigned t = 0; t < 30; ++t) P(C, 0, 1);
+    P(HLD, 9, 0), P(FIELD, F_Q, 0), P(PICK, 1, 0), P(FIELD, F_D, 0), P(LEN_, 0, 0), P(ST, N, 0), P(PICK, 1, 0), P(BAT, 1, 0), P(SLIDE, 32, 0), P(ST, IV, 0);
+    for (unsigned t = 0; t < 30; ++t) P(C, 0, 1);
+    P(HLD, 9, 0), P(FIELD, F_P, 0), P(BAT, 0, 0), P(SLIDE, 30, 0), P(ST, JV, 0);
+    handlers[k - 1].length = count - handlers[k - 1].start;
+    if (k != BYTES_CASES) abort();
+#undef CASE
+#undef READS
+#undef HELD_K
+#undef HELD_DD
+#undef HELD_D
+#undef P
+    return count;
+}
+
+/* What a handler of bytes_build leaves, as C says it: false where a position it reads is none of its value's (the
+ * fault). d: the message's bytes; dd: them twice. */
+static bool bytes_wanted(unsigned k, double p, int64_t q, bool flag, const unsigned char *d, size_t length, double *n, double *x, int64_t *i, int64_t *j) {
+    static const unsigned char fox[] = "The quick brown fox", jumps[] = "jumps";
+    enum { FOX = 19, JUMPS = 5 };
+    static unsigned char dd[600];
+    const size_t twice = 2 * length;
+    if (twice > sizeof(dd)) abort();
+    if (length) memcpy(dd, d, length), memcpy(dd + length, d, length);
+#define BY_NUM(bytes, size, at) ((at) >= 0 && (at) < (double)(size) && (at) == floor(at) ? (int)(bytes)[(size_t)(at)] : -1)
+#define BY_I64(bytes, size, at) ((at) >= 0 && (uint64_t)(at) < (uint64_t)(size) ? (int)(bytes)[(size_t)(at)] : -1)
+    int a = 0, b = 0;
+    switch (k) {
+    case 0: a = BY_NUM(d, length, p), b = BY_I64(d, length, q), *i = a, *j = b, *n = (double)length; break;
+    case 1: a = BY_NUM(dd, twice, p), b = BY_I64(dd, twice, q), *i = a, *j = b, *n = (double)twice; break;
+    case 2: a = BY_NUM(fox, FOX, p), b = BY_I64(fox, FOX, q), *i = a, *j = b, *n = FOX; break;
+    case 3: *n = (double)length, *x = (double)twice, *i = FOX, *j = (int64_t)length; break;
+    case 4: a = BY_NUM(fox, FOX, p), b = BY_I64(d, length, q), *i = 2 * a + (int64_t)length, *j = b; break;
+    case 5: a = BY_I64(dd, twice, q), b = BY_NUM(dd, twice, p), *i = a, *j = b, *n = (double)twice; break;
+    case 6: a = BY_NUM(d, length, p), b = BY_I64(dd, twice, q), *i = a, *j = b, *n = *x = (double)length; break;
+    case 7: a = BY_NUM(d, length, p), b = BY_I64(dd, twice, q), *i = a, *j = b, *n = FOX, *x = (double)(3 * length); break;
+    case 8:
+        a = flag ? BY_NUM(d, length, p) : BY_NUM(fox, FOX, p), b = flag ? BY_I64(d, length, q) : BY_I64(fox, FOX, q);
+        *i = a, *j = b, *n = flag ? FOX : (double)length, *x = fox[flag ? 1 : 2];
+        break;
+    case 9: {
+        const double r = pure_number_modulo(p, 3);
+        a = BY_NUM(dd, twice, r), *i = a, *n = (double)twice;
+        break;
+    }
+    case 10: {
+        double sum = 0;
+        int64_t fold = 0, y = q;
+        for (size_t at = 0; at < twice; ++at) sum += dd[at], fold = (fold * 3 + dd[at]) & 0xFFFFFF;
+        for (unsigned round = 0; round < 5 && b >= 0; ++round) b = BY_I64(dd, twice, y), y = b;
+        *n = sum, *i = fold, *j = y;
+        break;
+    }
+    case 11: a = BY_I64(d, length, q), b = BY_NUM(dd, twice, p), *i = a, *j = b, *n = (double)twice; break;
+    case 12: { const int64_t at = q < 0 ? 0 : q; a = BY_I64(dd, twice, at), *i = a, *j = q; break; }
+    case 13: a = BY_NUM(jumps, JUMPS, p), *i = a, *n = JUMPS, *x = JUMPS + FOX, *j = FOX; break;
+    case 14: *n = (double)length, *x = FOX, *i = JUMPS; break;
+    default: a = BY_I64(dd, twice, q), b = BY_NUM(dd, twice, p), *i = a, *j = b, *n = (double)length; break;
+    }
+#undef BY_NUM
+#undef BY_I64
+    return a >= 0 && b >= 0;
+}
+
+static void emitted_bytes(void) {
+    enum { N, X, IV, JV, STATES };
+    static const S nums[] = {{"n", 0}, {"x", 0}};
+    static const T others[] = {{"i", PURE_STATE_I64, 0}, {"j", PURE_STATE_I64, 0}};
+    static const char *const constants[] = {"The quick brown fox", "jumps"};
+    static const F put_fields[] = {{"p", PURE_FIELD_NUMBER}, {"q", PURE_FIELD_I64}, {"flag", PURE_FIELD_BOOL}, {"data", PURE_FIELD_BYTES}};
+    static const F arg_fields[] = {{"q", PURE_FIELD_I64}, {"data", PURE_FIELD_BYTES}};
+    static const char *const names[BYTES_CASES] = {"b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11", "b12", "b13", "b14", "b15"};
+    static const double ps[] = {0.0, -0.0, 1, 2, 4, 5, 9, 10, 18, 19, 20, 39, 40, 299, 599, 600, -1, 0.5, 1e300, 4294967296.0};
+    static const int64_t qs[] = {0, 1, 2, 4, 5, 9, 10, 11, 18, 19, 20, 39, 40, 299, 599, 600, -1, INT64_MAX, INT64_MIN, INT64_C(1) << 32};
+    /* twenty bytes that are positions among forty (but two, past any): y = h[y] goes on, or leaves the bytes */
+    static const unsigned char walk[20] = {3, 7, 1, 19, 0, 12, 5, 2, 9, 4, 18, 255, 128, 6, 11, 8, 10, 13, 14, 15};
+    static unsigned char long_[300];
+    for (unsigned at = 0; at < sizeof(long_); ++at) long_[at] = (unsigned char)(at * 7 + 3);
+    const struct { const unsigned char *bytes; size_t length; } datas[] = {{(const unsigned char *)"", 0}, {(const unsigned char *)"abcde", 5}, {walk, 20}, {long_, 300}};
+    I inputs[BYTES_CASES + 1];
+    for (unsigned k = 0; k < BYTES_CASES; ++k) inputs[k] = (I){names[k], NULL, PURE_KIND_MESSAGE, put_fields, 4};
+    inputs[BYTES_CASES] = (I){"v.args", "0", PURE_KIND_ARGUMENTS, arg_fields, 2};
+    static O code[640];
+    H handlers[BYTES_CASES];
+    V views[1];
+    FN fns[4];
+    unsigned count = bytes_build(code, handlers, views, fns, -1, 0);
+    CHECK(count <= LEN(code));
+    Spec spec = {nums, LEN(nums), inputs, BYTES_CASES + 1, views, 1, handlers, BYTES_CASES, code, count, NULL, 0, others, LEN(others),
+                 constants, LEN(constants), NULL, 0, NULL, 0, NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load_functions(spec, fns, LEN(fns), &module_a) != PURE_OK) { fprintf(stderr, "emitted bytes: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load_functions(spec, fns, LEN(fns), &module_b) == PURE_OK && !module_b.jit);
+    bool made = module_a.jit != NULL; /* (none where the emitter makes no code for the machine) */
+#if defined(__aarch64__) && defined(__linux__)
+    CHECK(made);
+#endif
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    unsigned passed = 0, faults = 0, plain = 0, read[BYTES_CASES] = {0}, least = ~0u;
+    for (uint64_t budget = 0; budget <= 200; ++budget) {
+        pure_app_work(&a, budget), pure_app_work(&b, budget);
+        for (unsigned v = 0; v < 160; v += budget ? 7 : 1) {
+            const unsigned which = v % 4, at = v / 4 % 20, turn = v / 80;
+            const double p = ps[turn ? (at * 3 + 1) % 20 : at];
+            const int64_t q = qs[turn ? at : (at * 7 + which * 3) % 20];
+            const bool flag = (at + which + turn) & 1;
+            const unsigned char *d = datas[which].bytes;
+            const size_t length = datas[which].length;
+            unsigned char payload[17 + 300], given[8 + 300];
+            put_double(payload, p), put32(payload + 8, (uint32_t)(uint64_t)q), put32(payload + 12, (uint32_t)((uint64_t)q >> 32)), payload[16] = flag;
+            if (length) memcpy(payload + 17, d, length);
+            for (unsigned k = 0; k < BYTES_CASES; ++k) {
+                for (PureApp *app = &a; app; app = app == &a ? &b : NULL)
+                    app->values[N].num = app->values[X].num = 3, app->values[IV].i64 = app->values[JV].i64 = 4;
+#ifdef PURE_STACK_TEST
+                const uint64_t steps = pure_emit_steps;
+#endif
+                PureResult ra = pure_app_message(&a, k, (PureSpan){payload, 17 + length});
+#ifdef PURE_STACK_TEST
+                const uint64_t stepped = pure_emit_steps - steps;
+#endif
+                PureResult rb = pure_app_message(&b, k, (PureSpan){payload, 17 + length});
+                bool same = ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.grown == b.grown && a.spent == b.spent &&
+                            !memcmp(a.values, b.values, STATES * sizeof(*a.values));
+                double n = 3, x = 3;
+                int64_t i = 4, j = 4;
+                const bool reads = bytes_wanted(k, p, q, flag, d, length, &n, &x, &i, &j);
+                bool right = budget || (reads ? rb == PURE_OK && b.values[N].num == n && b.values[X].num == x && b.values[IV].i64 == i && b.values[JV].i64 == j
+                                              : rb != PURE_OK && b.fault == PURE_FAULT_LIMIT);
+                if (!same || !right) {
+                    fprintf(stderr, "emitted bytes: case %u, message %u with %llu of work: result %d and %d, fault %d at %u and %d at %u, work %llu and %llu, "
+                                    "n %.17g and %.17g (wanted %.17g), x %.17g and %.17g (%.17g), i %lld and %lld (%lld), j %lld and %lld (%lld)%s\n",
+                            k, v, (unsigned long long)budget, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc,
+                            (unsigned long long)a.work, (unsigned long long)b.work, a.values[N].num, b.values[N].num, n, a.values[X].num, b.values[X].num, x,
+                            (long long)a.values[IV].i64, (long long)b.values[IV].i64, (long long)i, (long long)a.values[JV].i64, (long long)b.values[JV].i64,
+                            (long long)j, reads ? "" : " (wanted a fault)");
+                    abort();
+                }
+#ifdef PURE_STACK_TEST
+                /* The steps the emitted code calls: those that bring bytes to a slot or hold them by name (a field of
+                 * bytes, a text's constant, its bytes, BYTES_STORE), and a read of bytes in a slot. None for a read of
+                 * a value that waits, its length, a copy or a move of it; in 9 the remainder's, where its pair is no
+                 * two wholes below 2^53; in 8 as many on either way; in 11 the two functions' own (a call and a return
+                 * are no steps); in 12 the read after the body written in, whose ways meet with the value in its slot. */
+                static const uint8_t wanted[BYTES_CASES] = {2, 4, 3, 9, 6, 4, 10, 13, 10, 4, 4, 8, 5, 10, 4, 6};
+                const unsigned slow = k == 9 && !(fabs(p) < 0x1p53 && p == floor(p));
+                if (made && !budget && reads && stepped != wanted[k] + slow) {
+                    fprintf(stderr, "emitted bytes: case %u, message %u: %llu steps, not %u\n", k, v, (unsigned long long)stepped, wanted[k] + slow);
+                    abort();
+                }
+#endif
+                passed += budget && ra == PURE_OK, faults += !budget && !reads, plain += !budget, read[k] += !budget && reads;
+            }
+            /* the view: its arguments' bytes (the message's lie elsewhere), held by reference */
+            double va = -1, vb = -1;
+            put32(given, (uint32_t)(uint64_t)q), put32(given + 4, (uint32_t)((uint64_t)q >> 32));
+            for (size_t r = 0; r < length; ++r) given[8 + r] = (unsigned char)(d[length - 1 - r] ^ 0x55); /* (others than the message's) */
+            bool ga = pure_app_arguments(&a, 0, (PureSpan){given, 8 + length}, NULL) == PURE_OK && pure_app_view(&a, 0, &va);
+            bool gb = pure_app_arguments(&b, 0, (PureSpan){given, 8 + length}, NULL) == PURE_OK && pure_app_view(&b, 0, &vb);
+            const bool within = q >= 0 && (uint64_t)q < length;
+            const double value = within ? (double)given[8 + q] + (double)length : -1;
+            if (ga != gb || memcmp(&va, &vb, 8) || (!budget && (gb != within || (within && vb != value)))) {
+                fprintf(stderr, "emitted bytes: the view, message %u with %llu of work: %d and %d, %.17g and %.17g (wanted %.17g)\n", v,
+                        (unsigned long long)budget, ga, gb, va, vb, value);
+                abort();
+            }
+        }
+    }
+    for (unsigned k = 0; k < BYTES_CASES; ++k) least = read[k] < least ? read[k] : least; /* (the messages each handler reads through, with no fault) */
+    CHECK(passed > 2000 && faults > 400 && least >= 16);
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_a);
+    pure_module_release(&module_b);
+    /* What it is for, counted in the code's length: a statement written five times over is four times its words longer.
+     * `i = h[m.q]`: the field's address and its load 2, the held value's address 1, the read 22 (the position held to
+     * the length, the bytes found by how they are held, the byte), its fault's exit 3, the store 1; by a number 32 for
+     * 22. A length: its load, its number, the store. `n = len(m.data)`: the field's step, then those 3. In a loop that
+     * keeps y, `y = h[y]`: the address, the read with its result in the position's register and the exit, no more; by
+     * the loop's number, that number's read too. `i = h[m.p mod 3]` is `n = m.p mod 3` and 36, the address, the read
+     * and its exit: the remainder's other way writes nothing for the value that waits under it. `n = len(m.data)` with
+     * h under it is 18 more: h made in its slot for the step (its name 1, the value 17). And the length of a copy of
+     * h with h let go after is a length's 3: the copy and the move are no code. */
+#ifdef PURE_STACK_TEST
+    enum { STEP_NOTED = 24 }; /* (the checking builds note the stack around a step) */
+#else
+    enum { STEP_NOTED = 0 };
+#endif
+    static const unsigned statements[BYTES_STATEMENTS] = {29, 39, 3, 3, 10 + STEP_NOTED, 26, 37, 91 + STEP_NOTED, 55 + STEP_NOTED, 28 + STEP_NOTED, 3};
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    unsigned words[BYTES_STATEMENTS] = {0};
+    bool as_said = true;
+    for (int f = 0; made && f < BYTES_STATEMENTS; ++f) {
+        size_t bytes[2];
+        H one[1];
+        for (unsigned times = 1; times <= 5; times += 4) {
+            Spec lengths = spec;
+            lengths.no = bytes_build(code, one, views, fns, f, times), lengths.h = one, lengths.nh = 1;
+            if (load_functions(lengths, fns, LEN(fns), &module_a) != PURE_OK || !module_a.jit) { fprintf(stderr, "emitted bytes: statement %d: %s\n", f, error); abort(); }
+            bytes[times > 1] = (size_t)((const unsigned char *)module_a.jit->sites - module_a.jit->memory);
+            pure_module_release(&module_a);
+        }
+        words[f] = (unsigned)((bytes[1] - bytes[0]) / 16);
+        as_said = as_said && (bytes[1] - bytes[0]) % 16 == 0 && words[f] == statements[f];
+    }
+    if (!as_said) {
+        fprintf(stderr, "emitted bytes: the statements are");
+        for (int f = 0; f < BYTES_STATEMENTS; ++f) fprintf(stderr, " %u", words[f]);
+        fprintf(stderr, " words of code a time\n");
+        abort();
+    }
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"emitted_bytes\":{\"cases\":%u,\"events\":%u,\"faults\":%u,\"least\":%u,\"passed\":%u}}\n", (unsigned)BYTES_CASES, plain, faults, least, passed);
 }
 
 /* A count's rounds in the emitted code (its own code, core/module-emit.c) put the event's arena back where the loop
@@ -11287,8 +11639,10 @@ static unsigned branch_build(unsigned part) {
          * (m and 17 mod 5), the other comes with frame->sp as the step before left it, at one value, and a constant
          * above; a step where they meet, either way first. m = 17 mod 7 (3), through its text and back; where they
          * meet the value above m becomes its text's length (the text made by a step, of the value frame->sp says is
-         * the top): f ? m mod length(17 mod 5) : m mod length(1234), which are 0 and 3, and the other way round. With
-         * frame->sp one too low that step takes m: 1 mod 1234, which is neither answer. */
+         * the top, and its characters counted by a step: a text's bytes are counted by the code itself, from the slot
+         * the code says, where another run may have left the right text): f ? m mod length(17 mod 5) :
+         * m mod length(1234), which are 0 and 3, and the other way round. With frame->sp one too low those steps take
+         * m: 1 mod 1234, which is neither answer. */
         OPEN_CASE();
         for (unsigned k = 0; k < 4; ++k) {
             bool f = k & 1, first = k >> 1;
@@ -11298,7 +11652,7 @@ static unsigned branch_build(unsigned part) {
             jump = branch_count, P(JMP, 0, 0), FI();
             if (first) NUM(1234);
             else NL(1), NL(2), P(PURE_OP_MOD, 0, 0), THROUGH();
-            branch_code[jump].arg = branch_count, P(PURE_OP_NUM_TEXT, 0, 0), P(PURE_OP_TEXT_BYTES, 0, 0), P(PURE_OP_MOD, 0, 0);
+            branch_code[jump].arg = branch_count, P(PURE_OP_NUM_TEXT, 0, 0), P(PURE_OP_CHARS, 0, 0), P(PURE_OP_MOD, 0, 0);
             made = f == first ? 0 : 3, FOLD();
         }
 #undef THROUGH
@@ -12676,6 +13030,7 @@ int main(void) {
     emitted_lists();
     emitted_binds();
     emitted_fields();
+    emitted_bytes();
     emitted_rounds();
     emitted_locals();
     emitted_wholes();

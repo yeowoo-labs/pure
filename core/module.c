@@ -21,7 +21,6 @@ enum { STATE_BYTES = 16, INPUT_BYTES = 16, FIELD_BYTES = 8,
 enum { T_NUM = STACK_NUM, T_BYTES = STACK_BYTES, T_TEXT = STACK_TEXT, T_CURSOR = STACK_CURSOR, T_FIELD = 5, T_INDEX = STACK_INDEX,
        T_ITEM = 7, T_KEY = 8, T_LOCAL = 9, T_BOOL = STACK_BOOL, T_STATE = 11, T_I64 = STACK_I64,
        T_LIST = STACK_LIST }; /* T_LIST: a list value, its owner the record of its items */
-enum { FROM_PAYLOAD, FROM_COPY, FROM_CONSTANT, FROM_TEXT, FROM_ARENA, FROM_ARGUMENTS, FROM_HELD };
 /* Where an opcode may appear. */
 /* IN_ARGUMENTS: fields read where nothing is done with them (a view's arguments, a message's fields in a fold). */
 /* IN_LOCALS: a handler's locals, read in its walks and the folds in them. */

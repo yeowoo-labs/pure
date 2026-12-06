@@ -78,8 +78,9 @@ typedef struct { uint32_t pc, label; uint16_t spent; uint8_t kind; } Exit; /* a 
 typedef struct { int64_t bits; uint32_t at; } Constant; /* a number's constant: its 8 bytes, the word that reads them */
 /* A value of the stack: in its slot, a constant (its bits), a register, or an operation on i64s not yet made (IN_OP:
  * op, a stencil of one operation that has no fault; its operands' registers reg and other, and of them those that are
- * this value's own, own's bits 0 and 1: the others are kept locals'; its constant, bits). kind: what the verifier noted
- * it is (STACK_; 0: not known here, as past a place two ways meet). */
+ * this value's own, own's bits 0 and 1: the others are kept locals'; its constant, bits), or the bytes held by a name as
+ * BYTES_LOAD gives them, not yet made anywhere (IN_HELD: reg, which name's). kind: what the verifier noted it is
+ * (STACK_; 0: not known here, as past a place two ways meet). */
 typedef struct {
     uint8_t where, reg, kind, local;
     union {
@@ -89,7 +90,7 @@ typedef struct {
     uint8_t op;
     int64_t bits;
 } Value;
-enum { IN_SLOT, IN_CONST, IN_X, IN_D, IN_OP };
+enum { IN_SLOT, IN_CONST, IN_X, IN_D, IN_OP, IN_HELD };
 /* The locals a loop's block keeps in registers while it runs (its LOOP's local among them): which, which of them in a
  * d register (a number's, a bool's, an index's), which the block writes (those are written to memory where the block is
  * left: memory is where a local is read outside it), and each one's register. A value of the stack may be such a
@@ -459,10 +460,16 @@ static void ripen_all(Emit *e) {
 }
 
 /* A value's 8 bytes written to a slot (a number's as an i64's), and an index's list beside them, as the executor
- * keeps the two. */
+ * keeps the two; held bytes that wait, made there. */
 static void store_value(Emit *e, const Value *v, unsigned slot) {
     if (v->where == IN_SLOT) return;
     if (v->where == IN_OP) { e->failed = true; return; } /* (made before it is stored: to_slot, ripen_all) */
+    if (v->where == IN_HELD) { /* held bytes: the value as the executor's BYTES_LOAD makes it */
+        uint8_t made[3] = {X_APP, X_STACK, X_TEMP};
+        set_bits(e, X_TEMP, v->reg);
+        place_with(e, ST_HELD_MAKE, made, (int64_t)(slot * sizeof(Slot) + offsetof(Slot, bytes)), 0);
+        return;
+    }
     uint8_t registers[2] = {X_STACK, v->reg};
     if (v->where == IN_CONST) {
         set_bits(e, X_TEMP, v->bits);
@@ -522,7 +529,7 @@ static unsigned in_register(Emit *e, unsigned slot, bool d) {
     Value *v = &e->stack[slot];
     if (v->where == IN_OP && !d) ripen(e, v, -1);
     if (v->where != (d ? IN_D : IN_X)) {
-        if (v->where == IN_X || v->where == IN_D || v->where == IN_OP) { e->failed = true; return 0; } /* (a value is of one kind) */
+        if (v->where >= IN_X) { e->failed = true; return 0; } /* (a value is of one kind, and bytes are no register's) */
         unsigned r = take(e, d);
         uint8_t registers[2] = {X_STACK, (uint8_t)r};
         if (v->where == IN_SLOT) {
@@ -688,7 +695,8 @@ static const uint8_t owned[PURE_OP_STEPS] = {
     [PURE_OP_I64_COMPARE] = 2, [PURE_OP_ADD] = 2, [PURE_OP_SUB] = 2, [PURE_OP_MUL] = 2, [PURE_OP_DIV] = 2, [PURE_OP_MIN] = 2, [PURE_OP_MAX] = 2,
     [PURE_OP_LT] = 2, [PURE_OP_LE] = 2, [PURE_OP_GT] = 2, [PURE_OP_GE] = 2, [PURE_OP_EQ] = 2, [PURE_OP_NE] = 2, [PURE_OP_AND] = 2, [PURE_OP_OR] = 2,
     [PURE_OP_NEG] = 2, [PURE_OP_NOT] = 2, [PURE_OP_FLOOR] = 2, [PURE_OP_I64_FROM] = 2, [PURE_OP_NUM_FROM] = 2, [PURE_OP_JZ] = 1, [PURE_OP_JMP] = 1,
-    [PURE_OP_BREAK] = 1, [PURE_OP_MOD] = 1, [PURE_OP_FLOORDIV] = 1, [PURE_OP_CLAMP] = 2, [PURE_OP_LIST_BIND] = 1};
+    [PURE_OP_BREAK] = 1, [PURE_OP_MOD] = 1, [PURE_OP_FLOORDIV] = 1, [PURE_OP_CLAMP] = 2, [PURE_OP_LIST_BIND] = 1, [PURE_OP_BYTES_LOAD] = 1,
+    [PURE_OP_BYTE_AT] = 1, [PURE_OP_LEN] = 1, [PURE_OP_TEXT_BYTES] = 1};
 
 static bool simple(unsigned kind, bool *d);
 
@@ -862,14 +870,15 @@ static Shape *shape_at(const Emit *e, uint32_t to) {
 }
 
 /* The stack as a way may leave it for a place other ways come to: each value in its slot or in a register of its own.
- * An operation not yet made is made; a constant is set in a register; a kept local as it was read is moved to a
- * register of its own (the local may be written on one way and not on another: not a caller's local under a body
+ * An operation not yet made is made; a constant is set in a register; held bytes that wait are made in their slot; a
+ * kept local as it was read is moved to a register of its own (the local may be written on one way and not on another: not a caller's local under a body
  * written in, which no way of the body writes). An index is as any value: its list is the same on every way to the
  * place (the verifier's), and is written beside it where it goes to its slot. */
 static void own_places(Emit *e) {
     for (unsigned slot = 0; slot < e->height; ++slot) {
         Value *v = &e->stack[slot];
         if (v->where == IN_OP) ripen(e, v, -1);
+        if (v->where == IN_HELD) to_slot(e, slot);
         if (v->where == IN_SLOT || (v->where != IN_CONST && (!v->local || slot < e->floor))) continue; /* (under a written-in body: a caller's local, which the body cannot write) */
         bool d = v->where == IN_D;
         if (v->where == IN_CONST) (void)simple(v->kind, &d);
@@ -1054,7 +1063,8 @@ static void put_slows(Emit *e) {
         uint8_t registers[2] = {X_FRAME, X_TEMP};
         unsigned after = s->height - s->pops + s->result;
         bind(e, s->label);
-        for (unsigned slot = 0; slot < s->height; ++slot) store_value(e, &s->stack[slot], slot);
+        for (unsigned slot = 0; slot < s->height; ++slot)
+            if (s->stack[slot].where != IN_HELD) store_value(e, &s->stack[slot], slot); /* (held bytes that wait are no operand of such a step: they wait on) */
         set_bits(e, X_TEMP, s->height);
         place_with(e, ST_STORE_AT, registers, offsetof(Frame, sp) / 8, 0);
         if (s->kept) move_kept(e, s->kept, e->kepts[s->kept - 1].set, true); /* the locals kept in registers: to memory, and back */
@@ -1174,6 +1184,35 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         if (!even) place_with(e, ST_OFFSET, address, field->offset, pc);
         place_with(e, reads[field->type], registers, even ? field->offset / size : 0, pc);
         push_in(e, d, registers[1], m->pushed[pc], to);
+        return true;
+    }
+    case PURE_OP_BYTES_LOAD: /* the bytes a name holds: no code. The value waits: read where the app has it (BYTE_AT, LEN), or made in its slot when anything else takes it or a way leaves with it */
+        if (h == PURE_MODULE_STACK) return false;
+        e->stack[e->height++] = (Value){.where = IN_HELD, .reg = (uint8_t)(arg & 0xFF), .kind = m->pushed[pc]};
+        return true;
+    case PURE_OP_BYTE_AT: { /* the byte at a position of held bytes that wait: the position held to their length and the byte read where they lie, as the step does of the value made; of bytes in a slot, the step */
+        if (h < 2 || e->stack[h - 2].where != IN_HELD) return false;
+        unsigned stencil = arg ? ST_HELD_BYTE_I64 : ST_HELD_BYTE, to;
+        uint8_t held[2] = {X_APP, X_TEMP}, registers[4] = {X_APP, X_TEMP, (uint8_t)in_register(e, h - 1, !arg), 0};
+        registers[3] = (uint8_t)result_in(e, pc, false, 2, &stencil, registers, arg ? 4 : 0, &to); /* (an i64's position may be in the result's register; x15 is the held value's from here) */
+        place_with(e, ST_OFFSET, held, (int64_t)(offsetof(PureApp, held) + e->stack[h - 2].reg * sizeof(((PureApp *)0)->held[0])), pc);
+        place(e, stencil, registers, NULL, 0, pc);
+        release(e);
+        pop(e, 2);
+        push_in(e, false, registers[3], m->pushed[pc], to);
+        return true;
+    }
+    case PURE_OP_LEN: case PURE_OP_TEXT_BYTES: { /* how many bytes a value has, as a number: the length in its slot, or of held bytes that wait the count the app has */
+        if (!h) return false;
+        const Value *v = &e->stack[h - 1];
+        bool waits = v->where == IN_HELD;
+        unsigned to;
+        uint8_t length[2] = {waits ? X_APP : X_STACK, X_TEMP}, registers[2] = {X_TEMP, (uint8_t)result_in(e, pc, true, 1, NULL, NULL, 0, &to)};
+        place_with(e, ST_LOAD_AT, length, waits ? (int64_t)((offsetof(PureApp, held) + v->reg * sizeof(((PureApp *)0)->held[0]) + offsetof(__typeof__(((PureApp *)0)->held[0]), size)) / 8)
+                                                : slot_at(h - 1) + (int64_t)((offsetof(Slot, bytes) + offsetof(PureBytes, length)) / 8), pc);
+        place(e, ST_SIZE_NUM, registers, NULL, 0, pc);
+        pop(e, 1);
+        push_in(e, true, registers[1], m->pushed[pc], to);
         return true;
     }
     case PURE_OP_LIST_COUNT: { /* how many items a list has, as a number */
@@ -1302,7 +1341,7 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
             e->stack[e->height++] = (Value){.where = IN_SLOT, .kind = m->pushed[pc]};
             return true;
         }
-        if (from->where == IN_CONST || from->local) { e->stack[e->height++] = *from; return true; } /* (a constant, a kept local: no code) */
+        if (from->where == IN_CONST || from->where == IN_HELD || from->local) { e->stack[e->height++] = *from; return true; } /* (a constant, held bytes that wait, a kept local: no code) */
         d = from->where == IN_D || (from->where == IN_SLOT && d);
         unsigned to;
         uint8_t registers[2] = {(uint8_t)in_register(e, h - 1 - arg, d), 0}, kind = from->kind;
@@ -2029,7 +2068,11 @@ struct PureJit *pure_emit_make(const PureModule *m) {
                    offsetof(Frame, app) % 8 == 0 && offsetof(PureApp, lists) % 8 == 0 && offsetof(PureApp, lists) / 8 < 4096 &&
                    offsetof(Frame, loops) % 8 == 0 && offsetof(PureApp, payload.data) % 8 == 0 && offsetof(PureApp, arguments.data) % 8 == 0 &&
                    offsetof(PureApp, payload.data) / 8 < 4096 && offsetof(PureApp, arguments.data) / 8 < 4096 && PURE_MESSAGE_FIELDS * 8 <= 4096 &&
-                   (offsetof(Slot, bytes) + offsetof(PureBytes, owner)) % 2 == 0 && sizeof(((PureBytes *)0)->owner) == 2,
+                   (offsetof(Slot, bytes) + offsetof(PureBytes, owner)) % 2 == 0 && sizeof(((PureBytes *)0)->owner) == 2 &&
+                   offsetof(PureApp, held) > 0 && offsetof(PureApp, held) % 8 == 0 && offsetof(PureApp, held) + sizeof(((PureApp *)0)->held) <= 4096 &&
+                   sizeof(((PureApp *)0)->held[0]) % 8 == 0 && offsetof(__typeof__(((PureApp *)0)->held[0]), size) % 8 == 0 &&
+                   (offsetof(Slot, bytes) + offsetof(PureBytes, length)) % 8 == 0 && sizeof(((PureBytes *)0)->length) == 8 && PURE_MODULE_HELD <= 256 &&
+                   offsetof(Slot, bytes) > 0 && PURE_MODULE_STACK * sizeof(Slot) <= 4096,
                    "the frame is read and written by 8 bytes at places a stencil's constant holds");
     static const uintptr_t helpers[VENEERS] = {
         [V_LOOP] = (uintptr_t)pure_run_loop, [V_EACH] = (uintptr_t)pure_run_each,

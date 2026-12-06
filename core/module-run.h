@@ -108,6 +108,9 @@ enum { PLAN_BUFFER = PLAN_RECUR };
 static inline uint32_t list_of(uint32_t arg) { return arg & 0xFFFF; }
 static inline uint32_t item_field(uint32_t arg) { return arg >> 16; }
 
+/* Where a value's bytes lie (PureBytes.source): in the event's payload, the app's copy of what it was given, the module's
+ * constants, a text (owner: which), the event's arena, the arguments given, or held by name (owner: which). */
+enum { FROM_PAYLOAD, FROM_COPY, FROM_CONSTANT, FROM_TEXT, FROM_ARENA, FROM_ARGUMENTS, FROM_HELD };
 typedef struct { union { double num; int64_t i64; }; PureBytes bytes; } Slot;
 
 /* A walk (EACH): the list, the item it runs for, where it ends (items the
