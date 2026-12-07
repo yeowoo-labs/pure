@@ -215,11 +215,24 @@ int pure_run_step(Frame *, uint32_t pc);
 typedef int (*PureStepped)(Frame *, uint32_t pc);
 PureStepped pure_step_as(unsigned op);
 
+/* What the verifier notes of an instruction's value in m->known (module.h). */
+enum { NOTED_CONSTANT = 1, NOTED_WHOLE = 2, NOTED_TAKEN = 4, NOTED_BEFORE = 8 };
+/* Whether the number of the instruction at pc is a whole number under 2^53 in size and no -0, as the verifier noted;
+ * and whether, being one, it is taken as one: what makes code has it as an integer then, in an i64's register. */
+static inline bool pure_whole(const PureModule *m, uint32_t pc) { return m->known && m->known[pc] & NOTED_WHOLE; }
+static inline bool pure_whole_taken(const PureModule *m, uint32_t pc) {
+    return m->known && (m->known[pc] & (NOTED_WHOLE | NOTED_TAKEN)) == (NOTED_WHOLE | NOTED_TAKEN);
+}
+/* The locals that hold whole numbers so noted where the LOOP at pc is come to (a bit a local): one of them that every
+ * store in the loop's block leaves a whole number in is one throughout the block. */
+static inline uint64_t pure_whole_before(const PureModule *m, uint32_t pc) {
+    return m->known && m->known[pc] & NOTED_BEFORE ? (uint64_t)m->constant[pc] : 0;
+}
 /* Whether the value the instruction at pc leaves is a constant the load knows, and which (its 8 bytes: a number's, a
  * bool's, an i64's): a CONST's is the instruction's own, another's what the verifier noted of it (m->known, m->constant:
  * module.h). */
 static inline bool pure_known_is(const PureModule *m, uint32_t pc) {
-    return m->code[pc].op == PURE_OP_CONST || (m->known && m->known[pc]);
+    return m->code[pc].op == PURE_OP_CONST || (m->known && m->known[pc] & NOTED_CONSTANT);
 }
 static inline int64_t pure_known(const PureModule *m, uint32_t pc) {
     return m->code[pc].op == PURE_OP_CONST ? m->code[pc].integer : m->constant[pc];
@@ -310,6 +323,6 @@ PureBack pure_emit_return(Frame *, struct Call **top);
 void pure_emit_unwind(Frame *, struct Call **top);
 #ifdef PURE_STACK_TEST
 void pure_emit_noted(Frame *, uint32_t pc, uint32_t below);
-extern uint64_t pure_emit_steps;
+extern uint64_t pure_emit_steps, pure_emit_quiet, pure_whole_held; /* (pure_whole_held: the whole numbers noted that the executor's step held to their bounds) */
 #endif
 #endif

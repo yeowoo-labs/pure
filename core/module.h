@@ -484,9 +484,19 @@ typedef struct {
      * comparison, a conversion), where what it means of them is that value, with no fault. The verifier notes it as it
      * walks, holding the constant a slot of its stack holds as it holds the slot's type, within a straight run. What
      * makes code of the block reads it there and computes nothing of its own (module-run.h: pure_known_is, pure_known).
-     * Both NULL in a module that has no such instruction, and in a load that makes no code of the blocks. */
+     * Both NULL in a module that has no such instruction, and in a load that makes no code of the blocks.
+     *
+     * known's other bits (module-run.h: pure_whole, pure_whole_taken) say what the verifier knows of a number's bounds,
+     * which it holds beside the walk as it holds the constants, and for the locals too: that the number the instruction
+     * leaves is a whole number under 2^53 in size and no -0 (of an INDEX_AT: the position of the index it leaves; of a
+     * LOCAL_STORE: the number it takes; of a LOOP: its local in every round), and that what takes that value takes it
+     * as such (an operation of whole numbers that is noted so itself, a position). And of a LOOP, which of the block's
+     * locals hold such numbers where it is come to (pure_whole_before: a bit a local, in the LOOP's `constant`). */
     uint8_t *known;
     int64_t *constant;
+#ifdef PURE_STACK_TEST
+    int64_t (*bound)[2]; /* (the test builds': the bounds noted with a whole number, which the executor's step holds each to) */
+#endif
 } PureModule;
 
 /* Whether a state of m is transient (PURE_STATE_TRANSIENT). */

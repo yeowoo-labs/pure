@@ -528,6 +528,17 @@ typedef struct {
     uint64_t slots;
     uint32_t run;
     int64_t bits[PURE_MODULE_STACK];
+    /* And the bounds of the numbers (bound_step, below): which heights hold a number between two integers under 2^53
+     * in size (lo, hi), which of those are whole numbers and no -0, and the instruction each was left by (from), within
+     * the straight run `at`; the same of the block's locals, each with its last store walked (stored: the place + 1),
+     * which stay where ways meet if no way stored them since the first branch to that place (first: of each
+     * instruction branches walked go to, the first of them + 1, in room of the load's own made at its first branch;
+     * blind: there was none to be had, and nothing is held of the locals from there on). */
+    uint64_t bounded, whole, locals, whole_locals;
+    uint32_t at, *first;
+    bool blind;
+    int64_t lo[PURE_MODULE_STACK], hi[PURE_MODULE_STACK], local_lo[PURE_MODULE_LOCALS], local_hi[PURE_MODULE_LOCALS];
+    uint32_t from[PURE_MODULE_STACK], stored[PURE_MODULE_LOCALS];
 } Knowing;
 static _Thread_local Knowing *knowing;
 
@@ -686,6 +697,22 @@ static const bool known_kind[PURE_OP_STEPS] = {
  * lies). Its value is held and noted, but where its meaning fails for them: the first noted of a module makes the
  * notes' room (a module that makes nothing of constants has none; without memory for it nothing is noted, and the
  * code is made as of what is not known). */
+KNOWN_APART static bool known_room(const PureModule *m) {
+    if (m->known) return true;
+    PureModule *loading = (PureModule *)m; /* (the load's own: nothing else has it yet) */
+    uint8_t *known = calloc((size_t)m->code_count + 1, 1);
+    int64_t *constant = malloc(((size_t)m->code_count + 1) * sizeof(int64_t)); /* (read where known says so, written there first) */
+#ifdef PURE_STACK_TEST
+    loading->bound = malloc(((size_t)m->code_count + 1) * sizeof(*loading->bound));
+    if (!loading->bound) free(known), known = NULL;
+#endif
+    if (!known || !constant) {
+        free(known), free(constant);
+        return false;
+    }
+    loading->known = known, loading->constant = constant;
+    return true;
+}
 KNOWN_APART static void known_made(Knowing *know, const PureModule *m, uint32_t pc, unsigned to, uint64_t slots) {
     const PureOp *op = &m->code[pc];
     int64_t bits;
@@ -695,17 +722,8 @@ KNOWN_APART static void known_made(Knowing *know, const PureModule *m, uint32_t 
     else if (op->op == PURE_OP_SLIDE) bits = know->bits[to + op->arg]; /* the top that was */
     else if (!known_value(op, &know->bits[to], m->pops[pc], &bits)) return;
     know->slots = slots | UINT64_C(1) << to, know->bits[to] = bits;
-    if (!m->known) {
-        PureModule *loading = (PureModule *)m; /* (the load's own: nothing else has it yet) */
-        uint8_t *known = calloc((size_t)m->code_count + 1, 1);
-        int64_t *constant = malloc(((size_t)m->code_count + 1) * sizeof(int64_t)); /* (read where known says so, written there first) */
-        if (!known || !constant) {
-            free(known), free(constant);
-            return;
-        }
-        loading->known = known, loading->constant = constant;
-    }
-    m->known[pc] = 1, m->constant[pc] = bits;
+    if (!known_room(m)) return;
+    m->known[pc] |= NOTED_CONSTANT, m->constant[pc] = bits;
 }
 
 /* Called after an instruction of the walk (pc; run: its straight run; height: the stack's after it, with what the
@@ -734,6 +752,264 @@ KNOWN_APART static void known_step(Knowing *know, const PureModule *m, uint32_t 
         if (to < PURE_MODULE_STACK) slots &= (UINT64_C(1) << to) - 1;
     }
     know->slots = slots;
+}
+
+/* ---- The bounds of numbers, and which are whole
+ *
+ * A number is held between two integers under 2^53 in size where it is: a constant; a list's count (PURE_LIST_ITEMS at
+ * most), a value's length in bytes (BYTES_MOST: see there); a local as a number-typed store left it, or as its LOOP
+ * counts it; the sum, difference, product, least, most, quotient or remainder of such numbers where the meaning of the
+ * operation keeps the bounds' arithmetic under 2^53; a copy of one. And it is a whole number that is no -0 where it is
+ * one of the first three, a local of a whole store, a LOOP's local whose low bound is whole (the LOOP's own check holds
+ * both bounds whole under 2^53, and its rounds add 1), or the sum, difference, least or most of whole numbers, their
+ * product where neither may be under 0 (a product of 0 by a number under 0 is -0), their floored quotient and their
+ * remainder where the dividend is not under 0 and the divisor is 1 at least (the runtime's whole_divide and whole_mod
+ * give +0 there). What is noted of an instruction (m->known) is the second alone, with which instructions took it as
+ * a whole number, and not of a constant or a copy (what reads those reads the value: a constant is no instruction
+ * of the bounds at all, they read the walk's constants where a number is asked for); the bounds are the verifier's,
+ * to know that a sum is under 2^53 and exact. Of the stack within a
+ * straight run, as the constants; of the locals across places ways meet and across loops:
+ *   where ways meet, a local is held on if no instruction stored it since the first branch to that place was walked
+ *     (every way then had it from the same store): a place ways meet begins a straight run, and the first branch to
+ *     each instruction is one number in room the load makes for the module's code at its first branch;
+ *   a loop's or a walk's block is read once more before it is walked, for the locals it stores (a LOCAL_STORE, a
+ *     LOOP): nothing is held of those where the block begins (a later round has what an earlier one stored), nor after
+ *     it. That is one pass over a block's instructions for each loop it lies in, with no stack: no second walk. */
+static const int64_t BYTES_MOST = INT64_C(1) << 48; /* (a value's bytes lie in the process's memory: no address space pure runs in is 2^48 bytes. An assumption, not held at a door: a length past it would be counted in integers where the executor rounds) */
+static const int64_t WHOLE_MOST = (INT64_C(1) << 53) - 1;
+
+KNOWN_APART static void bound_note(const PureModule *m, uint32_t pc, unsigned what, int64_t lo, int64_t hi) {
+    if (!m->known && !known_room(m)) return;
+    m->known[pc] |= (uint8_t)what;
+#ifdef PURE_STACK_TEST
+    if (what & NOTED_WHOLE) m->bound[pc][0] = lo, m->bound[pc][1] = hi;
+#else
+    (void)lo, (void)hi;
+#endif
+}
+
+/* A block of a handler, a function or a view begins: nothing is held of its locals (stored is read of a local that is
+ * held alone, and written where one comes to be held). */
+KNOWN_APART static void bound_begin(Knowing *b) {
+    b->bounded = b->whole = b->locals = b->whole_locals = 0, b->at = UINT32_MAX;
+}
+
+/* The instruction at pc begins a straight run, and locals are held: where branches walked go to it, those stored
+ * since the first of them are held no more. */
+KNOWN_APART static void bound_meet(Knowing *b, uint32_t pc) {
+    const uint32_t first = b->first ? b->first[pc] : 0;
+    if (!first) return;
+    for (uint64_t rest = b->locals; rest; rest &= rest - 1) {
+        unsigned local = (unsigned)__builtin_ctzll(rest);
+        if (b->stored[local] >= first) b->locals &= ~(UINT64_C(1) << local);
+    }
+    b->whole_locals &= b->locals;
+}
+
+/* A branch, where the load has no room yet to note branches in: the room made (an instruction's number each, for
+ * the module's code), or nothing is held of the locals from here on. */
+KNOWN_APART static void bound_branch(Knowing *b, const PureModule *m) {
+    if (b->blind) return;
+    if (!(b->first = calloc((size_t)m->code_count + 1, sizeof(*b->first)))) b->blind = true, b->locals = b->whole_locals = 0;
+}
+
+/* What an operation of two bounded numbers ([a, b] and [c, d]; wholes: both whole) is held between, and whether it is
+ * whole: false where nothing is held of it. */
+KNOWN_APART static bool bound_of(unsigned kind, int64_t a, int64_t b, int64_t c, int64_t d, bool wholes, int64_t *lo, int64_t *hi, bool *whole) {
+    *whole = wholes;
+    switch (kind) {
+    case PURE_OP_ADD: *lo = a + c, *hi = b + d; break;
+    case PURE_OP_SUB: *lo = a - d, *hi = b - c; break;
+    case PURE_OP_MUL:
+        if (a < 0 || c < 0 || __builtin_mul_overflow(b, d, hi)) return false;
+        *lo = a * c;
+        break;
+    case PURE_OP_MIN: *lo = a < c ? a : c, *hi = b < d ? b : d; break;
+    case PURE_OP_MAX: *lo = a > c ? a : c, *hi = b > d ? b : d; break;
+    case PURE_OP_DIV: /* (the quotient as it is: no whole number) */
+        if (a < 0 || c < 1) return false;
+        *lo = 0, *hi = b / c + 1, *whole = false;
+        break;
+    case PURE_OP_FLOORDIV:
+        if (!wholes || a < 0 || c < 1) return false;
+        *lo = a / d, *hi = b / c;
+        break;
+    case PURE_OP_MOD:
+        if (!wholes || a < 0 || c < 1) return false;
+        *lo = 0, *hi = b < d - 1 ? b : d - 1;
+        break;
+    default: return false;
+    }
+    return *lo >= -WHOLE_MOST && *hi <= WHOLE_MOST;
+}
+
+/* What is held of the number at a height of the stack in the run: its bounds as an instruction left them, or, a
+ * constant the walk knows (Knowing's slots: what asks takes a number there, so the 8 bytes are a number's), that
+ * constant where it is a whole number under 2^53 in size and no -0. */
+static inline bool bound_get(const Knowing *b, uint32_t run, unsigned slot, int64_t *lo, int64_t *hi, bool *whole) {
+    if (slot >= 64) return false;
+    if (b->at == run && b->bounded >> slot & 1) {
+        *lo = b->lo[slot], *hi = b->hi[slot], *whole = b->whole >> slot & 1;
+        return true;
+    }
+    if (b->run != run || !(b->slots >> slot & 1)) return false;
+    double value;
+    memcpy(&value, &b->bits[slot], sizeof(value));
+    if (!(fabs(value) <= (double)WHOLE_MOST) || value != floor(value) || (value == 0 && signbit(value))) return false;
+    *lo = *hi = (int64_t)value, *whole = true;
+    return true;
+}
+
+/* A FOLD, a LOOP or an EACH at pc, before its block is walked (height: the stack's with a LOOP's bounds on it; run:
+ * its straight run): the place is met first (its block's instructions are walked before its own call of bound_step).
+ * Then, of a LOOP or an EACH: the locals its block stores are held no more, and a number's LOOP has its local held
+ * whole where anything is held of its low bound: from the low bound's least to under the high bound's most (under
+ * 2^53 where that has none). The low bound need not be whole to the walk (a quotient as it is): the LOOP's own check
+ * holds both bounds to whole numbers within 2^53 or faults, so the local is one in every round that runs, and no -0
+ * (nothing bounded is). Its block stores that local nowhere and no loop within counts in it: the load refuses a module
+ * where one does (loops_own_slots), and nothing reads what was noted of a module refused; the same of a LOOP the
+ * walk has yet to refuse for its operands (a stack of fewer than two has no slot `low` names, and what is held of a
+ * slot of another type is noted in vain). Which locals were held whole as the LOOP was come to is noted of it
+ * (NOTED_BEFORE) before that. */
+KNOWN_APART static void bound_loop(Knowing *b, const PureModule *m, uint32_t pc, uint32_t run, int height) {
+    const PureOp *op = &m->code[pc];
+    uint64_t stores = 0;
+    if (pc == run && b->locals) bound_meet(b, pc);
+    if (op->op == PURE_OP_FOLD) return; /* (its block stores no local: the verifier refuses one that does) */
+    if (op->op == PURE_OP_LOOP && b->whole_locals && (m->known || known_room(m))) m->known[pc] |= NOTED_BEFORE, m->constant[pc] = (int64_t)b->whole_locals;
+    for (uint32_t at = pc + 1, end = at + (op->arg >> 16); at < end; ++at)
+        if (m->code[at].op == PURE_OP_LOCAL_STORE || m->code[at].op == PURE_OP_LOOP) stores |= UINT64_C(1) << (m->code[at].arg & 63);
+    b->locals &= ~stores, b->whole_locals &= ~stores;
+    unsigned local = op->arg & 63, low = (unsigned)height - 2;
+    if (op->op != PURE_OP_LOOP) return;
+    b->locals &= ~(UINT64_C(1) << local), b->whole_locals &= ~(UINT64_C(1) << local), b->stored[local] = pc + 1; /* (its rounds store it) */
+    if (op->arg & PURE_LOOP_INTEGER || b->blind) return;
+    int64_t lo, most, other;
+    bool any;
+    if (!bound_get(b, run, low, &lo, &other, &any)) return;
+    if (!bound_get(b, run, low + 1, &other, &most, &any)) most = WHOLE_MOST + 1;
+    int64_t hi = most - 1;
+    if (hi < lo) hi = lo; /* (no round then, and nothing reads it: the bounds stay an interval, which bound_of divides by) */
+    b->locals |= UINT64_C(1) << local, b->whole_locals |= UINT64_C(1) << local, b->local_lo[local] = lo, b->local_hi[local] = hi;
+    bound_note(m, pc, NOTED_WHOLE, lo, hi);
+}
+
+/* What the bounds have to do for an instruction, and when (bound_walk): always; where something is held of the stack
+ * (a bound, or a constant); where something is held of the local it names; a branch. Of any other instruction, and of
+ * these where the condition does not hold, the facts of what it took off the stack are dropped and no more: a CONST
+ * is such a one (its value is read from the walk's constants where a number is asked for). */
+enum { BOUND_ALWAYS = 1, BOUND_HELD = 2, BOUND_LOCAL = 4, BOUND_BRANCH = 8 };
+static const uint8_t bounding[PURE_OP_KEPT_GET] = {
+    [PURE_OP_LIST_COUNT] = BOUND_ALWAYS, [PURE_OP_LEN] = BOUND_ALWAYS, [PURE_OP_TEXT_BYTES] = BOUND_ALWAYS, [PURE_OP_LOOP] = BOUND_ALWAYS,
+    [PURE_OP_EACH] = BOUND_ALWAYS, [PURE_OP_LOCAL_LOAD] = BOUND_LOCAL, [PURE_OP_LOCAL_STORE] = BOUND_LOCAL | BOUND_HELD,
+    [PURE_OP_PICK] = BOUND_HELD, [PURE_OP_SLIDE] = BOUND_HELD, [PURE_OP_ADD] = BOUND_HELD, [PURE_OP_SUB] = BOUND_HELD, [PURE_OP_MUL] = BOUND_HELD,
+    [PURE_OP_MIN] = BOUND_HELD, [PURE_OP_MAX] = BOUND_HELD, [PURE_OP_DIV] = BOUND_HELD, [PURE_OP_FLOORDIV] = BOUND_HELD, [PURE_OP_MOD] = BOUND_HELD,
+    [PURE_OP_INDEX_AT] = BOUND_HELD, [PURE_OP_BYTE_AT] = BOUND_HELD, [PURE_OP_CALL] = BOUND_HELD, [PURE_OP_JZ] = BOUND_BRANCH, [PURE_OP_JMP] = BOUND_BRANCH}; /* (the two that branch: signature's A_TARGET) */
+
+/* An instruction the bounds have something to do for (run: its straight run; height: the stack's after it; the
+ * walk's constants are still the stack's before it). */
+KNOWN_APART static void bound_step(Knowing *b, const PureModule *m, uint32_t pc, uint32_t run, int height) {
+    const PureOp *op = &m->code[pc];
+    unsigned kind = op->op, to = (unsigned)height - (m->pushed[pc] != 0), local = op->arg & 63;
+    const uint64_t bit = UINT64_C(1) << local;
+    int64_t lo = 0, hi = 0, lo2 = 0, hi2 = 0;
+    bool is = false, wholly = false, wholly2 = false, noted = true;
+    uint32_t from = pc;
+#define HELD(slot) ((slot) < 64 && b->bounded >> (slot) & 1) /* (a fact an instruction left: b->from has which) */
+#define COPY(slot) (is = true, wholly = b->whole >> (slot) & 1, lo = b->lo[slot], hi = b->hi[slot])
+#define TAKEN(slot) (HELD(slot) ? bound_note(m, b->from[slot], NOTED_TAKEN, 0, 0) : (void)0)
+    switch (kind) {
+    case PURE_OP_PICK: { /* a copy of the value arg below the top that was (what is noted of a value is noted of what left it: not of a copy) */
+        unsigned of = to - 1 - op->arg;
+        if (HELD(of)) COPY(of);
+        noted = false;
+        break;
+    }
+    case PURE_OP_SLIDE: { /* the top that was, as it was left */
+        unsigned of = to + op->arg;
+        if (HELD(of)) COPY(of), from = b->from[of];
+        noted = false;
+        break;
+    }
+    case PURE_OP_LIST_COUNT: is = wholly = true, hi = PURE_LIST_ITEMS; break;
+    case PURE_OP_LEN: case PURE_OP_TEXT_BYTES: is = wholly = true, hi = BYTES_MOST; break;
+    case PURE_OP_LOCAL_LOAD:
+        if (m->pushed[pc] == STACK_NUM) is = true, wholly = b->whole_locals & bit, lo = b->local_lo[local], hi = b->local_hi[local]; /* (of a local that is held: bound_walk comes here of no other) */
+        break;
+    case PURE_OP_LOCAL_STORE:
+        b->locals &= ~bit, b->whole_locals &= ~bit, b->stored[local] = pc + 1;
+        if (local_type(op->arg) != T_NUM || b->blind || !bound_get(b, run, to, &lo, &hi, &wholly)) break;
+        b->locals |= bit, b->local_lo[local] = lo, b->local_hi[local] = hi;
+        if (wholly) b->whole_locals |= bit, bound_note(m, pc, NOTED_WHOLE, lo, hi);
+        break;
+    case PURE_OP_LOOP: case PURE_OP_EACH: /* its block walked: what it stored is held no more */
+        for (uint64_t rest = b->locals; rest; rest &= rest - 1)
+            if (b->stored[__builtin_ctzll(rest)] > pc) b->locals &= ~(UINT64_C(1) << __builtin_ctzll(rest));
+        b->whole_locals &= b->locals;
+        break;
+    case PURE_OP_ADD: case PURE_OP_SUB: case PURE_OP_MUL: case PURE_OP_MIN: case PURE_OP_MAX: case PURE_OP_DIV:
+    case PURE_OP_FLOORDIV: case PURE_OP_MOD:
+        if (!bound_get(b, run, to, &lo, &hi, &wholly) || !bound_get(b, run, to + 1, &lo2, &hi2, &wholly2)) break;
+        is = bound_of(kind, lo, hi, lo2, hi2, wholly && wholly2, &lo, &hi, &wholly);
+        if (is && wholly && (kind == PURE_OP_ADD || kind == PURE_OP_SUB || kind == PURE_OP_MUL)) TAKEN(to), TAKEN(to + 1); /* (the three made as integers' where they are whole) */
+        break;
+    case PURE_OP_INDEX_AT: /* an index's position is the number it took */
+        is = bound_get(b, run, to, &lo, &hi, &wholly) && wholly;
+        if (is) TAKEN(to);
+        break;
+    case PURE_OP_BYTE_AT:
+        if (!op->arg && HELD(to + 1) && b->whole >> (to + 1) & 1) TAKEN(to + 1);
+        break;
+    case PURE_OP_CALL: to = (unsigned)height - m->function[op->arg].results; break; /* (nothing is held of what it gives back) */
+    default: break;
+    }
+    const uint64_t under = to < 64 ? (UINT64_C(1) << to) - 1 : ~UINT64_C(0);
+    b->bounded &= under, b->whole &= under;
+    if (!is || to >= 64) return;
+    b->bounded |= UINT64_C(1) << to, b->lo[to] = lo, b->hi[to] = hi, b->from[to] = from;
+    if (!wholly) return;
+    b->whole |= UINT64_C(1) << to;
+    if (noted) bound_note(m, pc, NOTED_WHOLE, lo, hi);
+#undef HELD
+#undef COPY
+#undef TAKEN
+}
+
+/* An instruction of the walk that bound_at did not let pass. The facts of the stack are a straight run's; a run's
+ * first instruction is where ways may meet. */
+KNOWN_APART static void bound_walk(Knowing *b, const PureModule *m, uint32_t pc, uint32_t run, int height) {
+    const PureOp *op = &m->code[pc];
+    const unsigned how = bounding[op->op];
+    if (b->at != run) b->bounded = b->whole = 0, b->at = run;
+    if (pc == run && b->locals) bound_meet(b, pc);
+    if (how & BOUND_BRANCH) {
+        if (!b->first) bound_branch(b, m);
+        if (b->first && !b->first[op->arg]) b->first[op->arg] = pc + 1;
+    } else if (how & BOUND_ALWAYS || (how & BOUND_HELD && (b->bounded || (b->run == run && b->slots))) ||
+               (how & BOUND_LOCAL && b->locals >> (op->arg & 63) & 1)) {
+        bound_step(b, m, pc, run, height);
+        return;
+    }
+    if (!b->bounded) return;
+    const unsigned to = (unsigned)height - (m->pushed[pc] != 0);
+    const uint64_t under = to < 64 ? (UINT64_C(1) << to) - 1 : ~UINT64_C(0);
+    b->bounded &= under, b->whole &= under;
+}
+
+/* Called after an instruction of the walk and before known_step is (run: its straight run; height: the stack's after
+ * it): the walk's constants then still say what the instruction took. Written into the walk: the common instruction
+ * (nothing is held of the stack, it is none of bounding[]'s whose condition holds, and no local is held where it
+ * begins a run) passes here, a branch among them once the load has its room; any other is bound_walk's. */
+static inline __attribute__((always_inline)) void bound_at(Knowing *b, const PureModule *m, const PureOp *op, uint32_t pc, uint32_t run, int height) {
+    const unsigned how = bounding[op->op];
+    if (!b->bounded && !(b->locals && pc == run)) {
+        if (how & BOUND_BRANCH && b->first) {
+            if (!b->first[op->arg]) b->first[op->arg] = pc + 1;
+            return;
+        }
+        if (!(how & (BOUND_ALWAYS | BOUND_BRANCH)) && !(how & BOUND_LOCAL && b->locals) && !(how & BOUND_HELD && b->run == run && b->slots)) return;
+    }
+    bound_walk(b, m, pc, run, height);
 }
 
 /* What the verifier knows of the stack at pc is kept (module-run.h): the values the instruction takes and the type of the
@@ -921,6 +1197,7 @@ PURE_COLD __attribute__((aligned(64))) static const char *verify_code(const Pure
             if (flow) origins[to] = pick ? origins[from] : origins[height - 1];
             if (!pick) height = from + 1;
             note_stack(m, pc, pick ? 0 : arg + 1, types[to]); /* PICK leaves a copy; SLIDE takes the top and those under it, and leaves the top */
+            if (know) bound_at(know, m, op, pc, block.start + straight, height); /* (before the constants: they say what it took) */
             if (know && know->slots) known_step(know, m, pc, block.start + straight, height); /* (it may copy a constant) */
 #ifdef PURE_STACK_TEST
             noted_step(&noted, m, pc);
@@ -940,6 +1217,7 @@ PURE_COLD __attribute__((aligned(64))) static const char *verify_code(const Pure
             uint32_t list = arg >> 8 & 0xFF;
             /* A fold in a walk reads the walk's item as a fold in a column reads its row; a loop's block is its block's code. */
             if (kind == A_EACH) walked[walks] = list; /* its block's walks: these and its own */
+            if (know) bound_loop(know, m, pc, block.start + straight, height);
             const char *why = kind == A_EACH ? verify_block(m, (PureBlock){pc + 1, skip}, body ? STEPS_WALK : WALK, (int)list, -1,
                                                             event, locals, nest + 1, walked, walks + 1, fn, &inner)
                             : kind == A_LOOP ? verify_block(m, (PureBlock){pc + 1, skip}, body && !steps ? STEPS :
@@ -1073,12 +1351,14 @@ PURE_COLD __attribute__((aligned(64))) static const char *verify_code(const Pure
             types[height++] = out;
         }
         note_stack(m, pc, pops, out);
+        /* (a branch goes forward within its block: held before the bounds note where it goes) */
+        if (kind == A_TARGET && (arg <= pc || arg > block.start + block.length)) REFUSE("branch not forward within its block");
+        if (know) bound_at(know, m, op, pc, block.start + straight, height); /* (before the constants: they say what it took) */
         if (know && (op->op == PURE_OP_CONST || know->slots)) known_step(know, m, pc, block.start + straight, height);
 #ifdef PURE_STACK_TEST
         noted_step(&noted, m, pc);
 #endif
         if (kind == A_TARGET) {
-            if (arg <= pc || arg > block.start + block.length) REFUSE("branch not forward within its block");
             join = open;
             for (unsigned k = 0; k < open; ++k) if (joins[k].target == arg) join = k;
             if (!height) {
@@ -1136,6 +1416,7 @@ PURE_COLD static const char *verify_block(const PureModule *m, PureBlock block, 
         free(target);
         return "out of memory";
     }
+    if (knowing && !nest && view != FOLD_ONE && view != FOLD_TWO && view != FOLD_I64) bound_begin(knowing); /* (a fold's block is its block's code) */
     const char *why = verify_code(m, block, view, row, outer, event, locals, nest, walked ? walked : own, walks, fn, at, target);
     free(target), free(own);
     return why;
@@ -2344,6 +2625,10 @@ void pure_module_release(PureModule *m) {
     free(m->height), free(m->pops), free(m->pushed), free(m->known), free(m->constant);
     m->height = m->pops = m->pushed = m->known = NULL;
     m->constant = NULL;
+#ifdef PURE_STACK_TEST
+    free(m->bound);
+    m->bound = NULL;
+#endif
     free(m->list_buffer);
     m->list_buffer = NULL;
     free(m->reuse_from), free(m->reuse_length);
@@ -2398,6 +2683,8 @@ PURE_COLD PureResult pure_module_load(const void *bytes, size_t size, PureModule
     const bool emit = emits();
     Knowing constants; /* (its bits are read where its slots say so) */
     constants.slots = 0, constants.run = 0; /* (nothing held) */
+    constants.first = NULL, constants.blind = false;
+    bound_begin(&constants);
 #ifdef PURE_STACK_TEST
     knowing = &constants;
 #else
@@ -2838,6 +3125,7 @@ PURE_COLD PureResult pure_module_load(const void *bytes, size_t size, PureModule
     }
     flowing = NULL; /* every block is verified: the flow is whole */
     knowing = NULL;
+    free(constants.first), constants.first = NULL;
     /* An instruction is its block's alone (a handler's, a function's, a view's): what the load finds out of it (the
      * stack's height there, its plan, the step it is given) it finds for that block, and another block running the
      * instruction would run it by what was found for the first (one shared gave a function a handler's plan: a list
@@ -3013,6 +3301,7 @@ PURE_COLD PureResult pure_module_load(const void *bytes, size_t size, PureModule
     return PURE_OK;
 refused:
     knowing = NULL;
+    free(constants.first), constants.first = NULL;
     flow_end(&flow);
     if (error_size) snprintf(error, error_size, "%s (%u)", why, bad);
     pure_module_release(out);
@@ -5431,7 +5720,26 @@ static void stack_as_noted(const Frame *frame, uint32_t pc, unsigned below) {
  * went on to the instruction after, the stack's top is that constant's 8 bytes. */
 static inline __attribute__((always_inline)) int step_noted(Frame *frame, const PureOp *op, uint32_t pc, uint32_t *next, bool pairs) {
     const PureModule *m = frame->m;
+    if (op->op == PURE_OP_LOOP) /* the locals noted whole where a LOOP is come to: each is one */
+        for (uint64_t rest = pure_whole_before(m, pc); rest; rest &= rest - 1) {
+            double number = frame->ev->locals[__builtin_ctzll(rest)].num;
+            ++pure_whole_held;
+            if (number == floor(number) && !(number == 0 && signbit(number)) && fabs(number) < 0x1p53) continue;
+            fprintf(stderr, "pure: local %d is %.17g at the LOOP at %u, where the verifier noted a whole number\n", __builtin_ctzll(rest), number, (unsigned)pc);
+            abort();
+        }
     int how = step(frame, op, pc, next, pairs);
+    if (how == STEP_NEXT && *next == pc + 1 && pure_whole(m, pc) && (op->op != PURE_OP_LOOP || (frame->depth && frame->loops[frame->depth - 1].start == pc + 1))) { /* a whole number noted: the number is one, within the bounds noted (a LOOP's local where the LOOP opened: one of no round with nothing in its block goes on to the next instruction too, and wrote nothing) */
+        double number = op->op == PURE_OP_LOCAL_STORE || op->op == PURE_OP_LOOP ? frame->ev->locals[op->arg & 0xFF].num
+                      : frame->sp ? frame->stack[frame->sp - 1].num : NAN;
+        ++pure_whole_held;
+        if (!(number == floor(number) && !(number == 0 && signbit(number)) && number >= (double)m->bound[pc][0] &&
+              number <= (double)m->bound[pc][1])) {
+            fprintf(stderr, "pure: instruction %u has %.17g, where the verifier noted a whole number from %lld to %lld\n", (unsigned)pc,
+                    number, (long long)m->bound[pc][0], (long long)m->bound[pc][1]);
+            abort();
+        }
+    }
     if (how != STEP_NEXT || *next != pc + 1 || !pure_known_is(m, pc)) return how;
     if (frame->sp && frame->stack[frame->sp - 1].i64 == pure_known(m, pc)) return how;
     fprintf(stderr, "pure: instruction %u left %lld, where the verifier noted the constant %lld\n", (unsigned)pc,
@@ -7584,6 +7892,8 @@ void pure_emit_unwind(Frame *frame, Call **top) {
 
 #ifdef PURE_STACK_TEST
 uint64_t pure_emit_steps; /* (the steps the emitted code has called: the tests read which instructions took one) */
+uint64_t pure_emit_quiet; /* (and the times a loop's round or BREAK left the arena as it was, and it was as the loop began) */
+uint64_t pure_whole_held;
 void pure_emit_noted(Frame *frame, uint32_t pc, uint32_t below) {
     ++pure_emit_steps;
     stack_as_noted(frame, pc, below);

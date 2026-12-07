@@ -58,9 +58,20 @@
  * event of it may count. x15 is
  * the emitter's own for a moment (a constant on its way to a slot); x16, x17 and d16 to d31 are a stencil's. Values:
  * x0 to x14 but x8, d0 to d7 (a call keeps none of them: before one, every value is in its slot).
+ * Two more that a call keeps, in a module with a loop. X_ROUNDS: the rounds left of the innermost loop whose rounds
+ * the code counts in a register (what it held, a loop's around or the caller's, lies in that loop's place meanwhile).
+ * X_LEFT: the work the event may still count, through the block of a loop in which nothing counts work in the
+ * runtime (Emit's live: from that loop's opening, where it is the budget less the app's count, to its close, where the
+ * app's count is written from it; a round's count there, or a written-in call's, is three instructions on it and no
+ * memory). Everywhere else the app's count is the count, as the executor has it.
  * The machine's frame, the same for every block's code (a function's code runs in the frame of the block that called):
- * [sp] x29 x30, [sp, 16] x19 to x26, [sp, 96] the innermost call's frame (the executor's Call, NULL: none). */
-enum { X_FRAME = 19, X_HOW = 20, X_STACK = 21, X_LOCALS = 22, X_VALUES = 23, X_LISTS = 24, X_APP = 25, X_BUDGET = 26, X_TEMP = 15 };
+ * [sp] x29 x30, [sp, 16] x19 to x28, [sp, 96] the innermost call's frame (the executor's Call, NULL: none). */
+enum { X_FRAME = 19, X_HOW = 20, X_STACK = 21, X_LOCALS = 22, X_VALUES = 23, X_LISTS = 24, X_APP = 25, X_BUDGET = 26, X_LEFT = 27, X_ROUNDS = 28, X_TEMP = 15 };
+#ifdef PURE_STACK_TEST
+enum { CHECKING = 1 };
+#else
+enum { CHECKING = 0 };
+#endif
 enum { FRAME_BYTES = 112, TOP_AT = 96 };
 static const uint16_t X_POOL = 0x7EFF, D_POOL = 0x00FF; /* x0-x7, x9-x14; d0-d7 */
 /* How many of them a loop's block may keep locals in: the values have the rest, and an instruction holds at most four of
@@ -72,9 +83,12 @@ enum { V_LOOP, V_EACH, V_ITERATE, V_BREAK, V_OPEN, V_CALL, V_RETURN, V_UNWIND, V
 typedef struct { uint32_t at, label; uint8_t kind; } Fix; /* a branch at a word, to a label: STENCIL_B26, B19 or B14 */
 typedef struct { uint32_t pc, to, block, loop, limit; } Jump; /* a branch seen: where it is and goes, the block and loop it is in, where that ends */
 /* A loop open in the walk: its block's end, its labels; its LOOP's place, what a round counts, and whether its rounds
- * are the code's own (a count's, of a kind the stencils take: an i64's or a number's). */
-typedef struct { uint32_t end, serial, body, iterate, after, pc, amount, kept; bool own, integer; } Open; /* (kept: its Kept + 1, or 0) */
-typedef struct { uint32_t pc, label; uint16_t spent; uint8_t kind; } Exit; /* a fault's way out: the instruction, the fault (spent: what is counted as held on the way) */
+ * are the code's own (a count's, of a kind the stencils take: an i64's or a number's). Of those the rounds left are
+ * X_ROUNDS' (nothing in its block stores its local but its rounds: the loader refuses a module where one does, so a
+ * round's value is the one before and 1): whether what X_ROUNDS held lies in its place meanwhile (saved); and whether the work left is
+ * X_LEFT's from its opening to its close (region). calls: Emit's as it opened. */
+typedef struct { uint32_t end, serial, body, iterate, after, pc, amount, kept, calls; bool own, integer, saved, region; } Open; /* (kept: its Kept + 1, or 0) */
+typedef struct { uint32_t pc, label; uint16_t spent; uint8_t kind; bool live; } Exit; /* a fault's way out: the instruction, the fault (spent: what is counted as held on the way; live: Emit's there) */
 typedef struct { int64_t bits; uint32_t at; } Constant; /* a number's constant: its 8 bytes, the word that reads them */
 /* A value of the stack: in its slot, a constant (its bits), a register, or an operation on i64s not yet made (IN_OP:
  * op, a stencil of one operation that has no fault; its operands' registers reg and other, and of them those that are
@@ -87,7 +101,7 @@ typedef struct {
         uint16_t owner; /* (an index's list) */
         struct { uint8_t other, own; };
     };
-    uint8_t op;
+    uint8_t op, whole; /* (whole: a number that lies in an i64's register as its integer; see whole_in) */
     int64_t bits;
 } Value;
 enum { IN_SLOT, IN_CONST, IN_X, IN_D, IN_OP, IN_HELD };
@@ -96,7 +110,7 @@ enum { IN_SLOT, IN_CONST, IN_X, IN_D, IN_OP, IN_HELD };
  * left: memory is where a local is read outside it), and each one's register. A value of the stack may be such a
  * local's as it is read there (Value.local: not 0): the register is the local's, not the value's, and which local it
  * is the register says (a body written in has locals of its own numbers, in registers no other local is in). */
-typedef struct { uint64_t all, d, set; uint8_t reg[PURE_MODULE_LOCALS]; } Kept;
+typedef struct { uint64_t all, d, set, whole; uint8_t reg[PURE_MODULE_LOCALS]; } Kept; /* (whole: the numbers kept as integers, in i64s' registers) */
 /* What is known of a function for writing a call of it in where the call is (fits: 1 it may be; 2 it may not; 0 not
  * looked at yet). x, d: its locals, by the register each is in. once: those whose one store is among the function's
  * first instructions, which store its arguments: such a local is the register its argument is in. total: its
@@ -113,7 +127,7 @@ typedef struct {
     Value stack[PURE_MODULE_STACK];
     unsigned height, pops;
     int synced;
-    bool result, result_d;
+    bool result, result_d, live;
     uint8_t result_reg;
     uint32_t kept; /* the locals kept in registers there (+ 1) */
 } Slow;
@@ -134,9 +148,10 @@ typedef struct {
  * the bodies that wait lie in (Emit's set: few values each, where a stack whole is 1 KB). */
 enum { ASIDE_FAR = 4096 }; /* the words of code a body set aside waits behind its branch at most (the branch reaches 1 MB, and a body written in between may be long) */
 typedef struct {
-    uint32_t from, to, label, keeping;
+    uint32_t from, to, label, keeping, rounds_from;
     int synced;
     uint16_t used_x, used_d, lent_x, lent_d;
+    bool live;
     unsigned height;
     size_t at;
 } Aside;
@@ -180,7 +195,11 @@ typedef struct {
     uint32_t *sites;      /* where the code after a CALL is: its word, by the instruction after it (0: none) */
     uint8_t *joins;       /* the instructions a branch goes to */
     uint32_t blocks, loops; /* serials */
-    uint32_t leave, lost, veneer[VENEERS];
+    uint32_t leave, quit, lost, lost_live, stop, veneer[VENEERS]; /* (quit, lost_live: out from where X_LEFT has the work left, the app's count written first; stop: the test builds') */
+    uint32_t calls;       /* the calls made so far in the code that may leave the event's arena higher: a step, a function's own code (a loop or a walk the runtime opens is none: its rounds, its end and its BREAK set the arena back to where it was opened) */
+    uint32_t rounds_from; /* in a function's own code: the outermost loop open whose rounds are X_ROUNDS' (+ 1; 0: none): its place has the caller's */
+    bool counting;        /* the module has a loop: X_LEFT and X_ROUNDS are the code's */
+    bool live;            /* X_LEFT has the work left where the emitter stands (within the block of a loop that is a region), and the app's count is not written */
     uint32_t stepped[PURE_OP_STEPS]; /* the step of each kind of instruction a step is called for: its label + 1 (0: none) */
     const PureField *fields; /* the fields FIELD reads in the block that is given code: its handler's message's, its view's arguments' (NULL: not known here) */
     uint16_t given;          /* where the app has the address of those bytes, in 8 bytes */
@@ -188,7 +207,7 @@ typedef struct {
     unsigned height;       /* how many values the stack holds here, from where the run began */
     int synced;            /* what frame->sp is here (-1: not known) */
     uint16_t used_x, used_d, held_x, held_d; /* the registers that hold a value; those not to be given up for another just now */
-    bool failed;
+    bool failed, integers; /* (integers: a whole number has been held as its integer in this code: as_numbers has something to look for) */
 } Emit;
 
 /* Room for `need` elements of a list that grows: for `first` of them at first, then twice as many. FEW: of a list
@@ -257,10 +276,11 @@ static uint32_t add_x_sp(unsigned r, uint32_t value) { return 0x910003E0 | value
 
 static void call(Emit *e, unsigned helper) { branch(e, BL, e->veneer[helper]); }
 
-/* Out, with what w0 holds, unless that is STEP_NEXT. */
-static void leave_unless_next(Emit *e) {
+/* Out, with what w0 holds, unless that is STEP_NEXT. as_is: the app's count of work is the count (X_LEFT has none of
+ * it here, or was written there before what was called); else the way out writes it from X_LEFT. */
+static void leave_unless_next(Emit *e, bool as_is) {
     put(e, CBZ_W0_OVER);
-    branch(e, B, e->leave);
+    branch(e, B, as_is ? e->leave : e->quit);
 }
 
 /* ---- Stencils */
@@ -268,13 +288,13 @@ static void leave_unless_next(Emit *e) {
 /* The exit of a fault of kind at the instruction pc: its label (its code comes where the block's exits are written). */
 static uint32_t exit_to(Emit *e, uint32_t pc, unsigned kind) {
     for (size_t i = e->exit_count; i-- && e->exits[i].pc == pc;) /* (an instruction's are asked for together) */
-        if (e->exits[i].kind == kind) return e->exits[i].label; /* (and spends the same: a call's two are of two kinds) */
+        if (e->exits[i].kind == kind) return e->exits[i].label; /* (and spends the same: a call's two are of two kinds; and is in a region as they are, or in none: a LOOP's fault before its region begins is of another kind than its work's) */
     if (!room_for((void **)&e->exits, &e->exit_room, e->exit_count + 1, sizeof(*e->exits))) {
         e->failed = true;
         return 0;
     }
     if (!e->exit_count) e->exit_from = e->count;
-    e->exits[e->exit_count] = (Exit){pc, new_label(e), (uint16_t)e->spending, (uint8_t)kind};
+    e->exits[e->exit_count] = (Exit){pc, new_label(e), (uint16_t)e->spending, (uint8_t)kind, e->live};
     return e->exits[e->exit_count++].label;
 }
 
@@ -294,7 +314,7 @@ static void put_exits(Emit *e, bool over) {
         }
         put(e, movz_w(1, e->exits[i].pc));
         put(e, movz_w(2, e->exits[i].kind));
-        branch(e, B, e->lost);
+        branch(e, B, e->exits[i].live ? e->lost_live : e->lost);
     }
     if (over) bind(e, past);
     e->exit_count = 0;
@@ -345,9 +365,10 @@ __attribute__((noinline)) static void place_out(Emit *e, const Stencil *s, const
         const StencilReloc *reloc = &stencil_relocs[s->first_reloc + r];
         uint32_t to;
         if (reloc->target == STENCIL_HEAD) to = head;
+        else if (reloc->target == STENCIL_FAIL) to = exit_to(e, pc, PURE_FAULT_WORK); /* (the work's exit: nothing was counted) */
         else if (reloc->target >= STENCIL_LOSE && (reloc->target - STENCIL_LOSE) >> 4 == 2)
-            to = (reloc->target & 15) == STENCIL_OTHER ? head : exit_to(e, pc, reloc->target & 15); /* (what it leaves to a step: head) */
-        else { e->failed = true; return; } /* (a call, the work's exit, an operand's fault: none is asked for yet) */
+            to = (reloc->target & 15) == STENCIL_OTHER ? head : (reloc->target & 15) == STENCIL_STOP ? e->stop : exit_to(e, pc, reloc->target & 15); /* (what it leaves to a step: head) */
+        else { e->failed = true; return; } /* (a call, an operand's fault: none is asked for yet) */
         fix(e, at + reloc->word, to, reloc->type);
     }
     stencil_fillers[s->filler](e->words + at, s, registers, constants);
@@ -409,6 +430,43 @@ static void set_bits(Emit *e, unsigned reg, int64_t bits) {
     }
 }
 
+/* ---- The work an event may count */
+
+/* X_LEFT from the app's count (where a region begins, and after what counted there within one), and the app's count
+ * from X_LEFT (before it, where the region ends, and on the way out of one). */
+static void work_in(Emit *e) {
+    uint8_t registers[3] = {X_APP, X_BUDGET, X_LEFT};
+    place(e, ST_WORK_LEFT, registers, NULL, 0, 0);
+}
+
+static void work_out(Emit *e) {
+    uint8_t registers[3] = {X_APP, X_BUDGET, X_LEFT};
+    place(e, ST_WORK_SYNC, registers, NULL, 0, 0);
+}
+
+/* Around a call of the runtime that is taken to count no work, where X_LEFT has the work left (it stays the code's
+ * through the call). The test builds hold it to that: the app's count is written before the call, and the process
+ * stops where it is another after. */
+static void work_before(Emit *e, bool live) {
+    if (CHECKING && live) work_out(e);
+}
+
+static void work_after(Emit *e, bool live) {
+    uint8_t registers[3] = {X_APP, X_BUDGET, X_LEFT};
+    if (CHECKING && live) place(e, ST_WORK_SAME, registers, NULL, 0, 0);
+}
+
+/* `amount` (one the stencils take: whoever asks has looked) counted as work at the instruction pc, or the fault WORK
+ * there and nothing counted, as the executor's charge: on X_LEFT in a region, else on the app's count. */
+static void charge_work(Emit *e, uint32_t amount, uint32_t pc) {
+    uint8_t left = X_LEFT, work[2] = {X_APP, X_BUDGET};
+    if (e->live) place_with(e, ST_CHARGE, &left, amount, pc);
+    else place_with(e, ST_ROUND_WORK, work, amount, pc);
+}
+
+/* A stencil's body that leaves its result in its first operand's register. */
+static unsigned in_place(unsigned stencil) { return stencils[stencil].alias[0] == STENCIL_ITSELF ? stencil : stencils[stencil].alias[0]; }
+
 /* ---- The stack's values */
 
 /* Where a slot's value lies from the stack's base, in the 8 bytes a stencil counts by. */
@@ -426,6 +484,15 @@ static void free_value(Emit *e, const Value *v) {
 }
 
 static unsigned take(Emit *e, bool d);
+
+/* A number (or an index's position) held as its integer in an i64's register: one the verifier noted whole (m->known),
+ * where what takes it takes it so. It is a number again, in a number's register or its slot's 8 bytes, for anything
+ * else: in_register asked for a number's, store_value, as_numbers. The value says so itself (Value.whole): a number's
+ * 8 bytes may lie in an i64's register too (a buffer's item on its way to its cell), and those are not its integer. */
+static bool whole_in(const Value *v) { return v->where == IN_X && v->whole; }
+
+/* A value said to be one, or not: the one place that says so (as_numbers looks only in code that has had one). */
+static void whole_now(Emit *e, Value *v, bool whole) { v->whole = whole, e->integers |= whole; }
 
 /* Whether a stencil is an operation a value may be without being made: one operation, no fault (it may be made later,
  * or within another's stencil, or never), and its result may be in any operand's register. */
@@ -475,7 +542,7 @@ static void store_value(Emit *e, const Value *v, unsigned slot) {
         set_bits(e, X_TEMP, v->bits);
         registers[1] = X_TEMP;
     }
-    place_with(e, v->where == IN_D ? ST_STORE_NUM_AT : ST_STORE_AT, registers, slot_at(slot), 0);
+    place_with(e, v->where == IN_D ? ST_STORE_NUM_AT : whole_in(v) ? ST_STORE_WHOLE_AT : ST_STORE_AT, registers, slot_at(slot), 0);
     if (v->kind == STACK_INDEX && v->owner != UINT16_MAX) { /* (one read from its slot has its list there still) */
         set_bits(e, X_TEMP, v->owner);
         registers[1] = X_TEMP;
@@ -528,6 +595,12 @@ static unsigned take(Emit *e, bool d) {
 static unsigned in_register(Emit *e, unsigned slot, bool d) {
     Value *v = &e->stack[slot];
     if (v->where == IN_OP && !d) ripen(e, v, -1);
+    if (d && whole_in(v)) { /* a whole number held as an integer: the number of it */
+        uint8_t registers[2] = {v->reg, (uint8_t)take(e, true)};
+        place(e, ST_WHOLE_NUM, registers, NULL, 0, 0);
+        free_value(e, v);
+        v->where = IN_D, v->reg = registers[1], v->local = 0;
+    }
     if (v->where != (d ? IN_D : IN_X)) {
         if (v->where >= IN_X) { e->failed = true; return 0; } /* (a value is of one kind, and bytes are no register's) */
         unsigned r = take(e, d);
@@ -538,7 +611,7 @@ static unsigned in_register(Emit *e, unsigned slot, bool d) {
         }
         else if (!d) set_bits(e, r, v->bits);
         else set_number(e, r, v->bits);
-        v->where = d ? IN_D : IN_X, v->reg = (uint8_t)r;
+        v->where = d ? IN_D : IN_X, v->reg = (uint8_t)r, v->whole = 0; /* (its 8 bytes as they lie) */
     }
     if (d) e->held_d |= (uint16_t)(1u << v->reg);
     else e->held_x |= (uint16_t)(1u << v->reg);
@@ -546,6 +619,35 @@ static unsigned in_register(Emit *e, unsigned slot, bool d) {
 }
 
 static void release(Emit *e) { e->held_x = e->held_d = 0; }
+
+/* The number at a slot as its integer in an i64's register, held until release: for what takes it so, of a number the
+ * verifier noted whole (the test builds hold the number to that where the integer is made of it). */
+static unsigned in_whole(Emit *e, unsigned slot) {
+    Value *v = &e->stack[slot];
+    if (v->where == IN_CONST) { /* a constant: its integer's bits */
+        double value;
+        memcpy(&value, &v->bits, sizeof(value));
+        v->bits = (int64_t)value;
+    } else if (!whole_in(v)) {
+        uint8_t registers[2] = {(uint8_t)in_register(e, slot, true), 0}, same[2];
+        registers[1] = same[0] = (uint8_t)take(e, false), same[1] = registers[0];
+        place(e, ST_NUM_WHOLE, registers, NULL, 0, 0);
+        if (CHECKING) place(e, ST_WHOLE_SAME, same, NULL, 0, 0);
+        free_value(e, v);
+        v->where = IN_X, v->reg = registers[1], v->local = 0;
+    }
+    unsigned reg = in_register(e, slot, false);
+    whole_now(e, v, true);
+    return reg;
+}
+
+/* The top n values that are whole numbers held as integers, numbers again: for what takes a number's 8 bytes as they
+ * are, or leaves with them. */
+static void as_numbers(Emit *e, unsigned n) {
+    if (!e->integers) return; /* (no value of this code was ever one) */
+    for (unsigned slot = e->height - (n < e->height ? n : e->height); slot < e->height; ++slot)
+        if (whole_in(&e->stack[slot])) in_register(e, slot, true);
+}
 
 /* A value put on the stack in a register just taken. */
 static void push(Emit *e, bool d, unsigned reg, unsigned kind) {
@@ -602,6 +704,37 @@ static void read_frame(Emit *e, bool whole) {
     place(e, ST_BUDGET, registers, NULL, 0, 0);
 }
 
+/* Where a loop's round or its BREAK leaves the arena as it is (no call made in the block may have left it higher): the
+ * test builds stop the process where it is not as the loop began (frame[1]: the loop's place), and count the times
+ * they looked (pure_emit_quiet). */
+static void arena_same(Emit *e, const uint8_t *frame) {
+#ifdef PURE_STACK_TEST
+    uint8_t count = X_TEMP;
+    place(e, ST_ARENA_SAME, frame, NULL, 0, 0);
+    set_bits(e, X_TEMP, (int64_t)(uintptr_t)&pure_emit_quiet);
+    place(e, ST_COUNT_ONE, &count, NULL, 0, 0);
+#else
+    (void)e, (void)frame;
+#endif
+}
+
+static bool fits(Emit *e, uint32_t function);
+
+/* What the block of a LOOP whose local is `slot` (the code from `from` to before `end`) is to the code that counts
+ * its rounds. *writes: something in it writes that local otherwise than the loop's rounds do: a LOCAL_STORE to it (a
+ * fold's block's among them), or a LOOP within whose local it is. Returned: nothing in it counts work in the runtime
+ * (a walk, a fold, a call that goes to its function's own code): the work left may be a register's through it. */
+static bool loop_facts(Emit *e, uint32_t from, uint32_t end, unsigned slot, bool *writes) {
+    bool apart = true;
+    *writes = false;
+    for (uint32_t at = from; at < end; ++at) {
+        const PureOp *op = &e->m->code[at];
+        if ((op->op == PURE_OP_LOCAL_STORE || op->op == PURE_OP_LOOP) && (op->arg & 0xFF) == slot) *writes = true;
+        else if (op->op == PURE_OP_EACH || op->op == PURE_OP_FOLD || (op->op == PURE_OP_CALL && !fits(e, op->arg))) apart = false;
+    }
+    return apart;
+}
+
 /* The place of the frame's loop at a depth, its address in a register: where the frame's loops begin, and that many
  * places on. */
 static void loop_at(Emit *e, uint32_t depth, unsigned reg) {
@@ -616,9 +749,10 @@ static void loop_at(Emit *e, uint32_t depth, unsigned reg) {
 static void move_kept(Emit *e, uint32_t kept, uint64_t which, bool write) {
     for (unsigned slot = 0; slot < PURE_MODULE_LOCALS && which >> slot; ++slot) {
         if (!(which >> slot & 1)) continue;
-        bool d = e->kepts[kept - 1].d >> slot & 1;
+        bool d = e->kepts[kept - 1].d >> slot & 1, whole = e->kepts[kept - 1].whole >> slot & 1;
         uint8_t registers[2] = {X_LOCALS, e->kepts[kept - 1].reg[slot]};
-        place_with(e, write ? d ? ST_STORE_NUM_AT : ST_STORE_AT : d ? ST_LOAD_NUM_AT : ST_LOAD_AT, registers, slot, 0);
+        place_with(e, write ? d ? ST_STORE_NUM_AT : whole ? ST_STORE_WHOLE_AT : ST_STORE_AT : d ? ST_LOAD_NUM_AT : whole ? ST_LOAD_WHOLE_AT : ST_LOAD_AT, registers, slot, 0);
+        if (CHECKING && whole && !write) place_with(e, ST_WHOLE_SAME_AT, registers, slot, 0); /* (the test builds: the integer is the number that lies there) */
     }
 }
 
@@ -672,7 +806,7 @@ static unsigned result_in(Emit *e, uint32_t pc, bool d, unsigned pops, unsigned 
     *local = 0;
     if (!stored) {
         const Shape *s = e->shape_count && e->joins[pc + 1] ? shape_at(e, pc + 1) : NULL;
-        if (!s || s->stack[top].where == IN_SLOT) return take(e, d); /* (the place's height and the value's kind are this result's: the verifier's) */
+        if (!s || s->stack[top].where != (d ? IN_D : IN_X)) return take(e, d); /* (in its slot there; or a number there, and this its integer: the place's height and the value's kind are this result's, the verifier's) */
         reg = s->stack[top].reg;
         if ((d ? e->used_d : e->used_x) >> reg & 1) { /* (held: by an operand of the result's kind, or the result is made elsewhere) */
             bool operand = false;
@@ -732,7 +866,7 @@ static bool fits(Emit *e, uint32_t function) {
     unsigned high = f->height, deep = 1, nest[2] = {0, 0};
     size_t frames = 0; /* what the frames of the calls within it count, the most of any */
     bool written, d;
-    bool yes = taking(ST_ROUND_WORK, f->code.length, &written) != STENCIL_NONE;
+    bool yes = taking(ST_ROUND_WORK, f->code.length, &written) != STENCIL_NONE && taking(ST_CHARGE, f->code.length, &written) != STENCIL_NONE;
     *in = (Inner){.fits = 2, .total = f->code.length}; /* (2 while it is looked at: a call of itself within is none to write in) */
     for (unsigned k = 0; yes && k < f->params; ++k) { /* what it takes: numbers, bools, i64s */
         unsigned type = m->signature_type[f->first + k];
@@ -801,8 +935,8 @@ static uint32_t keep_locals(Emit *e, uint32_t pc) {
     const PureModule *m = e->m;
     const PureOp *loop = &m->code[pc];
     uint32_t end = pc + 1 + (loop->arg >> 16), fold = 0;
-    uint16_t reads[PURE_MODULE_LOCALS] = {0};
-    uint64_t x = 0, d = 0, set = 0, no = 0;
+    uint16_t reads[PURE_MODULE_LOCALS] = {0}, taken[PURE_MODULE_LOCALS] = {0};
+    uint64_t x = 0, d = 0, set = 0, no = 0, whole = ~UINT64_C(0);
     unsigned calls = 0, own = loop->arg & 0xFF;
     bool is_d;
     if (own >= PURE_MODULE_LOCALS) return 0;
@@ -823,7 +957,8 @@ static uint32_t keep_locals(Emit *e, uint32_t pc) {
             if (kind == 3) x |= UINT64_C(1) << slot;
             else d |= UINT64_C(1) << slot;
             if (op->op == PURE_OP_LOCAL_STORE) set |= UINT64_C(1) << slot;
-            else if (reads[slot] < UINT16_MAX) ++reads[slot];
+            else if (reads[slot] < UINT16_MAX) ++reads[slot], taken[slot] += pure_whole_taken(m, at);
+            if (op->op == PURE_OP_LOCAL_STORE && !pure_whole(m, at)) whole &= ~(UINT64_C(1) << slot); /* (a local of another kind has no store noted so, and is in no LOOP's note) */
             break;
         case PURE_OP_LOAD: case PURE_OP_FIELD: calls += at >= fold && !simple(m->pushed[at], &is_d); break;
         default: calls += at >= fold && !owned[op->op]; break;
@@ -831,6 +966,17 @@ static uint32_t keep_locals(Emit *e, uint32_t pc) {
     }
     if (loop->arg & PURE_LOOP_INTEGER) x |= UINT64_C(1) << own;
     else d |= UINT64_C(1) << own;
+    /* A number's local is kept as its integer where it is a whole number throughout the block: the loop's own (where
+     * its LOOP is noted so: no read of it is taken as a whole number where it is not, and one such read at least is
+     * asked below); another where it is one as the LOOP is come to (the verifier's note of the LOOP) and every
+     * store of it in the block leaves one (a fold's block within stores none). The register is then the number that
+     * memory would have at every instruction, whichever way the block is gone through, and is written back as that.
+     * And where half its reads at least are taken as whole numbers: any other read makes the number of it. */
+    whole &= pure_whole_before(m, pc) & ~(UINT64_C(1) << own);
+    whole |= UINT64_C(1) << own;
+    for (uint64_t rest = whole &= d; rest; rest &= rest - 1)
+        if (taken[__builtin_ctzll(rest)] * 2 < reads[__builtin_ctzll(rest)] || !taken[__builtin_ctzll(rest)]) whole &= ~(rest & -rest);
+    x |= whole, d &= ~whole;
     set |= UINT64_C(1) << own;
     reads[own] = (uint16_t)(reads[own] < UINT16_MAX - 2 ? reads[own] + 2 : UINT16_MAX); /* (its round writes no memory: that much less) */
     if (!room_for((void **)&e->kepts, &e->kept_room, e->kept_count + 1, sizeof(*e->kepts))) { e->failed = true; return 0; }
@@ -855,7 +1001,7 @@ static uint32_t keep_locals(Emit *e, uint32_t pc) {
         }
     }
     if (!k->all) return 0;
-    k->set = set & k->all;
+    k->set = set & k->all, k->whole = whole & k->all;
     return (uint32_t)++e->kept_count;
 }
 
@@ -910,6 +1056,7 @@ static Shape *depart(Emit *e, uint32_t to, bool plain) {
         if (!e->within) settle(e); /* (a body written in has no step: frame->sp is not its to keep, and here it has no value) */
         return NULL;
     }
+    if (e->integers) as_numbers(e, e->height); /* (a place ways meet takes a number as a number) */
     Shape *s = shape_at(e, to);
     if (!s) {
         own_places(e);
@@ -1012,14 +1159,18 @@ static void forget(Emit *e) {
 #endif
 }
 
-static void call_step(Emit *e, uint32_t pc) {
+/* (live: in a region, where X_LEFT has the work left. No step called there counts work: the one that does, a FOLD
+ * with its block's rounds, is in no region's block: loop_facts.) */
+static void call_step(Emit *e, uint32_t pc, bool live) {
     unsigned op = e->m->code[pc].op;
     if (!e->stepped[op]) e->stepped[op] = new_label(e) + 1; /* (+1: 0 is none) */
+    work_before(e, live);
     put(e, MOV_X0_FRAME);
     put(e, movz_w(1, pc));
     branch(e, BL, e->stepped[op] - 1);
     forget(e);
-    leave_unless_next(e);
+    work_after(e, live);
+    leave_unless_next(e, !live);
 }
 
 /* A step: the instruction at pc run by the executor on the frame (every value in its slot first), then the stack as
@@ -1036,7 +1187,8 @@ static void emit_step(Emit *e, uint32_t pc, uint32_t next, uint32_t below) {
 #else
     (void)below;
 #endif
-    call_step(e, pc);
+    call_step(e, pc, e->live);
+    ++e->calls;
     if (e->keeping) move_kept(e, e->keeping, e->kepts[e->keeping - 1].all, false);
     for (uint32_t at = pc; at < next && at <= pc + 1; ++at) { /* (a fold's block is not the step's own instructions) */
         if (m->pops[at] > e->height) { e->failed = true; return; }
@@ -1048,7 +1200,8 @@ static void emit_step(Emit *e, uint32_t pc, uint32_t next, uint32_t below) {
 }
 
 /* A step a stencil at pc leaves to be written (its other way goes there): the stack as it is now, before the
- * instruction's operands are taken off; the label its code will have. */
+ * instruction's operands are taken off; the label its code will have. Such a step leaves the event's arena as it was
+ * (a buffer's steps take no arena; a number's MOD and FLOORDIV are numbers): it is not among Emit's calls. */
 static uint32_t slow_step(Emit *e, uint32_t pc, uint32_t below, unsigned pops, bool result, bool result_d, unsigned result_reg, uint32_t back) {
     if (!room_for((void **)&e->slows, &e->slow_room, e->slow_count + 1, sizeof(*e->slows))) {
         e->failed = true;
@@ -1056,7 +1209,7 @@ static uint32_t slow_step(Emit *e, uint32_t pc, uint32_t below, unsigned pops, b
     }
     Slow *s = &e->slows[e->slow_count++];
     *s = (Slow){.pc = pc, .label = new_label(e), .back = back, .below = below, .height = e->height, .pops = pops, .synced = e->synced,
-                .result = result, .result_d = result_d, .result_reg = (uint8_t)result_reg, .kept = e->keeping};
+                .result = result, .result_d = result_d, .live = e->live, .result_reg = (uint8_t)result_reg, .kept = e->keeping};
     memcpy(s->stack, e->stack, e->height * sizeof(*s->stack));
     return s->label;
 }
@@ -1082,13 +1235,13 @@ static void put_slows(Emit *e) {
         put(e, movz_w(2, s->below));
         call(e, V_NOTED);
 #endif
-        call_step(e, s->pc);
+        call_step(e, s->pc, s->live);
         if (s->kept) move_kept(e, s->kept, e->kepts[s->kept - 1].all, false);
         for (unsigned slot = 0; slot + s->pops < s->height; ++slot) {
             const Value *v = &s->stack[slot];
             if ((v->where != IN_X && v->where != IN_D) || v->local) continue; /* (a local's register is read with the locals) */
             registers[0] = X_STACK, registers[1] = v->reg;
-            place_with(e, v->where == IN_D ? ST_LOAD_NUM_AT : ST_LOAD_AT, registers, slot_at(slot), 0);
+            place_with(e, v->where == IN_D ? ST_LOAD_NUM_AT : whole_in(v) ? ST_LOAD_WHOLE_AT : ST_LOAD_AT, registers, slot_at(slot), 0);
         }
         if (s->result) {
             registers[0] = X_STACK, registers[1] = s->result_reg;
@@ -1159,6 +1312,9 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         e->stack[e->height++] = (Value){.where = IN_CONST, .kind = m->pushed[pc], .bits = pure_known(m, pc)};
         return true;
     }
+    static const bool wholes[PURE_OP_STEPS] = {[PURE_OP_SLIDE] = 1, [PURE_OP_ADD] = 1, [PURE_OP_SUB] = 1, [PURE_OP_MUL] = 1, [PURE_OP_INDEX_AT] = 1,
+                                               [PURE_OP_BUFFER_GET] = 1, [PURE_OP_BUFFER_SET] = 1, [PURE_OP_BYTE_AT] = 1, [PURE_OP_LOCAL_STORE] = 1};
+    if (e->integers && !wholes[op->op]) as_numbers(e, m->pops[pc]), release(e); /* (but for those that take a whole number as one, or as it lies) */
     switch (op->op) {
     case PURE_OP_LOCAL_LOAD: case PURE_OP_LOAD: { /* a local's or a state's 8 bytes: a number's, a bool's, an i64's; a local index's (its list the instruction's); a local list's */
         bool local = op->op == PURE_OP_LOCAL_LOAD, index = local && m->pushed[pc] == STACK_INDEX, list = local && m->pushed[pc] == STACK_LIST, kept;
@@ -1168,10 +1324,11 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
             if (h == PURE_MODULE_STACK) { e->failed = true; return true; }
             e->stack[e->height++] = (Value){.where = kept ? IN_D : IN_X, .reg = (uint8_t)reg, .kind = m->pushed[pc], .local = (uint8_t)(at + 1),
                                             .owner = index ? (uint16_t)(arg >> 16) : 0};
+            whole_now(e, &e->stack[e->height - 1], e->kepts[e->keeping - 1].whole >> at & 1); /* (a number's local kept as its integer) */
             return true;
         }
         if (!(simple(m->pushed[pc], &d) || index || list) || at > 4095 || h == PURE_MODULE_STACK) return false;
-        d = d || index;
+        d = d || index; /* (a whole number taken as one is read as the number too: the integer is made of it where it is taken, the same two words) */
         unsigned to;
         uint8_t registers[2] = {local ? X_LOCALS : X_VALUES, (uint8_t)result_in(e, pc, d, 0, NULL, NULL, 0, &to)};
         place_with(e, d ? ST_LOAD_NUM_AT : ST_LOAD_AT, registers, at, pc);
@@ -1200,6 +1357,7 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         return true;
     case PURE_OP_BYTE_AT: { /* the byte at a position of held bytes that wait: the position held to their length and the byte read where they lie, as the step does of the value made; of bytes in a slot, the step */
         if (h < 2 || e->stack[h - 2].where != IN_HELD) return false;
+        if (!arg && whole_in(&e->stack[h - 1])) arg = 1; /* (a whole number held as an integer: the position an i64's) */
         unsigned stencil = arg ? ST_HELD_BYTE_I64 : ST_HELD_BYTE, to;
         uint8_t held[2] = {X_APP, X_TEMP}, registers[4] = {X_APP, X_TEMP, (uint8_t)in_register(e, h - 1, !arg), 0};
         registers[3] = (uint8_t)result_in(e, pc, false, 2, &stencil, registers, arg ? 4 : 0, &to); /* (an i64's position may be in the result's register; x15 is the held value's from here) */
@@ -1213,30 +1371,35 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
     case PURE_OP_LEN: case PURE_OP_TEXT_BYTES: { /* how many bytes a value has, as a number: the length in its slot, or of held bytes that wait the count the app has */
         if (!h) return false;
         const Value *v = &e->stack[h - 1];
-        bool waits = v->where == IN_HELD;
+        bool waits = v->where == IN_HELD, whole = pure_whole_taken(m, pc); /* (taken as a whole number: the length as it is) */
         unsigned to;
-        uint8_t length[2] = {waits ? X_APP : X_STACK, X_TEMP}, registers[2] = {X_TEMP, (uint8_t)result_in(e, pc, true, 1, NULL, NULL, 0, &to)};
+        uint8_t length[2] = {waits ? X_APP : X_STACK, X_TEMP}, registers[2] = {X_TEMP, (uint8_t)result_in(e, pc, !whole, 1, NULL, NULL, 0, &to)};
+        if (whole) length[1] = registers[1];
         place_with(e, ST_LOAD_AT, length, waits ? (int64_t)((offsetof(PureApp, held) + v->reg * sizeof(((PureApp *)0)->held[0]) + offsetof(__typeof__(((PureApp *)0)->held[0]), size)) / 8)
                                                 : slot_at(h - 1) + (int64_t)((offsetof(Slot, bytes) + offsetof(PureBytes, length)) / 8), pc);
-        place(e, ST_SIZE_NUM, registers, NULL, 0, pc);
+        if (!whole) place(e, ST_SIZE_NUM, registers, NULL, 0, pc);
         pop(e, 1);
-        push_in(e, true, registers[1], m->pushed[pc], to);
+        push_in(e, !whole, registers[1], m->pushed[pc], to);
+        whole_now(e, &e->stack[e->height - 1], whole);
         return true;
     }
     case PURE_OP_LIST_COUNT: { /* how many items a list has, as a number */
         if (arg > 4095 || h == PURE_MODULE_STACK) return false;
         unsigned to;
-        uint8_t list[2] = {X_LISTS, X_TEMP}, registers[2] = {X_TEMP, (uint8_t)result_in(e, pc, true, 0, NULL, NULL, 0, &to)}; /* (the register first: x15 is the list's from here) */
+        bool whole = pure_whole_taken(m, pc); /* (taken as a whole number: the count as it is) */
+        uint8_t list[2] = {X_LISTS, X_TEMP}, registers[2] = {X_TEMP, (uint8_t)result_in(e, pc, !whole, 0, NULL, NULL, 0, &to)}; /* (the register first: x15 is the list's from here) */
         place_with(e, ST_LOAD_AT, list, arg, pc);
-        place(e, ST_COUNT_NUM, registers, NULL, 0, pc);
-        push_in(e, true, registers[1], STACK_NUM, to);
+        place(e, whole ? ST_COUNT_WHOLE : ST_COUNT_NUM, registers, NULL, 0, pc);
+        push_in(e, !whole, registers[1], STACK_NUM, to);
+        whole_now(e, &e->stack[e->height - 1], whole);
         return true;
     }
     case PURE_OP_INDEX_AT: { /* a position held to its list: whole, and within its count; an index of that list from there */
         if (arg > 4095 || !h) return false;
-        uint8_t list[2] = {X_LISTS, X_TEMP}, registers[2] = {X_TEMP, (uint8_t)in_register(e, h - 1, true)}; /* (the position first: x15 is the list's from here) */
+        bool whole = pure_whole(m, pc); /* (a whole number: held to the count as an integer, and not asked whether it is whole) */
+        uint8_t list[2] = {X_LISTS, X_TEMP}, registers[2] = {X_TEMP, (uint8_t)(whole ? in_whole(e, h - 1) : in_register(e, h - 1, true))}; /* (the position first: x15 is the list's from here) */
         place_with(e, ST_LOAD_AT, list, arg, pc);
-        place(e, ST_INDEX_AT, registers, NULL, 0, pc);
+        place(e, whole ? ST_INDEX_WHOLE : ST_INDEX_AT, registers, NULL, 0, pc);
         release(e);
         e->stack[h - 1].kind = STACK_INDEX, e->stack[h - 1].owner = (uint16_t)arg;
         return true;
@@ -1246,12 +1409,13 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         if (!simple(m->pushed[pc], &d) || list_of(arg) > 4095 || !h) return false;
         ripen_all(e);
         unsigned to;
-        uint8_t registers[3] = {X_TEMP, (uint8_t)in_register(e, h - 1, true), 0};
+        bool at = whole_in(&e->stack[h - 1]); /* (the position an integer) */
+        uint8_t registers[3] = {X_TEMP, (uint8_t)in_register(e, h - 1, !at), 0};
         registers[2] = (uint8_t)result_in(e, pc, number, 1, NULL, NULL, 0, &to); /* (its position is an index's: no local is that and the result's) */
         uint32_t back = new_label(e), slow = slow_step(e, pc, below, 1, true, number, registers[2], back);
         uint8_t list[2] = {X_LISTS, X_TEMP};
         place_with(e, ST_LOAD_AT, list, list_of(arg), pc);
-        place(e, number ? ST_BUFFER_GET_NUM : ST_BUFFER_GET, registers, NULL, slow, pc);
+        place(e, number ? at ? ST_BUFFER_GET_NUM_AT : ST_BUFFER_GET_NUM : at ? ST_BUFFER_GET_AT : ST_BUFFER_GET, registers, NULL, slow, pc);
         bind(e, back);
         release(e);
         e->height = h - 1; /* (the position off; the result's register is taken already) */
@@ -1263,8 +1427,9 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         if (list_of(arg) > 4095 || h < 2) return false;
         ripen_all(e);
         Value *value = &e->stack[h - 1];
-        bool number = value->where == IN_D;
-        uint8_t position = (uint8_t)in_register(e, h - 2, true), bits = (uint8_t)in_register(e, h - 1, number);
+        as_numbers(e, 1);
+        bool number = value->where == IN_D, at = whole_in(&e->stack[h - 2]);
+        uint8_t position = (uint8_t)in_register(e, h - 2, !at), bits = (uint8_t)in_register(e, h - 1, number);
         uint8_t list[2] = {X_LISTS, X_TEMP}, cells[2] = {X_TEMP, (uint8_t)take(e, false)}, moved[2] = {bits, 0};
         if (!number) moved[1] = (uint8_t)take(e, true); /* (the 8 bytes are stored from a number's register) */
         uint32_t back = new_label(e), slow = slow_step(e, pc, below, 2, false, false, 0, back); /* (after the registers taken, as an append's) */
@@ -1272,7 +1437,7 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         uint8_t registers[4] = {X_TEMP, cells[1], position, number ? bits : moved[1]};
         place_with(e, ST_LOAD_AT, list, list_of(arg), pc);
         place(e, ST_BUFFER_CELLS, cells, NULL, slow, pc);
-        place(e, ST_CELL_SET_NUM, registers, NULL, slow, pc);
+        place(e, at ? ST_CELL_SET_AT : ST_CELL_SET_NUM, registers, NULL, slow, pc);
         place(e, ST_LIST_CHANGED, registers, NULL, 0, pc);
         bind(e, back);
         release(e);
@@ -1351,6 +1516,9 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         Value *top = &e->stack[h - 1];
         unsigned reg;
         if (at > 4095 || !h) return false;
+        if (local && e->keeping && e->kepts[e->keeping - 1].whole >> at & 1) in_whole(e, h - 1); /* to a local kept as an integer: as one */
+        else as_numbers(e, 1);
+        release(e);
         if (local && kept_in(e, (unsigned)at, &kept, &reg)) { /* a local kept in a register: the top's 8 bytes there */
             uint8_t to[2] = {X_STACK, (uint8_t)reg};
             if (!(top->where == (kept ? IN_D : IN_X) && top->reg == reg)) { /* (else it is there: the local as it was read, made there, or a body's local that is its argument's register) */
@@ -1391,13 +1559,15 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         if (from->where == IN_CONST || from->where == IN_HELD || from->local) { e->stack[e->height++] = *from; return true; } /* (a constant, held bytes that wait, a kept local: no code) */
         d = from->where == IN_D || (from->where == IN_SLOT && d);
         unsigned to;
+        bool whole = whole_in(from);
         uint8_t registers[2] = {(uint8_t)in_register(e, h - 1 - arg, d), 0}, kind = from->kind;
         uint16_t owner = from->owner;
         registers[1] = (uint8_t)result_in(e, pc, d, 0, NULL, NULL, 0, &to);
         place(e, d ? ST_MOVE_NUM : ST_MOVE, registers, NULL, 0, pc);
         release(e);
         push_in(e, d, registers[1], kind, to);
-        e->stack[e->height - 1].owner = owner; /* (an index's copy is of its list) */
+        e->stack[e->height - 1].owner = owner; /* (an index's copy is of its list; a whole number's, its integer) */
+        whole_now(e, &e->stack[e->height - 1], whole);
         return true;
     }
     case PURE_OP_SLIDE: { /* the top in the place of the values under it: of one a register holds, or a constant; or its slot whole, as PICK's */
@@ -1522,6 +1692,28 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
             [PURE_OP_GT] = ST_NUM_GT, [PURE_OP_GE] = ST_NUM_GE, [PURE_OP_EQ] = ST_NUM_EQ, [PURE_OP_NE] = ST_NUM_NE,
             [PURE_OP_AND] = ST_NUM_AND, [PURE_OP_OR] = ST_NUM_OR};
         if (h < 2) return false;
+        if (pure_whole(m, pc) && (op->op == PURE_OP_ADD || op->op == PURE_OP_SUB || op->op == PURE_OP_MUL)) {
+            /* Of whole numbers, whole: the integers' operation, with no check (the verifier holds its bounds under
+             * 2^53); a small constant on the right written into it. */
+            static const uint16_t integers[PURE_OP_COUNT][2] = {[PURE_OP_ADD] = {ST_WHOLE_ADD, ST_OFFSET}, [PURE_OP_SUB] = {ST_WHOLE_SUB, ST_WHOLE_SUB_BY},
+                                                                [PURE_OP_MUL] = {ST_WHOLE_MUL, ST_WHOLE_MUL}};
+            const Value *right = &e->stack[h - 1];
+            double by = 0;
+            bool written;
+            if (right->where == IN_CONST) memcpy(&by, &right->bits, sizeof(by));
+            bool small = op->op != PURE_OP_MUL && by >= 1 && by <= 4095 && taking(integers[op->op][1], (int64_t)by, &written) != STENCIL_NONE;
+            unsigned stencil = integers[op->op][small], n = 1, to;
+            uint8_t registers[3] = {(uint8_t)in_whole(e, h - 2), 0, 0};
+            if (!small) registers[n++] = (uint8_t)in_whole(e, h - 1);
+            registers[n] = (uint8_t)result_in(e, pc, false, 2, &stencil, registers, (1u << n) - 1, &to);
+            if (small) place_with(e, stencil, registers, (int64_t)by, pc);
+            else place(e, stencil, registers, NULL, 0, pc);
+            release(e);
+            pop(e, 2);
+            push_in(e, false, registers[n], STACK_NUM, to);
+            whole_now(e, &e->stack[e->height - 1], true);
+            return true;
+        }
         unsigned stencil = numbers[op->op], to;
         uint8_t registers[3] = {(uint8_t)in_register(e, h - 2, true), 0, 0};
         registers[1] = (uint8_t)in_register(e, h - 1, true);
@@ -1697,7 +1889,7 @@ static uint32_t set_aside(Emit *e, uint32_t from, uint32_t to, size_t *far) {
 /* What the emitter knows where it stands, noted, its stack after those of the `before` bodies that wait; and the
  * emitter as it stood where that was noted. */
 static void noted(Emit *e, Aside *a, size_t before) {
-    a->keeping = e->keeping, a->synced = e->synced, a->height = e->height;
+    a->keeping = e->keeping, a->synced = e->synced, a->height = e->height, a->rounds_from = e->rounds_from, a->live = e->live;
     a->used_x = e->used_x, a->used_d = e->used_d, a->lent_x = e->lent_x, a->lent_d = e->lent_d;
     a->at = before ? e->asides[before - 1].at + e->asides[before - 1].height : 0;
     if (!e->height) return;
@@ -1709,7 +1901,7 @@ static void noted(Emit *e, Aside *a, size_t before) {
 }
 
 static void as_noted(Emit *e, const Aside *a) {
-    e->keeping = a->keeping, e->synced = a->synced, e->height = a->height;
+    e->keeping = a->keeping, e->synced = a->synced, e->height = a->height, e->rounds_from = a->rounds_from, e->live = a->live;
     e->used_x = a->used_x, e->used_d = a->used_d, e->lent_x = a->lent_x, e->lent_d = a->lent_d;
     if (a->height) memcpy(e->stack, e->set + a->at, a->height * sizeof(*e->stack));
 }
@@ -1764,7 +1956,7 @@ static bool write_in(Emit *e, uint32_t pc, uint32_t function) {
            (unsigned)__builtin_popcount(X_POOL & ~e->lent_x) >= lends[0] + VALUES_X && (unsigned)__builtin_popcount(D_POOL & ~e->lent_d) >= lends[1] + VALUES_D;
     if (!room) return false;
     uint8_t work[2] = {X_APP, X_BUDGET};
-    place_with(e, ST_ROUND_WORK, work, f->code.length, pc);
+    charge_work(e, f->code.length, pc);
     e->spending = (uint32_t)counted;
     place_with(e, ST_CALL_ROOM, work, (int64_t)(e->counted + counted), pc);
     e->spending = 0;
@@ -1844,25 +2036,30 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
             const Open *loop = &open[--depth];
             bind(e, loop->iterate);
             if (loop->own) {
-                /* A count's round as the executor's iterate makes it, on the loop's place (the depth'th of this
-                 * frame's): the arena as the loop began; the round counted, and past the last the loop closed; the
-                 * round's work counted, or the fault, at the LOOP; the loop's value in its local. */
-                uint8_t at = (uint8_t)take(e, false), frame[2] = {X_FRAME, at}, work[2] = {X_APP, X_BUDGET};
+                /* A count's round as the executor's iterate makes it: the arena as the loop began; the round counted,
+                 * and past the last the loop closed; the round's work counted, or the fault, at the LOOP; the loop's
+                 * value in its local. The arena is left as it is where no call made in the block may have left it
+                 * higher (Emit's calls: the code's own instructions do not write it). Where the rounds left are
+                 * X_ROUNDS', a round is one less of them and its value the one before and 1, and nothing is read of
+                 * the loop's place (the depth'th of this frame's); else both are read there (count, k and low). A
+                 * region ends where its loop is closed: the app's count of work is the count again. */
+                bool quiet = e->calls == loop->calls, placed = !quiet || CHECKING;
+                uint8_t at = (uint8_t)take(e, false), frame[2] = {X_FRAME, at}, rounds[2] = {X_ROUNDS, X_ROUNDS}, back[2] = {at, X_ROUNDS};
                 uint32_t closed = new_label(e);
-                loop_at(e, depth, at);
-                place(e, ST_ROUND_ARENA, frame, NULL, 0, 0);
-                place(e, ST_ROUND_COUNT, &at, NULL, closed, 0);
-                place_with(e, ST_ROUND_WORK, work, loop->amount, loop->pc);
-                unsigned own = m->code[loop->pc].arg & 0xFF, reg;
-                bool d;
-                if (loop->kept && kept_in(e, own, &d, &reg)) { /* (its local a register's: the round writes no memory) */
-                    uint8_t value[2] = {at, (uint8_t)reg};
-                    place(e, loop->integer ? ST_ROUND_I64_IN : ST_ROUND_NUM_IN, value, NULL, 0, 0);
-                } else { /* made in a register and stored (the code knows which local: the loop's place does not hold where it lies) */
-                    uint8_t value[2] = {at, (uint8_t)take(e, !loop->integer)}, local[2] = {X_LOCALS, value[1]};
-                    place(e, loop->integer ? ST_ROUND_I64_IN : ST_ROUND_NUM_IN, value, NULL, 0, 0);
+                if (placed) loop_at(e, depth, at);
+                if (!quiet) place(e, ST_ROUND_ARENA, frame, NULL, 0, 0);
+                else arena_same(e, frame);
+                place(e, ST_ROUND_LEFT, rounds, NULL, closed, 0);
+                charge_work(e, loop->amount, loop->pc);
+                unsigned own = m->code[loop->pc].arg & 0xFF, reg = 0;
+                bool d, kept = loop->kept && kept_in(e, own, &d, &reg); /* (its local a register's: the round writes no memory) */
+                if (!kept) reg = take(e, !loop->integer); /* else made in a register and stored (the code knows which local: the loop's place does not hold where it lies) */
+                uint8_t local[2] = {X_LOCALS, (uint8_t)reg}, next[2] = {(uint8_t)reg, (uint8_t)reg};
+                if (!kept) place_with(e, loop->integer ? ST_LOAD_AT : ST_LOAD_NUM_AT, local, own, 0);
+                place(e, in_place(loop->integer || (kept && !d) ? ST_I64_NEXT : ST_NUM_NEXT), next, NULL, 0, 0); /* (a number's local kept as an integer: a whole number's) */
+                if (!kept) {
                     place_with(e, loop->integer ? ST_STORE_AT : ST_STORE_NUM_AT, local, own, 0);
-                    *(loop->integer ? &e->used_x : &e->used_d) &= (uint16_t)~(1u << value[1]);
+                    *(loop->integer ? &e->used_x : &e->used_d) &= (uint16_t)~(1u << reg);
                 }
                 branch(e, B, loop->body);
                 bind(e, closed);
@@ -1871,11 +2068,22 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
                     e->keeping = 0, e->lent_x = e->lent_d = 0;
                 }
                 place(e, ST_LOOP_CLOSE, frame, NULL, 0, 0);
+                if (loop->saved) { /* the rounds left are again those of the loop around it, or the caller's */
+                    if (!placed) loop_at(e, depth, at);
+                    place_with(e, ST_LOAD_AT, back, offsetof(Loop, k) / 8, 0);
+                }
+                if (e->rounds_from == depth + 1) e->rounds_from = 0;
+                if (loop->region) work_out(e), e->live = false;
                 e->used_x &= (uint16_t)~(1u << at);
             } else {
+                /* (In a region it is a count's loop: a walk is in no region's block. The app's count, which the
+                 * runtime's round counts on, is what X_LEFT says already: the code counts on X_LEFT in its own
+                 * loops alone, and none lies within a loop the runtime goes round. The test builds hold it.) */
+                work_after(e, e->live);
                 put(e, MOV_X0_FRAME);
                 call(e, V_ITERATE);
                 forget(e);
+                if (e->live) work_in(e);
                 put(e, CBNZ_W0_OVER);
                 branch(e, B, loop->body);
                 put(e, cmp_w0(STEP_DONE));
@@ -1957,16 +2165,23 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
         }
         case PURE_OP_LOOP: case PURE_OP_EACH: {
             uint32_t ends = pc + 1 + (op->arg >> 16);
-            if (depth == m->nesting || written) { e->failed = true; break; } /* (the room for them; one that ends past where it may leaves a label unbound) */
+            if (depth == m->nesting || written || ends > end) { e->failed = true; break; } /* (the room for them; one that ends past its block is none this knows, and nothing of it is read; one that ends past its loop's leaves a label unbound) */
             Open *loop = &open[depth];
             bool written;
             uint32_t amount = (op->arg >> 16) + 1;
-            *loop = (Open){ends, ++e->loops, new_label(e), new_label(e), new_label(e), pc, amount, 0,
-                           op->op == PURE_OP_LOOP && taking(ST_ROUND_WORK, amount, &written) != STENCIL_NONE &&
-                               (!depth || taking(ST_OFFSET, (int64_t)(depth * sizeof(Loop)), &written) != STENCIL_NONE),
-                           op->arg & PURE_LOOP_INTEGER};
+            *loop = (Open){.end = ends, .serial = ++e->loops, .body = new_label(e), .iterate = new_label(e), .after = new_label(e), .pc = pc, .amount = amount,
+                           .own = op->op == PURE_OP_LOOP && taking(ST_ROUND_WORK, amount, &written) != STENCIL_NONE && taking(ST_CHARGE, amount, &written) != STENCIL_NONE &&
+                                  (!depth || taking(ST_OFFSET, (int64_t)(depth * sizeof(Loop)), &written) != STENCIL_NONE),
+                           .integer = op->arg & PURE_LOOP_INTEGER};
             if (loop->own && e->height < 2) { e->failed = true; break; }
             if (loop->own) loop->kept = keep_locals(e, pc); /* (none where a loop is within it: no loop opens while one keeps) */
+            if (loop->own) {
+                bool writes;
+                loop->region = loop_facts(e, pc + 1, ends, op->arg & 0xFF, &writes) && !e->live; /* (the outermost such loop's: those within are in it) */
+                if (writes) { e->failed = true; break; } /* (its block stores its local: no module the loader takes) */
+                for (unsigned k = 0; k < depth; ++k) loop->saved = loop->saved || open[k].own; /* its rounds left in X_ROUNDS: what that holds is kept where it is another loop's of this block, or may be a caller's */
+                loop->saved = loop->saved || function;
+            }
             ++depth;
             if (loop->own) {
                 /* A count's loop opened as the executor's enter_loop opens it, in the code: its bounds off the stack
@@ -1990,24 +2205,37 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
                 Value bounds[2] = {e->stack[e->height - 2], e->stack[e->height - 1]};
                 e->height -= 2;
                 settle(e);
-                uint8_t opened[4] = {X_FRAME, (uint8_t)take(e, false), 0, counted[0]}, work[2] = {X_APP, X_BUDGET}, local[2] = {X_LOCALS, counted[0]};
-                opened[2] = counted[2] = (uint8_t)take(e, false);
-                if (rounds) set_bits(e, counted[2], (int64_t)rounds);
-                else place(e, d ? ST_LOOP_COUNT_NUM : ST_LOOP_COUNT, counted, NULL, loop->after, pc);
-                place_with(e, ST_ROUND_WORK, work, amount, pc);
+                uint8_t opened[4] = {X_FRAME, (uint8_t)take(e, false), 0, counted[0]}, local[2] = {X_LOCALS, counted[0]};
+                bool held = !rounds; /* (the rounds in a register of the values' on their way: X_ROUNDS is another's until the work is counted) */
+                if (held) opened[2] = counted[2] = (uint8_t)take(e, false);
+                if (!rounds) place(e, d ? ST_LOOP_COUNT_NUM : ST_LOOP_COUNT, counted, NULL, loop->after, pc);
+                if (rounds == 1) loop->region = false; /* (one round counts once: less than a region's two moves) */
+                if (loop->region) work_in(e), e->live = true;
+                charge_work(e, amount, pc);
                 loop_at(e, depth - 1, opened[1]);
-                place(e, d ? ST_LOOP_OPEN_NUM : ST_LOOP_OPEN, opened, NULL, 0, 0);
+                { /* of its place the arena's mark alone, and what X_ROUNDS held; the rounds in X_ROUNDS */
+                    uint8_t save[2] = {opened[1], X_ROUNDS}, mark[2] = {X_FRAME, opened[1]}, move[2] = {counted[2], X_ROUNDS};
+                    if (loop->saved) place_with(e, ST_STORE_AT, save, offsetof(Loop, k) / 8, 0);
+                    place(e, ST_LOOP_MARK, mark, NULL, 0, 0);
+                    if (rounds) set_bits(e, X_ROUNDS, (int64_t)rounds);
+                    else place(e, ST_MOVE, move, NULL, 0, 0);
+                    if (function && !e->rounds_from) e->rounds_from = depth; /* (its number among the block's loops open, + 1) */
+                }
                 place(e, ST_LOOP_ENTER, opened, NULL, 0, 0);
                 place_with(e, d ? ST_STORE_NUM_AT : ST_STORE_AT, local, op->arg & 0xFF, 0);
                 release(e);
-                e->used_x &= (uint16_t)~(1u << opened[1] | 1u << opened[2]);
+                e->used_x &= (uint16_t)~(1u << opened[1]);
+                if (held) e->used_x &= (uint16_t)~(1u << opened[2]);
                 free_value(e, &bounds[0]), free_value(e, &bounds[1]);
+                loop->calls = e->calls;
             } else {
                 settle(e);
+                if (e->live) work_out(e); /* (its first round, or a walk's every round, is counted there) */
                 put(e, MOV_X0_FRAME);
                 put(e, movz_w(1, pc));
                 call(e, op->op == PURE_OP_LOOP ? V_LOOP : V_EACH);
                 forget(e);
+                if (e->live) work_in(e);
                 put(e, 0x340000A0); /* cbz w0, .+20: its block */
                 put(e, cmp_w0(STEP_SKIP));
                 put(e, BEQ_OVER);
@@ -2029,15 +2257,26 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
             if (!depth || written) { e->failed = true; break; }
             settle(e);
             if (e->keeping) move_kept(e, e->keeping, e->kepts[e->keeping - 1].set, true); /* (as where the loop is closed) */
-            if (open[depth - 1].own) { /* the code's own loop, closed as the executor's leave_loop closes one: the arena as it began */
-                uint8_t frame[2] = {X_FRAME, (uint8_t)take(e, false)};
-                loop_at(e, depth - 1, frame[1]);
-                place(e, ST_ROUND_ARENA, frame, NULL, 0, 0);
+            if (open[depth - 1].own) {
+                /* The code's own loop, closed as the executor's leave_loop closes one: the arena as it began (left as
+                 * it is where no call made in the block so far may have left it higher: what a round runs before a
+                 * BREAK lies before it, branches going on alone); the rounds left those of the loop around it; and
+                 * where the loop is a region, the app's count of work written. */
+                const Open *loop = &open[depth - 1];
+                bool quiet = e->calls == loop->calls;
+                uint8_t frame[2] = {X_FRAME, (uint8_t)take(e, false)}, back[2] = {frame[1], X_ROUNDS};
+                if (!quiet || loop->saved || CHECKING) loop_at(e, depth - 1, frame[1]);
+                if (!quiet) place(e, ST_ROUND_ARENA, frame, NULL, 0, 0);
+                else arena_same(e, frame);
                 place(e, ST_LOOP_CLOSE, frame, NULL, 0, 0);
+                if (loop->saved) place_with(e, ST_LOAD_AT, back, offsetof(Loop, k) / 8, 0);
+                if (loop->region) work_out(e);
                 e->used_x &= (uint16_t)~(1u << frame[1]);
             } else {
+                work_before(e, e->live);
                 put(e, MOV_X0_FRAME);
                 call(e, V_BREAK);
+                work_after(e, e->live);
             }
             branch(e, B, open[depth - 1].after);
             apart = true;
@@ -2049,17 +2288,20 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
             settle(e);
             if (e->keeping) move_kept(e, e->keeping, e->kepts[e->keeping - 1].set, true); /* (as around a step: a call keeps none of their registers) */
             if (!e->called[op->arg]) e->called[op->arg] = 1; /* (the function's own code is to be made) */
+            if (e->live) work_out(e); /* (the call counts its function's instructions on the app's count, and the function's code begins with that the count) */
             put(e, MOV_X0_FRAME);
             put(e, movz_w(1, pc + 1));
             put(e, add_x_sp(2, TOP_AT));
             call(e, V_CALL);
-            leave_unless_next(e);
+            leave_unless_next(e, true);
             branch(e, B, m->function[op->arg].code.start);
+            ++e->calls;
             /* Where its RETURN comes back: the frame's stack and locals are the caller's again, then what follows. */
             uint32_t on = label_to(open, depth, end, done, pc + 1);
             e->sites[pc + 1] = (uint32_t)e->count;
             forget(e); /* (the test builds: a block's kept locals are read again below, and no value was in a register) */
             read_frame(e, false);
+            if (e->live) work_in(e);
             if (e->keeping) move_kept(e, e->keeping, e->kepts[e->keeping - 1].all, false);
             if (on != pc + 1) branch(e, B, on);
             apart = true;
@@ -2087,10 +2329,17 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
             }
             if (!function) { e->failed = true; break; }
             settle(e);
+            if (e->rounds_from) { /* (from within loops whose rounds are X_ROUNDS': the caller's again, from the outermost one's place) */
+                uint8_t back[2] = {(uint8_t)take(e, false), X_ROUNDS};
+                loop_at(e, e->rounds_from - 1, back[0]);
+                place_with(e, ST_LOAD_AT, back, offsetof(Loop, k) / 8, 0);
+                e->used_x &= (uint16_t)~(1u << back[0]);
+            }
+            if (e->live) work_out(e); /* (and from within a region: the app's count is the count where the call comes back) */
             put(e, MOV_X0_FRAME);
             put(e, add_x_sp(1, TOP_AT));
             call(e, V_RETURN);
-            leave_unless_next(e);
+            leave_unless_next(e, true);
             put(e, 0xD61F0020); /* br x1 */
             apart = true;
             break;
@@ -2140,12 +2389,13 @@ static void emit_entry(Emit *e, PureBlock block) {
     put(e, 0xA9025BF5); /* stp x21, x22, [sp, #32] */
     put(e, 0xA90363F7); /* stp x23, x24, [sp, #48] */
     put(e, 0xA9046BF9); /* stp x25, x26, [sp, #64] */
+    if (e->counting) put(e, 0xA90573FB); /* stp x27, x28, [sp, #80] */
     put(e, 0xF90033FF); /* str xzr, [sp, #96]: no call open */
     put(e, 0xAA0003F3); /* mov x19, x0 */
     if (e->m->nesting > PURE_MODULE_NESTING) { /* its loops in the app's room, as the executor that calls keeps them */
         put(e, MOV_X0_FRAME);
         call(e, V_OPEN);
-        leave_unless_next(e);
+        leave_unless_next(e, true);
     }
     read_frame(e, true);
     e->roof = PURE_MODULE_STACK - e->m->height[block.start];
@@ -2166,7 +2416,7 @@ struct PureJit *pure_emit_make(const PureModule *m) {
                    offsetof(PureApp, held) > 0 && offsetof(PureApp, held) % 8 == 0 && offsetof(PureApp, held) + sizeof(((PureApp *)0)->held) <= 4096 &&
                    sizeof(((PureApp *)0)->held[0]) % 8 == 0 && offsetof(__typeof__(((PureApp *)0)->held[0]), size) % 8 == 0 &&
                    (offsetof(Slot, bytes) + offsetof(PureBytes, length)) % 8 == 0 && sizeof(((PureBytes *)0)->length) == 8 && PURE_MODULE_HELD <= 256 &&
-                   offsetof(Slot, bytes) > 0 && PURE_MODULE_STACK * sizeof(Slot) <= 4096,
+                   offsetof(Slot, bytes) > 0 && PURE_MODULE_STACK * sizeof(Slot) <= 4096 && offsetof(Loop, k) % 8 == 0 && sizeof(((Loop *)0)->k) == 8,
                    "the frame is read and written by 8 bytes at places a stencil's constant holds");
     static const uintptr_t helpers[VENEERS] = {
         [V_LOOP] = (uintptr_t)pure_run_loop, [V_EACH] = (uintptr_t)pure_run_each,
@@ -2200,12 +2450,13 @@ struct PureJit *pure_emit_make(const PureModule *m) {
             unsigned op = m->code[pc].op;
             if ((op == PURE_OP_JZ || op == PURE_OP_JMP) && m->code[pc].arg <= m->code_count) e->joins[m->code[pc].arg] = 1;
             else if (op == PURE_OP_FOLD && m->code[pc].arg >> 16) first_fold = folds++ ? first_fold : pc, last_fold = pc;
+            else if (op == PURE_OP_LOOP) e->counting = true; /* (a loop's rounds and its region are the two registers') */
         }
         entries = malloc(((size_t)m->handlers + m->views + folds + 1) * sizeof(*entries));
         ok = entries != NULL;
     }
     if (ok) {
-        e->leave = new_label(e), e->lost = new_label(e);
+        e->leave = new_label(e), e->quit = new_label(e), e->lost = new_label(e), e->lost_live = new_label(e), e->stop = new_label(e);
         for (unsigned v = 0; v < VENEERS; ++v) e->veneer[v] = new_label(e);
         /* The handlers' blocks, the views', the folds' (wherever a FOLD is), each entered by run; then the functions'. */
         for (uint32_t k = 0; k < m->handlers + m->views; ++k) {
@@ -2237,11 +2488,19 @@ struct PureJit *pure_emit_make(const PureModule *m) {
             }
         }
         /* A fault's exits come here, the instruction in w1 and the fault in w2: written into the frame as the
-         * executor's step writes them. Then the way out: w0 how it went; the calls still open are closed first. */
-        bind(e, e->lost);
-        put(e, str_w(2, X_FRAME, offsetof(Frame, kind)));
-        put(e, str_w(1, X_FRAME, offsetof(Frame, fault_pc)));
-        put(e, movz_w(0, STEP_FAULT));
+         * executor's step writes them. Then the way out: w0 how it went; from within a region the app's count of work
+         * written from X_LEFT first; the calls still open are closed. */
+        for (unsigned live = 0; live <= e->counting; ++live) {
+            bind(e, live ? e->lost_live : e->lost);
+            put(e, str_w(2, X_FRAME, offsetof(Frame, kind)));
+            put(e, str_w(1, X_FRAME, offsetof(Frame, fault_pc)));
+            put(e, movz_w(0, STEP_FAULT));
+            if (e->counting && !live) branch(e, B, e->leave);
+        }
+        if (e->counting) {
+            bind(e, e->quit);
+            work_out(e);
+        }
         bind(e, e->leave);
         if (m->functions) {
             put(e, ldr_x(9, 31, TOP_AT));
@@ -2256,8 +2515,13 @@ struct PureJit *pure_emit_make(const PureModule *m) {
         put(e, 0xA9425BF5); /* ldp x21, x22, [sp, #32] */
         put(e, 0xA94363F7); /* ldp x23, x24, [sp, #48] */
         put(e, 0xA9446BF9); /* ldp x25, x26, [sp, #64] */
+        if (e->counting) put(e, 0xA94573FB); /* ldp x27, x28, [sp, #80] */
         put(e, 0xA8C77BFD); /* ldp x29, x30, [sp], #112 */
         put(e, 0xD65F03C0); /* ret */
+        if (CHECKING) { /* (the test builds: where a hold of theirs on the code fails, the process stops) */
+            bind(e, e->stop);
+            put(e, 0xD4200000 | 0x5E7 << 5); /* brk */
+        }
         /* The runtime's functions, each through its address here: the code may lie anywhere from them. */
         for (unsigned v = 0; v < VENEERS + PURE_OP_STEPS; ++v) { /* (the helpers, then the step of each kind of instruction called for) */
             bool helper = v < VENEERS;

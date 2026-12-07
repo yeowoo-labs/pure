@@ -9470,11 +9470,11 @@ static void emitted_binds(void) {
      * sum, made in t's register, 6, and its fault's exit, 3; and in the step's way the loop's two locals written and
      * read again, 4 (with t in memory its read and its write are 2, and the step's way has none: 48 in all, not 50). */
 #ifdef PURE_STACK_TEST
-    enum { STEP_WORDS = 9 + 24 };
+    enum { STEP_WORDS = 9 + 24, STEP_WORK = 6 }; /* (and in a loop where the work left is a register's: the app's count written before a step, 2, and held to that after, 4) */
 #else
-    enum { STEP_WORDS = 9 };
+    enum { STEP_WORDS = 9, STEP_WORK = 0 };
 #endif
-    static const unsigned statements[] = {25 + STEP_WORDS, 10, 11, 22, 25 + 3 + 6 + 3 + STEP_WORDS + 4};
+    static const unsigned statements[] = {25 + STEP_WORDS, 10, 11, 22, 25 + 3 + 6 + 3 + STEP_WORDS + 4 + STEP_WORK};
     setenv("PURE_EMIT", "1", 1);
     unsetenv("PURE_JIT");
     for (int f = 0; made && f < (int)LEN(statements); ++f) {
@@ -9709,7 +9709,7 @@ static void emitted_fields(void) {
      * And in the view, `+ p` of its arguments' number at 4: the arguments' address 1, the number's made first 1, its
      * load 1, the sum 9. */
 #ifdef PURE_STACK_TEST
-    enum { STEP_WAY = 33 }; /* (the checking builds note the stack around a step) */
+    enum { STEP_WAY = 33 + 6 }; /* (the checking builds note the stack around a step, and in a loop where the work left is a register's hold the app's count to what it was) */
 #else
     enum { STEP_WAY = 9 };
 #endif
@@ -10049,7 +10049,8 @@ static void emitted_bytes(void) {
      * the length, the bytes found by how they are held, the byte), its fault's exit 3, the store 1; by a number 32 for
      * 22. A length: its load, its number, the store. `n = len(m.data)`: the field's step, then those 3. In a loop that
      * keeps y, `y = h[y]`: the address, the read with its result in the position's register and the exit, no more; by
-     * the loop's number, that number's read too. `i = h[m.p mod 3]` is `n = m.p mod 3` and 36, the address, the read
+     * the loop's number, 27: the verifier noted that number whole, the loop keeps it as its integer, and the read is as
+     * by an i64 (as a number's it was 37). `i = h[m.p mod 3]` is `n = m.p mod 3` and 36, the address, the read
      * and its exit: the remainder's other way writes nothing for the value that waits under it. `n = len(m.data)` with
      * h under it is 18 more: h made in its slot for the step (its name 1, the value 17). And the length of a copy of
      * h with h let go after is a length's 3: the copy and the move are no code. */
@@ -10058,7 +10059,7 @@ static void emitted_bytes(void) {
 #else
     enum { STEP_NOTED = 0 };
 #endif
-    static const unsigned statements[BYTES_STATEMENTS] = {29, 39, 3, 3, 10 + STEP_NOTED, 26, 37, 91 + STEP_NOTED, 55 + STEP_NOTED, 28 + STEP_NOTED, 3};
+    static const unsigned statements[BYTES_STATEMENTS] = {29, 39, 3, 3, 10 + STEP_NOTED, 26, 27, 91 + STEP_NOTED, 55 + STEP_NOTED, 28 + STEP_NOTED, 3};
     setenv("PURE_EMIT", "1", 1);
     unsetenv("PURE_JIT");
     unsigned words[BYTES_STATEMENTS] = {0};
@@ -10739,7 +10740,9 @@ static unsigned loops_cases(FN *functions) {
     LL(1), P(ST, IV, 0), P(LC, YS_, 0), P(ST, M, 0), LL(3), P(ST, JV, 0);
     END();
     /* DROPS: xs = [1 .. 6] less its last by its count, less its last by name, then four more in a loop (none left);
-     * xs.append(9); xs.append(8); less its last; ys = [5, 6] less its last; n = xs[0] * 10 + xs.count, i = ys[0]
+     * xs.append(9); xs.append(8); less its last; ys = [5, 6] less its last, ys's count lying under the position (a
+     * number in the first register, so the position is in the second: code that asked the first for it would leave
+     * to the step, which the steps' count below holds); n = xs[0] * 10 + xs.count, i = ys[0]
      * (a list an item is taken out of anywhere but its end is no typed buffer: the load says which removes take the
      * last, so no handler here can ask the code for another) */
     BEGIN();
@@ -10748,7 +10751,7 @@ static unsigned loops_cases(FN *functions) {
     P(C, 0, 0), P(C, 0, 4), LOOP(0, 0), P(XE, XS_, 0), P(LR, XS_, 0), CLOSE();
     P(LC, XS_, 0), P(ST, M, 0);
     P(C, 0, 9), P(LA, XS_, 0), P(C, 0, 8), P(LA, XS_, 0), P(XE, XS_, 0), P(LR, XS_, 0);
-    PI(5), P(LA, YS_, 0), PI(6), P(LA, YS_, 0), P(LC, YS_, 0), P(C, 0, 1), P(PURE_OP_SUB, 0, 0), P(AT_, YS_, 0), P(LR, YS_, 0);
+    PI(5), P(LA, YS_, 0), PI(6), P(LA, YS_, 0), P(LC, YS_, 0), P(LC, YS_, 0), P(C, 0, 1), P(PURE_OP_SUB, 0, 0), P(AT_, YS_, 0), P(LR, YS_, 0), NS(1);
     P(C, 0, 0), P(AT_, XS_, 0), P(IG, ITEM(XS_, 0), 0), P(C, 0, 10), P(MUL, 0, 0), P(LC, XS_, 0), P(ADD, 0, 0), P(ST, N, 0);
     P(C, 0, 0), P(AT_, YS_, 0), P(IG, ITEM(YS_, 0), 0), P(ST, IV, 0);
     END();
@@ -10783,9 +10786,12 @@ static unsigned loops_cases(FN *functions) {
 static void loops_lengths(Spec spec, const FN *functions) {
     enum { IV = LOOPS_I, XS_ = LOOPS_XS, YS_ = LOOPS_YS, INT = PURE_LOOP_INTEGER, AT_ = PURE_OP_INDEX_AT, BREAK_ = PURE_OP_BREAK };
 #ifdef PURE_STACK_TEST
-    static const unsigned words[] = {54, 59, 56, 79, 80, 112, 141, 33, 58, 86, 210, 166, 16 * 79, 16 * 80, 34}; /* (a step's way is 24 words longer in the builds that check) */
+    /* (in the builds that check a step's way is 24 words longer, 30 in a loop where the work left is a register's; and a round or a BREAK that leaves the arena as it is holds it to the loop's mark.
+     * A list's count less 1 as a position, statements 6 and 11: the count and the difference are integers', the verifier having noted
+     * them whole, and the position is held to the count as one: 20 words fewer than as numbers) */
+    static const unsigned words[] = {56, 61, 70, 79, 80, 112, 121, 33, 61, 89, 224, 154, 16 * 79, 16 * 80, 34};
 #else
-    static const unsigned words[] = {54, 59, 56, 55, 56, 64, 93, 9, 58, 86, 162, 142, 16 * 55, 16 * 56, 14};
+    static const unsigned words[] = {42, 47, 42, 55, 56, 64, 73, 9, 47, 75, 150, 110, 16 * 55, 16 * 56, 14};
 #endif
     O *code = loops_code;
     for (unsigned k = 0; k < LEN(words); ++k) {
@@ -11464,7 +11470,7 @@ static unsigned wholes_cases(void) {
  * not whole is 24 (three values to their slots, frame->sp, the locals written and read again, the call, the result
  * read). */
 #ifdef PURE_STACK_TEST
-enum { WHOLES_STEP = 48 }; /* (the checking builds call their check before a step and write over the registers after it) */
+enum { WHOLES_STEP = 54 }; /* (the checking builds call their check before a step, write over the registers after it, and hold the app's count of work to what it was) */
 #else
 enum { WHOLES_STEP = 24 };
 #endif
@@ -13532,8 +13538,10 @@ static void emitted_calls(void) {
          * waits: from the second's own branch the function's end is not far); the body of its `if t == 7`, set aside
          * after those were written and with the function's end near, waits for that end as fib's does. kept, whose code
          * is the module's last: its body set aside is KEPT_BODY words after its last return (the loop's kept locals are
-         * registers there too, and what is stored in one is made in it). */
-        enum { FIB_BODY = 10, KEPT_BODY = 18 };
+         * registers there too, and what is stored in one is made in it; and it leaves from within a loop whose rounds
+         * left and whose work left registers have: the caller's rounds are read again from the loop's place, 2, and the
+         * app's count of work written, 2). */
+        enum { FIB_BODY = 10, KEPT_BODY = 22 };
         for (int late = 0; late < 2; ++late) {
             spec.no = late ? calls_build(CALLS_LATE, 0) : calls_build(6, 1), spec.ni = spec.nh = 1;
             if (load_functions(spec, calls_fns, calls_fn_count, &module_a) != PURE_OK || !module_a.jit) { fprintf(stderr, "emitted calls: %s: %s\n", late ? "lng" : "fib", error); abort(); }
@@ -13558,6 +13566,967 @@ static void emitted_calls(void) {
     else unsetenv("PURE_JIT");
     free(emit), free(jit);
     printf("{\"emitted_calls\":{\"cases\":%u,\"calls\":%u,\"aside_cases\":%u,\"aside_calls\":%u}}\n", cases, calls, (unsigned)CALLS_ASIDE_CASES, aside_calls);
+}
+
+#undef P
+#undef K
+#undef PI
+#undef NL
+#undef NS
+#undef OP
+#undef LOOP
+#undef CLOSE
+#undef IF
+#undef ELSE
+#undef ENDIF
+#undef CNT
+#undef AT
+#undef GET
+#undef SET
+#undef HELD
+#undef HLEN
+#undef FP
+#undef FLAG
+#undef SUMS
+#undef FILL
+#undef CASE
+#undef ABR
+#undef WHEN
+#undef LOW
+#undef HIGH
+/* Whole numbers the verifier noted, in the emitted code (core/module-emit.c: such a number is an integer in an i64's
+ * register where what takes it takes it as one, and a number again where it goes to a slot, a step, a call, a way out
+ * or a place ways meet), against the executor. What is noted: a count's loop's number (its low bound whole: a constant,
+ * a list's count, a difference of such; its high bound anything), a list's count and a value's length, whole constants,
+ * the sums, differences, products, least and most of such where the bounds stay under 2^53, the floored quotient and
+ * the remainder of two that cannot be under 0 and under 1, a local as a whole store left it, across places ways meet
+ * where no way stored it since the first branch there, and not across a loop that stores it. What is not, each with the
+ * number that tells: a product where one may be under 0 (-1 * 0 is -0), a constant -0 as a loop's low bound, a sum
+ * whose bound is past 2^53 ((2^53 - 1 + 20) - 20 is 2^53 as numbers add), a quotient as it is (a list's count over 2:
+ * 2.5 is no position), a remainder of a number that may be under 0 and a quotient by one that may be (-3 mod 3 and
+ * 0 // -5 are -0), a local stored on one way to a place (0.5 there is no position), a local stored in a loop where the
+ * loop is come to. Positions: an item's and a byte's by a whole number, in the list or the bytes, before them and past
+ * them (the same fault at the same place as by a number: the position is held to the count still); an item written by
+ * one (a constant's 8 bytes beside the position); an index of one kept in a local. Locals kept as integers through a
+ * loop's block: the loop's own, one not stored there, one every store there leaves whole; around steps (a number's
+ * text and its reading back), a fold that reads them in memory, a call; and one that is not whole where the loop is
+ * come to, or has a store that is not, kept as a number. Whole values on the stack: more of them than registers, one
+ * under a step, a copy and a value moved down, one under a place two ways meet and one each way brings there. Loops in
+ * loops with the outer one's number the inner one's bound; a function's loop left by its RETURN, called from a loop's
+ * rounds; a loop left by its BREAK with its number read after.
+ * Each handler on the emitted code and on the executor alone over 160 messages (bytes of four lengths, 0 to 300, which
+ * are the list's items; a number p on both sides of each length, negative, not whole, -0, past 2^53): the same result,
+ * fault and its place, work, growth, what is spent and states, and the answer C computes here; with the list not held
+ * as a buffer (every item the step's); then the same under every work budget to 300. And what it is for is counted:
+ * the code's length a statement.
+ * And each rule of the bounds where it decides something the code does (the bounds themselves are held by the checking
+ * builds alone: what a build without them shows is a decision): a product by 0 is the integers' where neither number
+ * may be under 0, and a number's, -0 of a number under 0, where one may; so of each operation's result the difference
+ * from one more than its least and from one less than its most, times 0, is -0 for the list that reaches that bound.
+ * The same of a count's and a length's bounds, of a loop's number (its low bound's least, its high bound's most, a
+ * high bound nothing is held of, a quotient as the high bound), of quotients and remainders of numbers that may be
+ * under 0 or by numbers that may be under 1, of a product past what an integer holds. Locals: one that is no whole
+ * number where a loop is come to whose block's one store of it is whole (it stays what it was through a block that
+ * never stores it); one whole before a place two ways meet and not after; a store between two branches to one
+ * place; after a loop of no round, the loop's own and one its block stores; a loop's number held before the loop,
+ * with a low bound nothing is held of; an inner loop's number read in the outer block before it. A value a place
+ * has from two ways, whole from the one walked last. What a call gives back where its arguments lay (a function of
+ * two results). A function whose own loop is closed before a walk and its RETURN, called from a loop's rounds. And
+ * 44 loops one in another: the inner ones are the runtime's (their places lie past what the stencils reach), in a
+ * loop whose work the code counts in a register. More places: two branches to one place with a bounded value under
+ * them; a local whole on the way walked last and not on the other, kept through a loop after; a branch straight to
+ * a LOOP, over a store; a local stored twice on one way, bounded then not. A sum under -2^53. A product whose right
+ * side may be under 0. Quotients as they are, added to a loop's bound (each is under one more than its bounds'
+ * quotient, and 0 at least), and remainders of them (no whole numbers: nothing is held of those). A function with a
+ * loop in a loop left by its RETURN from the inner one, and one left from its one loop, each called from a loop's
+ * rounds; a loop in a loop left by its BREAK; and a call whose body has no room on the stack where it stands, in a
+ * loop whose work the code counts in a register (the call is made, and counts on the app's count). A LOOP a branch
+ * goes to, with bounds on the stack that the way walked last put there. A quotient as it is kept in a local and
+ * read. Locals in loops in loops: one a block stores after a loop within that keeps it, one read as the bound of a
+ * loop within before the block stores it; one a walk's block stores, after the walk; one a loop of no round would
+ * have made whole, kept through the next loop. A value moved down over a count. A whole value under a buffer's
+ * read (around its step, where the list is not held as a buffer). Items written with whole values. A text's bytes
+ * counted. A count moved down and then taken whole. A loop from a quotient as it is, and one to such a quotient. An
+ * i64's loop from 0 (nothing is noted of it). A walk in a count's loop. A function's own code that takes of the
+ * event's arena, called from a loop's rounds (the arena of the app that ran the code is as large as the other's
+ * after all). A whole value gone to its slot around a step and then written as an item. A function written in
+ * where its call stands, given a whole value. A local whole where a loop is come to, read as a whole number in the
+ * block after a whole store and then stored a number. Three values a place has from two ways, numbers from the one
+ * walked first and whole from the other. An item written at a position that was the list's last before the list
+ * lost its last item (the position is held to the count where it is used, too). A whole result at a place two ways
+ * meet that has a number there in a register, in a loop that keeps ten locals as integers (the i64s' register of
+ * that number is a local's: the result is made in one that holds nothing). What the way walked last left as
+ * constants where two ways meet: a store there, and a LOOP there whose bounds they are (the walk's constants are a
+ * straight run's, as the bounds are: the other way brought a number that is none of them). A loop with nothing in
+ * its block: of no round where the list is empty, its number is then what it was before, p (the instruction after
+ * such a loop is the next one whether a round ran or not; the checking build's hold of a LOOP's number is of a LOOP
+ * that opened).
+ * And what the verifier noted of the handlers' module is counted: the numbers held whole, those taken as such, the
+ * locals whole where a loop is come to (a rule that gives a fact less is another count; one that gives a fact too
+ * many is a wrong answer above). */
+enum { WN_N, WN_X, WN_Y, WN_Z, WN_I, WN_J, WN_XS, WN_STATES = 6, WN_CASES = 36, WN_STATEMENTS = 14, WN_P = 0, WN_FLAG, WN_D,
+       WN_FIRST = 0, WN_TRI, WN_PAIR, WN_AFTER, WN_DEEP, WN_INC, WN_TX, WN_FNS };
+enum { WN_NOTED_WHOLE = 752, WN_NOTED_TAKEN = 247, WN_NOTED_BEFORE = 1027, WN_NOTED_AT = 267367, WN_MORE = 9 }; /* what the verifier notes of the handlers' module (AT: the places of those taken, added up); a statement's words */
+typedef struct { double n, x, y, z; int64_t i, j; } WholeNumbers;
+
+static unsigned whole_numbers_build(O *code, H *handlers, FN *fns, int statement, unsigned times) {
+    enum { N = WN_N, X = WN_X, Y = WN_Y, Z = WN_Z, IV = WN_I, JV = WN_J, LIST = WN_XS, F_P = WN_P, F_FLAG = WN_FLAG, F_D = WN_D };
+    unsigned count = 0, depth = 0, opened[48], nifs = 0, ifs[4], k = 0;
+#define P(...) (code[count++] = (O){__VA_ARGS__})
+#define K(v) P(C, 0, (v))
+#define PI(v) (code[count++] = IC(v))
+#define NL(slot) P(PURE_OP_LOCAL_LOAD, (slot), 0)
+#define NS(slot) P(PURE_OP_LOCAL_STORE, (slot), 0)
+#define OP(name) P(PURE_OP_##name, 0, 0)
+#define LOOP(slot) (opened[depth++] = count, P(PURE_OP_LOOP, (slot), 0))
+#define CLOSE() (--depth, code[opened[depth]].arg |= (count - opened[depth] - 1) << 16)
+#define IF() (ifs[nifs++] = count, P(JZ, 0, 0))
+#define ELSE() (P(JMP, 0, 0), code[ifs[nifs - 1]].arg = count, ifs[nifs - 1] = count - 1)
+#define ENDIF() (--nifs, code[ifs[nifs]].arg = count)
+#define CNT() P(LC, LIST, 0)
+#define AT() P(XAT, LIST, 0)
+#define GET() P(IG, ITEM(LIST, 0), 0)
+#define SET() P(IS, ITEM(LIST, 0), 0)
+#define HELD() P(HLD, 0, 0)
+#define HLEN() (HELD(), P(LEN_, 0, 0))
+#define FP() P(FIELD, F_P, 0)
+#define FLAG() P(FIELD, F_FLAG, 0)
+#define SUMS(length) P(FOLD, FOLDING(PURE_FOLD_SUM, LIST, (length)), 0)
+/* h = m.data; for k in 0 .. len(h) { xs.append(num(h[k])) }: the list is the message's bytes */
+#define FILL() (P(FIELD, F_D, 0), P(HST, 0, 0), K(0), HLEN(), LOOP(0), HELD(), NL(0), P(BAT, 0, 0), P(NFROM, 0, 0), P(LA, LIST, 0), CLOSE())
+    /* first(v): for k in 0 .. 100 { if k * k >= v { return k } }; return -1 (a RETURN from a loop that keeps its number) */
+    fns[WN_FIRST] = (FN){count, 0, 1, 1, {0}, {0}};
+    NS(0), K(0), K(100), LOOP(1), NL(1), NL(1), OP(MUL), NL(0), OP(GE), IF(), NL(1), P(RET, WN_FIRST, 0), ENDIF(), CLOSE(), K(-1), P(RET, WN_FIRST, 0);
+    fns[WN_FIRST].length = count - fns[WN_FIRST].start;
+    /* tri(n): s = 0; for k in 0 .. n { s = s + k }; return s (its bound the caller's number) */
+    fns[WN_TRI] = (FN){count, 0, 1, 1, {0}, {0}};
+    NS(0), K(0), NS(1), K(0), NL(0), LOOP(2), NL(1), NL(2), OP(ADD), NS(1), CLOSE(), NL(1), P(RET, WN_TRI, 0);
+    fns[WN_TRI].length = count - fns[WN_TRI].start;
+    /* pair(v): return v - 30, v + 1 (two results, where its one argument lay and above) */
+    fns[WN_PAIR] = (FN){count, 0, 1, 2, {0}, {0}};
+    NS(0), NL(0), K(30), OP(SUB), NL(0), K(1), OP(ADD), P(RET, WN_PAIR, 0);
+    fns[WN_PAIR].length = count - fns[WN_PAIR].start;
+    /* after(v): s = v; for k in 0 .. 2 { s = s + k }; xs.append(7); for row in xs { s = s + row.v }; return s (its own
+     * loop closed, then a walk in the same place of its frame's loops, then its RETURN; the list is the call's own) */
+    fns[WN_AFTER] = (FN){count, 0, 1, 1, {0}, {0}};
+    NS(1), K(0), K(2), LOOP(2), NL(1), NL(2), OP(ADD), NS(1), CLOSE(), K(7), P(LA, LIST, 0);
+    opened[depth++] = count, P(PURE_OP_EACH, WALKING(LIST, 0), 0), NL(1), P(ROW, LIST, 0), P(IG, ITEM(LIST, 0), 0), OP(ADD), NS(1), CLOSE();
+    NL(1), P(RET, WN_AFTER, 0);
+    fns[WN_AFTER].length = count - fns[WN_AFTER].start;
+    /* deep(v): for a in 0 .. 3 { for b in 0 .. 3 { if a * 3 + b >= v { return a * 3 + b } } }; return 9 (a RETURN from
+     * the inner of two loops of its own) */
+    fns[WN_DEEP] = (FN){count, 0, 1, 1, {0}, {0}};
+    NS(0), K(0), K(3), LOOP(1), K(0), K(3), LOOP(2), NL(1), K(3), OP(MUL), NL(2), OP(ADD), NL(0), OP(GE), IF();
+    NL(1), K(3), OP(MUL), NL(2), OP(ADD), P(RET, WN_DEEP, 0), ENDIF(), CLOSE(), CLOSE(), K(9), P(RET, WN_DEEP, 0);
+    fns[WN_DEEP].length = count - fns[WN_DEEP].start;
+    /* inc(v): return v + (1 + 0) (of scalars: its body is written in where its call stands, where there is room) */
+    fns[WN_INC] = (FN){count, 0, 1, 1, {0}, {0}};
+    NS(0), NL(0), K(1), K(0), OP(ADD), OP(ADD), P(RET, WN_INC, 0);
+    fns[WN_INC].length = count - fns[WN_INC].start;
+    /* tx(v): return number(text(v)) (steps that take of the event's arena: its call is made, and leaves the arena higher) */
+    fns[WN_TX] = (FN){count, 0, 1, 1, {0}, {0}};
+    NS(0), NL(0), P(NTX, 0, 0), OP(NUM_PARSE), P(RET, WN_TX, 0);
+    fns[WN_TX].length = count - fns[WN_TX].start;
+    if (statement >= 0) { /* one statement so many times over in a loop that keeps its locals, for its code's length */
+        handlers[0].event = 1, handlers[0].start = count;
+        /* h = m.data; s = 0; m = 3; y = 0; for k in 0 .. 9 { the statement; y = m + k, six times over; s = s + xs[y] }:
+         * k and m are each read as a whole number six times in the block whatever the statement, so each is kept as
+         * its integer where the statement is there once and where it is there five times (a local is kept so where
+         * half its reads take it so) */
+        P(FIELD, F_D, 0), P(HST, 0, 0), K(0), NS(1), K(3), NS(3), K(0), NS(4);
+        for (unsigned t = 0; statement == 13 && t < times; ++t) NL(3), K(1), OP(ADD), NS(6); /* u = m + 1, before the loop: m read from memory */
+        K(0), K(9), LOOP(2);
+        for (unsigned t = 0; t < times; ++t)
+            switch (statement) {
+            case 0: NL(1), NL(2), AT(), GET(), OP(ADD), NS(1); break;                  /* s = s + xs[k] */
+            case 1: NL(1), NL(2), K(1), OP(ADD), AT(), GET(), OP(ADD), NS(1); break;   /* s = s + xs[k + 1] */
+            case 2: NL(2), NL(3), OP(ADD), NS(4); break;                               /* y = k + m */
+            case 3: NL(2), K(3), OP(MUL), NS(4); break;                                /* y = k * 3 */
+            case 4: NL(3), NL(2), OP(SUB), NS(4); break;                               /* y = m - k */
+            case 5: NL(2), AT(), K(2.5), SET(); break;                                 /* xs[k] = 2.5 */
+            case 6: NL(1), NL(2), OP(ADD), NS(1); break;                               /* s = s + k: the number of it */
+            case 7: NL(2), NL(3), OP(MIN), NS(4); break;                               /* y = min(k, m): a number's least, whole */
+            case 8: NL(1), HELD(), NL(2), K(1), OP(ADD), P(BAT, 0, 0), P(NFROM, 0, 0), OP(ADD), NS(1); break; /* s = s + num(h[k + 1]) */
+            case 9: HLEN(), NL(2), OP(SUB), NS(4); break;                              /* y = len(h) - k */
+            case 10: CNT(), NL(2), OP(SUB), NS(4); break;                              /* y = count(xs) - k */
+            case 11: NL(2), NL(3), OP(ADD), P(PICK, 0, 0), OP(ADD), NS(4); break;      /* y = (k + m) + (k + m), by a copy */
+            case 12: NL(3), NL(2), NL(3), OP(ADD), P(SLIDE, 1, 0), NS(4); break;       /* y = k + m, moved down over m */
+            default: break;
+            }
+        NL(3), NL(2), OP(ADD);
+        for (int t = 0; t < 5; ++t) NL(3), OP(ADD), NL(2), OP(ADD);
+        NS(4), NL(1), NL(4), AT(), GET(), OP(ADD), NS(1), CLOSE();
+        NL(1), P(ST, N, 0), NL(4), P(ST, X, 0);
+        handlers[0].length = count - handlers[0].start;
+        return count;
+    }
+#define CASE() (k ? (void)(handlers[k - 1].length = count - handlers[k - 1].start) : (void)0, handlers[k].event = 2 * k + 1, handlers[k++].start = count, FILL())
+    /* 0 by a loop's number to a list's count: s = sum of xs[k] * k; n = s; x = count(xs) + 1 */
+    CASE(), K(0), NS(1), K(0), CNT(), LOOP(2), NL(1), NL(2), AT(), GET(), NL(2), OP(MUL), OP(ADD), NS(1), CLOSE();
+    NL(1), P(ST, N, 0), CNT(), K(1), OP(ADD), P(ST, X, 0);
+    /* 1 positions that are sums and differences: s = sum of (xs[k + 1] - xs[k]) * xs[count(xs) - 1 - k], k to count(xs) - 1 */
+    CASE(), K(0), NS(1), K(0), CNT(), K(1), OP(SUB), LOOP(2);
+    NL(1), NL(2), K(1), OP(ADD), AT(), GET(), NL(2), AT(), GET(), OP(SUB), CNT(), K(1), OP(SUB), NL(2), OP(SUB), AT(), GET(), OP(MUL), OP(ADD), NS(1), CLOSE();
+    NL(1), P(ST, N, 0);
+    /* 2 bytes by whole positions: s = sum of num(h[len(h) - 1 - k]) * (k + 1); n = s; i = h[len(h) - 3] (before the
+     * bytes where they are fewer than 3); j = h[p], by a number as it is */
+    CASE(), K(0), NS(1), K(0), HLEN(), LOOP(2);
+    NL(1), HELD(), HLEN(), K(1), OP(SUB), NL(2), OP(SUB), P(BAT, 0, 0), P(NFROM, 0, 0), NL(2), K(1), OP(ADD), OP(MUL), OP(ADD), NS(1), CLOSE();
+    NL(1), P(ST, N, 0), HELD(), HLEN(), K(3), OP(SUB), P(BAT, 0, 0), P(ST, IV, 0), HELD(), FP(), P(BAT, 0, 0), P(ST, JV, 0);
+    /* 3 whole positions before the list and past it: n = xs[count(xs) - 7]; x = xs[count(xs) * 2 - 39] */
+    CASE(), CNT(), K(7), OP(SUB), AT(), GET(), P(ST, N, 0), CNT(), K(2), OP(MUL), K(39), OP(SUB), AT(), GET(), P(ST, X, 0);
+    /* 4 a number's position, as it is: n = xs[p]; x = xs[p + 1] */
+    CASE(), FP(), AT(), GET(), P(ST, N, 0), FP(), K(1), OP(ADD), AT(), GET(), P(ST, X, 0);
+    /* 5 locals whole through a loop's block, kept as integers: m, not stored there; b, whose one store there is whole.
+     * m = count(xs) - 1; b = 0; for k in 0 .. min(count(xs), 6) { b = k + 1; s = s + xs[m - k] + xs[b - 1] * b };
+     * n = s; x = b + m */
+    CASE(), CNT(), K(1), OP(SUB), NS(3), K(0), NS(4), K(0), NS(1), K(0), CNT(), K(6), OP(MIN), LOOP(2);
+    NL(2), K(1), OP(ADD), NS(4);
+    NL(1), NL(3), NL(2), OP(SUB), AT(), GET(), OP(ADD), NL(4), K(1), OP(SUB), AT(), GET(), NL(4), OP(MUL), OP(ADD), NS(1), CLOSE();
+    NL(1), P(ST, N, 0), NL(4), NL(3), OP(ADD), P(ST, X, 0);
+    /* 6 a local that is not whole where the loop is come to, and whole after its store there: a number's through the
+     * block. m = p; for k in 0 .. 3 { s = s + m; m = k + 1; s = s + m * 2 }; n = s; x = m */
+    CASE(), FP(), NS(3), K(0), NS(1), K(0), K(3), LOOP(2);
+    NL(1), NL(3), OP(ADD), NS(1), NL(2), K(1), OP(ADD), NS(3), NL(1), NL(3), K(2), OP(MUL), OP(ADD), NS(1), CLOSE();
+    NL(1), P(ST, N, 0), NL(3), P(ST, X, 0);
+    /* 7 a local whole where the loop is come to, with a store in the block that is not, on one of two ways:
+     * m = 2; for k in 0 .. 4 { if flag { m = p } else { m = k }; s = s + xs[m] + k }; n = s; x = m */
+    CASE(), K(2), NS(3), K(0), NS(1), K(0), K(4), LOOP(2);
+    FLAG(), IF(), FP(), NS(3), ELSE(), NL(2), NS(3), ENDIF();
+    NL(1), NL(3), AT(), GET(), OP(ADD), NL(2), OP(ADD), NS(1), CLOSE();
+    NL(1), P(ST, N, 0), NL(3), P(ST, X, 0);
+    /* 8 a store on one way to a place: m = 1; if flag { m = p }; n = xs[m] (m is p there, whatever it is); and a
+     * store before the branch, none after: w = count(xs) - 1; if flag { j = 7 }; x = xs[w] (whole still) */
+    CASE(), K(1), NS(3), FLAG(), IF(), FP(), NS(3), ENDIF(), NL(3), AT(), GET(), P(ST, N, 0);
+    CNT(), K(1), OP(SUB), NS(4), FLAG(), IF(), PI(7), P(ST, JV, 0), ENDIF(), NL(4), AT(), GET(), P(ST, X, 0);
+    /* 9 zeros: z = 5; for k in -3 .. 0 { z = k * 0 }; n = z (-0: a product of a number that may be under 0 is a
+     * number's); for k in -0 .. 1 { x = k } (the first round's number is the low bound, -0: no whole number's) */
+    CASE(), K(5), NS(3), K(-3), K(0), LOOP(2), NL(2), K(0), OP(MUL), NS(3), CLOSE(), NL(3), P(ST, N, 0);
+    K(-0.0), K(1), LOOP(2), NL(2), P(ST, X, 0), CLOSE();
+    /* 10 sums at 2^53: n = (2^53 - 1 + count(xs)) - count(xs), a number's sum (its bound is past 2^53, and it rounds);
+     * x = (2^53 - 1 - 2^24 + count(xs)) - count(xs), whole; y = (-(2^53 - 1) - count(xs)) + count(xs), a number's
+     * difference (its bound is under -2^53) */
+    CASE(), K(9007199254740991.0), CNT(), OP(ADD), CNT(), OP(SUB), P(ST, N, 0);
+    K(9007199237963775.0), CNT(), OP(ADD), CNT(), OP(SUB), P(ST, X, 0);
+    K(-9007199254740991.0), CNT(), OP(SUB), CNT(), OP(ADD), P(ST, Y, 0);
+    /* 11 a loop's bounds the list's and the message's: for k in count(xs) - 2 .. p { s = s + xs[k] }; n = s (the LOOP's
+     * fault where p is no whole number within 2^53; a position before the list, in it, past it) */
+    CASE(), K(0), NS(1), CNT(), K(2), OP(SUB), FP(), LOOP(2), NL(1), NL(2), AT(), GET(), OP(ADD), NS(1), CLOSE(), NL(1), P(ST, N, 0);
+    /* 12 items written by whole positions: for k in 0 .. count(xs) { xs[k] = xs[k] * 2 + k }; for k in 1 .. count(xs)
+     * { xs[k - 1] = 2.5 } (a constant's 8 bytes beside the position); xs.append(count(xs) + 1); n = xs[count(xs) - 1] + xs[0] */
+    CASE(), K(0), CNT(), LOOP(2), NL(2), AT(), NL(2), AT(), GET(), K(2), OP(MUL), NL(2), OP(ADD), SET(), CLOSE();
+    K(1), CNT(), LOOP(2), NL(2), K(1), OP(SUB), AT(), K(2.5), SET(), CLOSE();
+    CNT(), K(1), OP(ADD), P(LA, LIST, 0), CNT(), K(1), OP(SUB), AT(), GET(), K(0), AT(), GET(), OP(ADD), P(ST, N, 0);
+    /* 13 steps in a block that keeps integers (a number's text and its reading back): m = count(xs) - 1;
+     * for k in 0 .. min(count(xs), 4) { t = number(text(k + m)); s = s + t + xs[m - k] + (m - k) }; n = s */
+    CASE(), CNT(), K(1), OP(SUB), NS(3), K(0), NS(1), K(0), CNT(), K(4), OP(MIN), LOOP(2);
+    NL(2), NL(3), OP(ADD), P(NTX, 0, 0), OP(NUM_PARSE), NS(4);
+    NL(1), NL(4), OP(ADD), NL(3), NL(2), OP(SUB), AT(), GET(), OP(ADD), NL(3), NL(2), OP(SUB), OP(ADD), NS(1), CLOSE();
+    NL(1), P(ST, N, 0);
+    /* 14 a loop in a loop, the outer one's number the inner one's low bound and kept there:
+     * for a in 0 .. min(count(xs), 3) { for b in a .. count(xs) { s = s + xs[b] * xs[b - a] + a } }; n = s */
+    CASE(), K(0), NS(1), K(0), CNT(), K(3), OP(MIN), LOOP(2), NL(2), CNT(), LOOP(3);
+    NL(1), NL(3), AT(), GET(), NL(3), NL(2), OP(SUB), AT(), GET(), OP(MUL), OP(ADD), NL(2), OP(ADD), NS(1), CLOSE(), CLOSE();
+    NL(1), P(ST, N, 0);
+    /* 15 a function's loop left by its RETURN, and a loop left by its BREAK with its number read after:
+     * n = first(p); for k in 0 .. count(xs) { if xs[k] > p { break } }; x = k; i = int(first(count(xs))) */
+    CASE(), FP(), P(CALL, WN_FIRST, 0), P(ST, N, 0);
+    K(0), CNT(), LOOP(2), NL(2), AT(), GET(), FP(), OP(GT), IF(), OP(BREAK), ENDIF(), CLOSE();
+    NL(2), P(ST, X, 0), CNT(), P(CALL, WN_FIRST, 0), P(IFROM, 0, 0), P(ST, IV, 0);
+    /* 16 whole values on the stack: six sums at once (more than the registers), then added; one under a step;
+     * a copy; one moved down over a number. c = count(xs): n = (c+1)+(c+2)+(c+3)+(c+4)+(c+5)+(c+6);
+     * x = (c + 1) + number(text(c + 2)); i = int((c + 3) * (c + 3)); j = int(c + 4) */
+    CASE();
+    for (int t = 1; t <= 6; ++t) CNT(), K(t), OP(ADD);
+    for (int t = 0; t < 5; ++t) OP(ADD);
+    P(ST, N, 0), CNT(), K(1), OP(ADD), CNT(), K(2), OP(ADD), P(NTX, 0, 0), OP(NUM_PARSE), OP(ADD), P(ST, X, 0);
+    CNT(), K(3), OP(ADD), P(PICK, 0, 0), OP(MUL), P(IFROM, 0, 0), P(ST, IV, 0);
+    K(99), CNT(), K(4), OP(ADD), P(SLIDE, 1, 0), P(IFROM, 0, 0), P(ST, JV, 0);
+    /* 17 places ways meet: a whole value each way brings, and one that waits under the place.
+     * for k in 0 .. count(xs) { t = k < count(xs) - 1 ? k + 1 : k; u = (k + 2) + (flag ? k : k + 1); s = s + xs[t] + u } */
+    CASE(), K(0), NS(1), K(0), CNT(), LOOP(2);
+    NL(2), CNT(), K(1), OP(SUB), OP(LT), IF(), NL(2), K(1), OP(ADD), ELSE(), NL(2), ENDIF(), NS(3);
+    NL(2), K(2), OP(ADD), FLAG(), IF(), NL(2), ELSE(), NL(2), K(1), OP(ADD), ENDIF(), OP(ADD), NS(4);
+    NL(1), NL(3), AT(), GET(), OP(ADD), NL(4), OP(ADD), NS(1), CLOSE();
+    NL(1), P(ST, N, 0);
+    /* 18 folds, which read the locals in memory: one at a place ways meet (m = 2; if flag { m = 0.5 };
+     * n = sum of x + m), and one in a loop that keeps its number: for k in 0 .. 3 { s = s + (sum of x * k) + xs[k] }; x = s */
+    CASE(), K(2), NS(3), FLAG(), IF(), K(0.5), NS(3), ENDIF();
+    SUMS(5), P(ROW, LIST, 0), P(IG, ITEM(LIST, 0), 0), NL(3), OP(ADD), P(C, 1, 1), P(ST, N, 0);
+    K(0), NS(1), K(0), K(3), LOOP(2);
+    NL(1), SUMS(5), P(ROW, LIST, 0), P(IG, ITEM(LIST, 0), 0), NL(2), OP(MUL), P(C, 1, 1), OP(ADD), NL(2), AT(), GET(), OP(ADD), NS(1), CLOSE();
+    NL(1), P(ST, X, 0);
+    /* 19 a count and a length as numbers, and as integers: n = count(xs) / 2; x = len(h) * 0.5 + count(xs);
+     * i = int(len(h)); j = int(count(xs) + len(h)); and a quotient as it is, kept in a local: q = count(xs) / 2;
+     * y = q + 1 */
+    CASE(), CNT(), K(2), OP(DIV), P(ST, N, 0), HLEN(), K(0.5), OP(MUL), CNT(), OP(ADD), P(ST, X, 0);
+    HLEN(), P(IFROM, 0, 0), P(ST, IV, 0), CNT(), HLEN(), OP(ADD), P(IFROM, 0, 0), P(ST, JV, 0);
+    CNT(), K(2), OP(DIV), NS(3), NL(3), K(1), OP(ADD), P(ST, Y, 0);
+    /* 20 loops in loops and a function's loop called from their rounds:
+     * for a in 0 .. 3 { for b in 0 .. 4 { s = s + tri(a + b) }; s = s + tri(a) }; n = s; x = a */
+    CASE(), K(0), NS(1), K(0), K(3), LOOP(2), K(0), K(4), LOOP(3), NL(1), NL(2), NL(3), OP(ADD), P(CALL, WN_TRI, 0), OP(ADD), NS(1), CLOSE();
+    NL(1), NL(2), P(CALL, WN_TRI, 0), OP(ADD), NS(1), CLOSE();
+    NL(1), P(ST, N, 0), NL(2), P(ST, X, 0);
+    /* 21 an index of a whole position kept in a local; a quotient as it is (no whole number: 2.5 of five items is no
+     * position); a remainder and a floored quotient of whole numbers not under 0: p = index(count(xs) - 1); n = xs[p];
+     * x = xs[count(xs) / 2]; for k in 0 .. count(xs) { s = s + xs[k mod 3] + xs[count(xs) // 2] }; j = int(s) */
+    CASE(), CNT(), K(1), OP(SUB), AT(), P(PURE_OP_LOCAL_STORE, 5 | 1u << 8 | (uint32_t)LIST << 16, 0);
+    P(PURE_OP_LOCAL_LOAD, 5 | 1u << 8 | (uint32_t)LIST << 16, 0), GET(), P(ST, N, 0), CNT(), K(2), OP(DIV), AT(), GET(), P(ST, X, 0);
+    K(0), NS(1), K(0), CNT(), LOOP(2), NL(1), NL(2), K(3), OP(MOD), AT(), GET(), OP(ADD), CNT(), K(2), OP(FLOORDIV), AT(), GET(), OP(ADD), NS(1), CLOSE();
+    NL(1), P(IFROM, 0, 0), P(ST, JV, 0);
+    /* 22 a remainder of a number that may be under 0, and a quotient by one that may be: numbers' (each is -0 here,
+     * and its product by 1 is): for k in -3 .. -2 { n = (k mod 3) * 1 }; for k in 0 .. 1 { x = (k // -5) * 1 } */
+    CASE(), K(-3), K(-2), LOOP(2), NL(2), K(3), OP(MOD), K(1), OP(MUL), P(ST, N, 0), CLOSE();
+    K(0), K(1), LOOP(2), NL(2), K(-5), OP(FLOORDIV), K(1), OP(MUL), P(ST, X, 0), CLOSE();
+/* a = max(min(count(xs), 6), 2), from 2 to 6; b = max(min(count(xs), 3), 1), from 1 to 3; r = 4 - b, from 1 to 3:
+ * (a, b, r) is (2, 1, 3) of no item, (5, 3, 1) of five, (6, 3, 1) of more */
+#define ABR() (CNT(), K(6), OP(MIN), K(2), OP(MAX), NS(3), CNT(), K(3), OP(MIN), K(1), OP(MAX), NS(4), K(4), NL(4), OP(SUB), NS(6))
+#define WHEN(v) (FP(), K(v), OP(EQ), IF())
+/* state = (the value - c) * 0 and state = (c - the value) * 0: -0 where the value is under c, or over it */
+#define LOW(c, state, ...) (__VA_ARGS__, K(c), OP(SUB), K(0), OP(MUL), P(ST, (state), 0))
+#define HIGH(c, state, ...) (K(c), __VA_ARGS__, OP(SUB), K(0), OP(MUL), P(ST, (state), 0))
+    /* 23 the bounds of each operation, each where it decides: a product by 0 of a difference that may be under 0 is a
+     * number's (-0 where it is under 0). For each operation of a and b (or r) the difference from one more than its
+     * least and from one less than its most, each under 0 for one list: p says which operation. And a function whose
+     * own loop is closed before a walk and its RETURN, called from a loop's rounds: i = int(sum of after(a), a to 3) */
+    CASE(), ABR(), K(0), NS(1), K(0), K(3), LOOP(2), NL(1), NL(2), P(CALL, WN_AFTER, 0), OP(ADD), NS(1), CLOSE(), NL(1), P(IFROM, 0, 0), P(ST, IV, 0);
+    WHEN(1), LOW(4, X, NL(3), NL(4), OP(ADD)), HIGH(8, N, NL(3), NL(4), OP(ADD)), ENDIF();
+    WHEN(2), NL(3), NL(6), OP(SUB), K(0), OP(MUL), P(ST, X, 0), HIGH(4, N, NL(3), NL(6), OP(SUB)), ENDIF();
+    WHEN(3), LOW(3, X, NL(3), NL(4), OP(MUL)), HIGH(17, N, NL(3), NL(4), OP(MUL)), ENDIF();
+    WHEN(4), LOW(3, X, NL(3), NL(4), K(2), OP(ADD), OP(MIN)), HIGH(4, N, NL(3), NL(4), K(2), OP(ADD), OP(MIN)), ENDIF();
+    WHEN(5), LOW(4, X, NL(3), NL(4), K(2), OP(ADD), OP(MAX)), HIGH(5, N, NL(3), NL(4), K(2), OP(ADD), OP(MAX)), ENDIF();
+    WHEN(6), LOW(1, X, NL(3), NL(6), OP(FLOORDIV)), HIGH(5, N, NL(3), NL(6), OP(FLOORDIV)), ENDIF();
+    WHEN(13), LOW(1, X, NL(3), NL(4), OP(MOD)), HIGH(1, N, NL(3), NL(4), OP(MOD)), ENDIF();
+    WHEN(19), HIGH(7, X, CNT()), HIGH(7, N, HLEN()), ENDIF();   /* a count and a length are 0 at least, and as many as there are */
+    WHEN(20), LOW(1, X, CNT()), LOW(1, N, HLEN()), ENDIF();
+    /* a number nothing is held of, where one was that had bounds: y = -count(xs) * 0; a product whose bound is past
+     * what an integer holds: z = (0 - len(h) * len(h)) * 0; a product whose right side may be under 0:
+     * x = 0 * (0 - count(xs)) */
+    WHEN(21), CNT(), OP(NEG), K(0), OP(MUL), P(ST, Y, 0), K(0), HLEN(), HLEN(), OP(MUL), OP(SUB), K(0), OP(MUL), P(ST, Z, 0);
+    K(0), K(0), CNT(), OP(SUB), OP(MUL), P(ST, X, 0), ENDIF();
+    /* 24 the bounds of a loop's number, of a quotient as a loop's bound, of quotients and remainders that may be under
+     * 0 or by what may be; and what a call gives back lies where its arguments were: (q, t) = pair(count(xs));
+     * y = t; z = q * 0 (a number's product: nothing is held of q, whatever was held of the count) */
+    CASE(), ABR(), CNT(), P(CALL, WN_PAIR, 0), P(ST, Y, 0), K(0), OP(MUL), P(ST, Z, 0);
+    WHEN(1), NL(3), NL(3), K(1), OP(ADD), LOOP(2), LOW(3, X, NL(2)), HIGH(5, N, NL(2)), CLOSE(), ENDIF(); /* for k in a .. a + 1: from 2 to 6 */
+    WHEN(2), K(0), FP(), LOOP(2), HIGH(0, N, NL(2)), CLOSE(), ENDIF();                                    /* for k in 0 .. p: to anything */
+    /* for k in 0 .. a / 4 + a / 4: to under 4 (each quotient is under 2: one more than 6 // 4) */
+    WHEN(3), K(0), NL(3), K(4), OP(DIV), NL(3), K(4), OP(DIV), OP(ADD), LOOP(2), HIGH(1, N, NL(2)), CLOSE(), ENDIF();
+    /* for k in 0 .. (a / 2 mod 3) + (a / 2 mod 3): to anything (a remainder of a number that is not whole: 2.5 twice is 5) */
+    WHEN(19), K(0), NL(3), K(2), OP(DIV), K(3), OP(MOD), NL(3), K(2), OP(DIV), K(3), OP(MOD), OP(ADD), LOOP(2), HIGH(3, N, NL(2)), CLOSE(), ENDIF();
+    /* for k in 0 .. 6 - a / 4 - a / 4: to under 6 (each quotient is 0 at least) */
+    WHEN(20), K(0), K(6), NL(3), K(4), OP(DIV), OP(SUB), NL(3), K(4), OP(DIV), OP(SUB), LOOP(2), HIGH(3, N, NL(2)), CLOSE(), ENDIF();
+    WHEN(4), NL(3), K(3), OP(SUB), NL(4), OP(FLOORDIV), K(0), OP(MUL), P(ST, X, 0), ENDIF();              /* x = ((a - 3) // b) * 0 */
+    WHEN(5), NL(3), NL(6), K(3), OP(SUB), OP(MOD), K(0), OP(MUL), P(ST, N, 0), ENDIF();                   /* n = (a mod (r - 3)) * 0 */
+    WHEN(6), K(-5), NL(3), K(9), OP(SUB), NL(4), OP(DIV), LOOP(2), HIGH(-3, N, NL(2)), CLOSE(), ENDIF();  /* for k in -5 .. (a - 9) / b */
+    WHEN(13), K(0), NL(3), NL(6), K(2), OP(SUB), OP(DIV), LOOP(2), HIGH(0, N, NL(2)), CLOSE(), ENDIF();   /* for k in 0 .. a / (r - 2) */
+    /* 25 locals across a loop and across places ways meet. m = count(xs) / 2 (no whole number of five items);
+     * for k in 0 .. 2 { if count(xs) > 1000 { m = k; s = s + xs[m] } }; x = m (as it was: the block's one store is
+     * whole and its one read takes a whole number, and m is none where the loop is come to). w = 3; if flag { w = p };
+     * the same loop of w; n = w (w was whole before the place the two ways meet, and is not after). u = p; if flag
+     * { u = 7; if count(xs) > 1000 { j = 1 } }; y = (7 - u) * 0 (two branches to one place, the store between them;
+     * the place begins with a constant).
+     * z = (flag ? p : count(xs) + 1) * 0 (the value a place has is the last way's alone to the walk) */
+    CASE(), CNT(), K(2), OP(DIV), NS(3), K(0), K(2), LOOP(2), CNT(), K(1000), OP(GT), IF(), NL(2), NS(3), NL(1), NL(3), AT(), GET(), OP(ADD), NS(1), ENDIF(), CLOSE();
+    NL(3), P(ST, X, 0);
+    K(3), NS(4), FLAG(), IF(), FP(), NS(4), ENDIF();
+    K(0), K(2), LOOP(2), CNT(), K(1000), OP(GT), IF(), NL(2), NS(4), NL(1), NL(4), AT(), GET(), OP(ADD), NS(1), ENDIF(), CLOSE(), NL(4), P(ST, N, 0);
+    FP(), NS(6), FLAG(), IF(), K(7), NS(6), CNT(), K(1000), OP(GT), IF(), PI(1), P(ST, JV, 0), ENDIF(), ENDIF(), HIGH(7, Y, NL(6));
+    FLAG(), IF(), FP(), ELSE(), CNT(), K(1), OP(ADD), ENDIF(), K(0), OP(MUL), P(ST, Z, 0);
+    /* 26 locals after loops and at their beginning. A loop's number after a loop of no round is what it was
+     * (stored before, so that the place of its last store is one the walk wrote): k7 = 3;
+     * for k7 in 5 .. min(p, 9) { s = s + 1 }; x = (k7 - 5) * 0. And a local its block stores: m = 2;
+     * for k in 0 .. min(p, 3) { m = 7 }; n = (m - 7) * 0. A loop's number whose low bound is not known, held before:
+     * k8 = 3; for k8 in min(p, 1) .. 2 { y = (k8 - 3) * 0 }. An inner loop's number read in the outer block before it:
+     * j9 = 3; for a in 0 .. 2 { z = (j9 - 3) * 0; for j9 in 0 .. 2 { s = s + 1 } } */
+    CASE(), K(3), NS(7), K(5), FP(), K(9), OP(MIN), LOOP(7), NL(1), K(1), OP(ADD), NS(1), CLOSE(), LOW(5, X, NL(7));
+    K(2), NS(3), K(0), FP(), K(3), OP(MIN), LOOP(2), K(7), NS(3), CLOSE(), LOW(7, N, NL(3));
+    K(3), NS(8), FP(), K(1), OP(MIN), K(2), LOOP(8), LOW(3, Y, NL(8)), CLOSE();
+    K(3), NS(9), K(0), K(2), LOOP(2), LOW(3, Z, NL(9)), K(0), K(2), LOOP(9), NL(1), K(1), OP(ADD), NS(1), CLOSE(), CLOSE();
+    /* 27 loops the runtime goes round within a loop whose work the code counts in a register: 44 loops one in another
+     * (the places of the inner ones lie past what the code's stencils reach), each of one round but the outermost, of
+     * two (a loop of one round counts its work on the app's count), and the innermost, of three: { y = y + 1 }; n = y */
+    CASE(), K(0), NS(4);
+    for (unsigned t = 0; t < 44; ++t) K(0), K(t == 43 ? 3 : t ? 1 : 2), LOOP(10 + t);
+    NL(4), K(1), OP(ADD), NS(4);
+    for (unsigned t = 0; t < 44; ++t) CLOSE();
+    NL(4), P(ST, N, 0);
+    /* 28 more places. Two branches to one place, the store between them, with a bounded value under them (the walk
+     * has something of the stack at each branch): u = p; c = count(xs); if flag { u = 7; if c > 1000 { j = 1 } };
+     * n = c * ((u - 7) * 0). A local whole on the way walked last and none on the other, kept through a loop after:
+     * w = p; if flag { w = 7 }; for k in 0 .. 2 { if count(xs) > 1000 { w = k; s = s + xs[w] } }; x = w. A branch
+     * straight to a LOOP, over a store: v = p; the bounds 0 and 5; if flag { v = 7 }; LOOP { z = (v - 7) * 0 }. A
+     * local stored twice on one way, bounded and then not: t = 3; t = p; for k in 0 .. min(t, 9) { y = (2 - k) * 0 } */
+    CASE(), FP(), NS(6), CNT(), FLAG(), IF(), K(7), NS(6), CNT(), K(1000), OP(GT), IF(), PI(1), P(ST, JV, 0), ENDIF(), ENDIF();
+    NL(6), K(7), OP(SUB), K(0), OP(MUL), OP(MUL), P(ST, N, 0);
+    K(0), NS(1), FP(), NS(4), FLAG(), IF(), K(7), NS(4), ENDIF();
+    K(0), K(2), LOOP(2), CNT(), K(1000), OP(GT), IF(), NL(2), NS(4), NL(1), NL(4), AT(), GET(), OP(ADD), NS(1), ENDIF(), CLOSE(), NL(4), P(ST, X, 0);
+    FP(), NS(7), K(0), K(5), FLAG(), IF(), K(7), NS(7), ENDIF(), LOOP(2), LOW(7, Z, NL(7)), CLOSE();
+    K(3), NS(8), FP(), NS(8), K(0), NL(8), K(9), OP(MIN), LOOP(2), HIGH(2, Y, NL(2)), CLOSE();
+    /* 29 calls from a loop's rounds of functions left from within their loops (the rounds left are the caller's
+     * again): for k in 0 .. 4 { s = s + deep(k + count(xs)) + first(k) }; i = int(s). A loop in a loop left by its
+     * BREAK: for a in 0 .. 3 { for b in 0 .. count(xs) { if xs[b] > p { break }; t = t + 1 } }; j = int(t). And a
+     * call whose body has no room where it stands (62 values under its argument, and its body three high), in a loop
+     * whose work the code counts in a register: y = 0; for k in 0 .. 3 { y = inc(y) }; n = y. And a LOOP a branch
+     * goes to, whose bounds the way walked last put on the stack: the bounds p and 5; if flag { x = p + 5; the
+     * bounds count(xs) and 5 }; LOOP { if k < 0 { z = (k - 0) * 0 } } (the loop's number is p's on the other way) */
+    CASE(), K(0), NS(1), K(0), K(4), LOOP(2), NL(1), NL(2), CNT(), OP(ADD), P(CALL, WN_DEEP, 0), OP(ADD), NL(2), P(CALL, WN_FIRST, 0), OP(ADD), NS(1), CLOSE();
+    NL(1), P(IFROM, 0, 0), P(ST, IV, 0);
+    K(0), NS(3), K(0), K(3), LOOP(2), K(0), CNT(), LOOP(4), NL(4), AT(), GET(), FP(), OP(GT), IF(), OP(BREAK), ENDIF(), NL(3), K(1), OP(ADD), NS(3), CLOSE(), CLOSE();
+    NL(3), P(IFROM, 0, 0), P(ST, JV, 0);
+    K(0), NS(6), K(0), K(3), LOOP(2);
+    for (unsigned t = 0; t < 62; ++t) K(1);
+    NL(6), P(CALL, WN_INC, 0), P(SLIDE, 62, 0), NS(6), CLOSE(), NL(6), P(ST, N, 0);
+    FP(), K(5), FLAG(), IF(), OP(ADD), P(ST, X, 0), CNT(), K(5), ENDIF(), LOOP(2), NL(2), K(0), OP(LT), IF(), LOW(0, Z, NL(2)), ENDIF(), CLOSE();
+    /* 30 locals in loops in loops. One a block stores after a loop within that would keep it: m = 3; for a in 0 .. 2
+     * { for b in 0 .. 2 { if count(xs) > 1000 { m = b; s = s + xs[m] } }; z = m; m = 0.5 } (0.5 in the second round).
+     * One read as the bound of a loop within before the block stores it: w = 2; for a in 0 .. 3 { for b in 0 .. w
+     * { n = (1 - b) * 0 }; w = 7 }. One a walk's block stores, after the walk: v = 2; for row in xs { v = 7 };
+     * x = (v - 7) * 0. One a loop of no round would have made whole, kept through the next loop: u = p;
+     * for k in 0 .. min(count(xs), 1) { u = 7 }; for k in 0 .. 2 { if count(xs) > 1000 { u = k; s = s + xs[u] } }; y = u */
+    CASE(), K(0), NS(1), K(3), NS(6), K(0), K(2), LOOP(2), K(0), K(2), LOOP(4);
+    CNT(), K(1000), OP(GT), IF(), NL(4), NS(6), NL(1), NL(6), AT(), GET(), OP(ADD), NS(1), ENDIF(), CLOSE(), NL(6), P(ST, Z, 0), K(0.5), NS(6), CLOSE();
+    K(2), NS(7), K(0), K(3), LOOP(2), K(0), NL(7), LOOP(4), HIGH(1, N, NL(4)), CLOSE(), K(7), NS(7), CLOSE();
+    K(2), NS(8), (opened[depth++] = count, P(PURE_OP_EACH, WALKING(LIST, 0), 0)), K(7), NS(8), CLOSE(), LOW(7, X, NL(8));
+    FP(), NS(9), K(0), CNT(), K(1), OP(MIN), LOOP(2), K(7), NS(9), CLOSE();
+    K(0), K(2), LOOP(2), CNT(), K(1000), OP(GT), IF(), NL(2), NS(9), NL(1), NL(9), AT(), GET(), OP(ADD), NS(1), ENDIF(), CLOSE(), NL(9), P(ST, Y, 0);
+    /* 31 a value moved down over a count (nothing is held of it, whatever was of the count): x = p moved down * 0.
+     * A whole value under a buffer's read: for k in 0 .. min(count(xs), 4) { s = s + ((k + 3) * 2 + xs[k]) }; y = s.
+     * Items written with whole values: for k in 0 .. count(xs) { xs[k] = k + 7 }; n = xs[count(xs) - 1] */
+    CASE(), CNT(), FP(), P(SLIDE, 1, 0), K(0), OP(MUL), P(ST, X, 0);
+    K(0), NS(1), K(0), CNT(), K(4), OP(MIN), LOOP(2), NL(1), NL(2), K(3), OP(ADD), K(2), OP(MUL), NL(2), AT(), GET(), OP(ADD), OP(ADD), NS(1), CLOSE(), NL(1), P(ST, Y, 0);
+    K(0), CNT(), LOOP(2), NL(2), AT(), NL(2), K(7), OP(ADD), SET(), CLOSE(), CNT(), K(1), OP(SUB), AT(), GET(), P(ST, N, 0);
+    /* 32 a text's bytes counted (whole, and added as an integer): x = text_bytes(text(count(xs) + 10)) + count(xs). A
+     * count moved down over a constant and then taken whole: i = int(count(xs) moved down + 1). A loop from a quotient
+     * as it is (whole to the loop that opens, not to the walk) and one to such a quotient, a sum whole in each:
+     * for k in (count(xs) + count(xs)) / 2 .. count(xs) + 2 { y = k + 1 }; for k in 0 .. (count(xs) + count(xs)) / 2
+     * { z = k + 1 }. An i64's loop from 0: for k in 0 .. 3 { j = k }. A walk in a count's loop, its block the code's
+     * own: for a in 0 .. 2 { for row in xs { t = t + 1 } }; n = t */
+    CASE(), CNT(), K(10), OP(ADD), P(NTX, 0, 0), OP(TEXT_BYTES), CNT(), OP(ADD), P(ST, X, 0);
+    K(99), CNT(), P(SLIDE, 1, 0), K(1), OP(ADD), P(IFROM, 0, 0), P(ST, IV, 0);
+    CNT(), CNT(), OP(ADD), K(2), OP(DIV), CNT(), K(2), OP(ADD), LOOP(2), NL(2), K(1), OP(ADD), P(ST, Y, 0), CLOSE();
+    K(0), CNT(), CNT(), OP(ADD), K(2), OP(DIV), LOOP(2), NL(2), K(1), OP(ADD), P(ST, Z, 0), CLOSE();
+    PI(0), PI(3), (opened[depth++] = count, P(PURE_OP_LOOP, 11 | PURE_LOOP_INTEGER, 0)), P(PURE_OP_LOCAL_LOAD, 11 | 3u << 8, 0), P(ST, JV, 0), CLOSE();
+    K(0), NS(3), K(0), K(2), LOOP(2), (opened[depth++] = count, P(PURE_OP_EACH, WALKING(LIST, 0), 0)), NL(3), K(1), OP(ADD), NS(3), CLOSE(), CLOSE(), NL(3), P(ST, N, 0);
+    /* 33 a whole value gone to its slot around a step, then written as an item (its 8 bytes read back are the
+     * number's): for k in 0 .. count(xs) { xs[k] = k + 7, with t = number(text(k)) between the value and the write };
+     * y = sum of xs. A function written in where its call stands, given a whole value: for k in 0 .. 3 { u = inc(k + 1) };
+     * x = inc(count(xs) + 1) + u. A local whole where the loop is come to, read as a whole number in its block after
+     * a whole store, and then stored a number: m = 2; for k in 0 .. min(count(xs), 3) { m = k; v = v + xs[m]; m = p };
+     * n = m; j = int(v). Three values a place has from two ways, numbers from the way walked first and whole from the
+     * other: z = flag ? p + (p + p) : (count(xs) + 1) + ((count(xs) + 2) + (count(xs) + 3)). An item written at the
+     * position that was the last before the list lost its last item, where p is 299: q = index(count(xs) - 1);
+     * xs.remove(last); xs[q] = 3 (no item is there). And a function's own code that takes of the event's arena,
+     * called from a loop's rounds: for k in 0 .. 700 { s = s + tx(k) }; i = int(s) */
+    CASE(), K(0), CNT(), LOOP(2), NL(2), AT(), NL(2), K(7), OP(ADD), NL(2), P(NTX, 0, 0), OP(NUM_PARSE), NS(4), SET(), CLOSE();
+    K(0), NS(1), K(0), CNT(), LOOP(2), NL(1), NL(2), AT(), GET(), OP(ADD), NS(1), CLOSE(), NL(1), P(ST, Y, 0);
+    K(0), NS(6), K(0), K(3), LOOP(2), NL(2), K(1), OP(ADD), P(CALL, WN_INC, 0), NS(6), CLOSE(), CNT(), K(1), OP(ADD), P(CALL, WN_INC, 0), NL(6), OP(ADD), P(ST, X, 0);
+    K(2), NS(3), K(0), NS(7), K(0), CNT(), K(3), OP(MIN), LOOP(2), NL(2), NS(3), NL(7), NL(3), AT(), GET(), OP(ADD), NS(7), FP(), NS(3), CLOSE();
+    NL(3), P(ST, N, 0), NL(7), P(IFROM, 0, 0), P(ST, JV, 0);
+    FLAG(), IF(), FP(), FP(), FP(), ELSE(), CNT(), K(1), OP(ADD), CNT(), K(2), OP(ADD), CNT(), K(3), OP(ADD), ENDIF(), OP(ADD), OP(ADD), P(ST, Z, 0);
+    WHEN(299), CNT(), K(1), OP(SUB), AT(), CNT(), K(1), OP(SUB), AT(), P(LR, LIST, 0), K(3), SET(), ENDIF();
+    K(0), NS(1), K(0), K(700), LOOP(2), NL(1), NL(2), P(CALL, WN_TX, 0), OP(ADD), NS(1), CLOSE(), NL(1), P(IFROM, 0, 0), P(ST, IV, 0);
+    /* 34 a whole result where the place two ways meet has a number in a register, in a loop that keeps ten locals as
+     * integers: the registers lent to those reach down to x4, and the place has its number in d4, four numbers lying
+     * under it; the result is made in an i64's register that holds nothing, not in x4, which is a local's (a8's).
+     * a0 .. a8 = 0; for k in 0 .. min(count(xs), 3) { v = p + (p + (p + (p + (flag ? p : k + a0))));
+     * s = s + xs[k + a0 + a1 + .. + a8] }; z = v; n = s */
+    CASE(), K(0), NS(1), K(0), NS(3);
+    for (unsigned t = 0; t < 9; ++t) K(0), NS(10 + t);
+    K(0), CNT(), K(3), OP(MIN), LOOP(2);
+    FP(), FP(), FP(), FP(), FLAG(), IF(), FP(), ELSE(), NL(2), NL(10), OP(ADD), ENDIF(), OP(ADD), OP(ADD), OP(ADD), OP(ADD), NS(1);
+    NL(3), NL(2);
+    for (unsigned t = 0; t < 9; ++t) NL(10 + t), OP(ADD);
+    AT(), GET(), OP(ADD), NS(3), CLOSE();
+    NL(1), P(ST, Z, 0), NL(3), P(ST, N, 0);
+    /* 35 what the way walked last left as constants is not the place's. A store where two ways meet, of a local
+     * held before them: w = 1; w = flag ? p : 4; n = (w - 4) * 0 (the way walked last brought the constant 4).
+     * And a LOOP a branch goes to, whose bounds the way walked last put on the stack as constants: the bounds p
+     * and 4; if flag { x = p + 4; the bounds 0 and 4 }; LOOP { if k < 0 { y = (k - 0) * 0 } } (the loop's number
+     * is p's on the other way, under 0 where p is). Before them a loop with nothing in its block: u = p;
+     * for u in 0 .. count(xs) { }; z = u (p where the list is empty: no round, and the instruction after the LOOP
+     * is the next one all the same) */
+    CASE(), FP(), NS(5), K(0), CNT(), LOOP(5), CLOSE(), NL(5), P(ST, Z, 0);
+    K(1), NS(3), FLAG(), IF(), FP(), ELSE(), K(4), ENDIF(), NS(3), LOW(4, N, NL(3));
+    FP(), K(4), FLAG(), IF(), OP(ADD), P(ST, X, 0), K(0), K(4), ENDIF(), LOOP(2), NL(2), K(0), OP(LT), IF(), LOW(0, Y, NL(2)), ENDIF(), CLOSE();
+    handlers[k - 1].length = count - handlers[k - 1].start;
+    if (k != WN_CASES || depth || nifs) abort();
+#undef HIGH
+#undef LOW
+#undef WHEN
+#undef ABR
+#undef CASE
+#undef FILL
+#undef SUMS
+#undef FLAG
+#undef FP
+#undef HLEN
+#undef HELD
+#undef SET
+#undef GET
+#undef AT
+#undef CNT
+#undef ENDIF
+#undef ELSE
+#undef IF
+#undef CLOSE
+#undef LOOP
+#undef OP
+#undef NS
+#undef NL
+#undef PI
+#undef K
+#undef P
+    return count;
+}
+
+/* An item by a position given as a number, as INDEX_AT and ITEM_GET give it. */
+static PureFault whole_numbers_at(const double *xs, size_t count, double position, double *out) {
+    if (position != floor(position)) return PURE_FAULT_LIMIT;
+    if (position < 0 || position >= (double)count) return PURE_FAULT_NOT_FOUND;
+    *out = xs[(size_t)position];
+    return PURE_FAULT_NONE;
+}
+
+static double whole_numbers_first(double v) {
+    for (int k = 0; k < 100; ++k)
+        if ((double)(k * k) >= v) return k;
+    return -1;
+}
+
+static double whole_numbers_tri(double n) {
+    double s = 0;
+    for (double k = 0; k < n; ++k) s += k;
+    return s;
+}
+
+/* What a handler of whole_numbers_build leaves, as C says it (w: the states as they were), or its fault. d: the
+ * message's bytes. */
+static PureFault whole_numbers_wanted(unsigned k, double p, bool flag, const unsigned char *d, size_t length, WholeNumbers *w) {
+    static double xs[304];
+    size_t c = length;
+    const double cn = (double)length;
+    double s = 0, v = 0, v2 = 0;
+    WholeNumbers o = *w;
+    if (length > 300) abort();
+    for (size_t at = 0; at < length; ++at) xs[at] = d[at];
+#define XS_AT(position, out) do { PureFault fault_ = whole_numbers_at(xs, c, (position), &(out)); if (fault_) return fault_; } while (0)
+    switch (k) {
+    case 0:
+        for (size_t at = 0; at < c; ++at) s += xs[at] * (double)at;
+        o.n = s, o.x = cn + 1;
+        break;
+    case 1:
+        for (size_t at = 0; at + 1 < c; ++at) s += (xs[at + 1] - xs[at]) * xs[c - 1 - at];
+        o.n = s;
+        break;
+    case 2:
+        for (size_t at = 0; at < c; ++at) s += d[c - 1 - at] * (double)(at + 1);
+        o.n = s;
+        if (c < 3) return PURE_FAULT_LIMIT;
+        o.i = d[c - 3];
+        if (!(p >= 0 && p < cn && p == floor(p))) return PURE_FAULT_LIMIT;
+        o.j = d[(size_t)p];
+        break;
+    case 3: XS_AT(cn - 7, o.n); XS_AT(cn * 2 - 39, o.x); break;
+    case 4: XS_AT(p, o.n); XS_AT(p + 1, o.x); break;
+    case 5: {
+        const double m = cn - 1;
+        double b = 0;
+        for (double at = 0; at < (cn < 6 ? cn : 6); ++at) {
+            b = at + 1;
+            XS_AT(m - at, v);
+            XS_AT(b - 1, v2);
+            s = s + v + v2 * b;
+        }
+        o.n = s, o.x = b + m;
+        break;
+    }
+    case 6: {
+        double m = p;
+        for (double at = 0; at < 3; ++at) s = s + m, m = at + 1, s = s + m * 2;
+        o.n = s, o.x = m;
+        break;
+    }
+    case 7: {
+        double m = 2;
+        for (double at = 0; at < 4; ++at) {
+            m = flag ? p : at;
+            XS_AT(m, v);
+            s = s + v + at;
+        }
+        o.n = s, o.x = m;
+        break;
+    }
+    case 8:
+        XS_AT(flag ? p : 1, o.n);
+        if (flag) o.j = 7;
+        XS_AT(cn - 1, o.x);
+        break;
+    case 9: o.n = -0.0, o.x = -0.0; break;
+    case 10: {
+        volatile double sum = 9007199254740991.0 + cn;
+        volatile double less = -9007199254740991.0 - cn;
+        o.n = sum - cn, o.x = 9007199237963775.0, o.y = less + cn;
+        break;
+    }
+    case 11: {
+        const double low = cn - 2;
+        if (!PURE_LOOP_WHOLE(low, p)) return PURE_FAULT_LIMIT;
+        for (double at = low; at < p; ++at) {
+            XS_AT(at, v);
+            s += v;
+        }
+        o.n = s;
+        break;
+    }
+    case 12:
+        for (size_t at = 0; at < c; ++at) xs[at] = xs[at] * 2 + (double)at;
+        for (size_t at = 1; at < c; ++at) xs[at - 1] = 2.5;
+        xs[c] = cn + 1, ++c;
+        o.n = xs[c - 1] + xs[0];
+        break;
+    case 13: {
+        const double m = cn - 1;
+        for (double at = 0; at < (cn < 4 ? cn : 4); ++at) {
+            XS_AT(m - at, v);
+            s = s + (at + m) + v + (m - at);
+        }
+        o.n = s;
+        break;
+    }
+    case 14:
+        for (size_t a = 0; a < (c < 3 ? c : 3); ++a)
+            for (size_t b = a; b < c; ++b) s = s + xs[b] * xs[b - a] + (double)a;
+        o.n = s;
+        break;
+    case 15: {
+        double at = 0;
+        o.n = whole_numbers_first(p);
+        for (size_t r = 0; r < c; ++r) {
+            at = (double)r;
+            if (xs[r] > p) break;
+        }
+        o.x = at, o.i = (int64_t)whole_numbers_first(cn);
+        break;
+    }
+    case 16: o.n = 6 * cn + 21, o.x = (cn + 1) + (cn + 2), o.i = (int64_t)((cn + 3) * (cn + 3)), o.j = (int64_t)cn + 4; break;
+    case 17:
+        for (size_t at = 0; at < c; ++at) {
+            const double a = (double)at;
+            s = s + xs[at + 1 < c ? at + 1 : at] + ((a + 2) + (flag ? a : a + 1));
+        }
+        o.n = s;
+        break;
+    case 18: {
+        const double m = flag ? 0.5 : 2;
+        double sum = 0, all = 0;
+        for (size_t at = 0; at < c; ++at) sum += xs[at] + m, all += xs[at];
+        o.n = sum;
+        for (double at = 0; at < 3; ++at) {
+            XS_AT(at, v);
+            s = s + all * at + v;
+        }
+        o.x = s;
+        break;
+    }
+    case 19: o.n = cn / 2, o.x = cn * 0.5 + cn, o.i = (int64_t)c, o.j = (int64_t)(2 * c), o.y = cn / 2 + 1; break;
+    case 20:
+        for (double a = 0; a < 3; ++a) {
+            for (double b = 0; b < 4; ++b) s += whole_numbers_tri(a + b);
+            s += whole_numbers_tri(a);
+        }
+        o.n = s, o.x = 2;
+        break;
+    case 21:
+        XS_AT(cn - 1, o.n);
+        XS_AT(cn / 2, o.x);
+        for (size_t at = 0; at < c; ++at) s = s + xs[at % 3] + xs[c / 2];
+        o.j = (int64_t)s;
+        break;
+    case 22: o.n = pure_number_modulo(-3, 3) * 1, o.x = pure_number_floor_quotient(0, -5) * 1; break;
+    case 23: {
+        const double a = fmax(fmin(cn, 6), 2), b = fmax(fmin(cn, 3), 1), r = 4 - b;
+        o.i = 27; /* (after(a) is a + 1 + 7, for a to 3) */
+        if (p == 1) o.x = ((a + b) - 4) * 0.0, o.n = (8 - (a + b)) * 0.0;
+        if (p == 2) o.x = (a - r) * 0.0, o.n = (4 - (a - r)) * 0.0;
+        if (p == 3) o.x = (a * b - 3) * 0.0, o.n = (17 - a * b) * 0.0;
+        if (p == 4) o.x = (fmin(a, b + 2) - 3) * 0.0, o.n = (4 - fmin(a, b + 2)) * 0.0;
+        if (p == 5) o.x = (fmax(a, b + 2) - 4) * 0.0, o.n = (5 - fmax(a, b + 2)) * 0.0;
+        if (p == 6) o.x = (floor(a / r) - 1) * 0.0, o.n = (5 - floor(a / r)) * 0.0;
+        if (p == 13) o.x = (fmod(a, b) - 1) * 0.0, o.n = (1 - fmod(a, b)) * 0.0;
+        if (p == 19) o.x = o.n = (7 - cn) * 0.0;
+        if (p == 20) o.x = o.n = (cn - 1) * 0.0;
+        if (p == 21) o.y = -cn * 0.0, o.z = (0 - cn * cn) * 0.0, o.x = 0.0 * (0 - cn);
+        break;
+    }
+    case 24: {
+        const double a = fmax(fmin(cn, 6), 2), b = fmax(fmin(cn, 3), 1), r = 4 - b;
+        o.y = cn + 1, o.z = (cn - 30) * 0.0;
+        if (p == 1) o.x = (a - 3) * 0.0, o.n = (5 - a) * 0.0;
+        if (p == 2) o.n = (0 - 1.0) * 0.0; /* (its last round: k is 1) */
+        if (p == 3 || p == 6 || p == 13 || p == 19 || p == 20) {
+            const double low = p == 6 ? -5 : 0;
+            const double high = p == 3 ? a / 4 + a / 4 : p == 6 ? (a - 9) / b : p == 13 ? a / (r - 2) : p == 19 ? fmod(a / 2, 3) + fmod(a / 2, 3) : 6 - a / 4 - a / 4;
+            if (high != floor(high)) return PURE_FAULT_LIMIT;
+            if (high > low) o.n = ((p == 3 ? 1 : p == 6 ? -3 : p == 13 ? 0 : 3) - (high - 1)) * 0.0;
+        }
+        if (p == 4) o.x = pure_number_floor_quotient(a - 3, b) * 0.0;
+        if (p == 5) {
+            if (r == 3) return PURE_FAULT_DIVIDE;
+            o.n = pure_number_modulo(a, r - 3) * 0.0;
+        }
+        break;
+    }
+    case 25: o.x = cn / 2, o.n = flag ? p : 3, o.y = (7 - (flag ? 7 : p)) * 0.0, o.z = (flag ? p : cn + 1) * 0.0; break;
+    case 26: {
+        const double high = fmin(p, 9);
+        if (high != floor(high)) return PURE_FAULT_LIMIT;
+        o.x = ((high > 5 ? high - 1 : 3) - 5) * 0.0;
+        o.n = ((fmin(p, 3) > 0 ? 7 : 2) - 7.0) * 0.0;
+        o.y = o.z = -0.0;
+        break;
+    }
+    case 27: o.n = 6; break; /* (the innermost loop's three rounds, twice) */
+    case 28: {
+        const double u = flag ? 7 : p, high = fmin(p, 9);
+        o.n = cn * ((u - 7) * 0.0), o.x = u, o.z = (u - 7) * 0.0;
+        if (high != floor(high)) return PURE_FAULT_LIMIT;
+        if (high >= 1) o.y = (2 - (high - 1)) * 0.0;
+        break;
+    }
+    case 29: {
+        size_t lead = 0;
+        while (lead < c && !(xs[lead] > p)) ++lead;
+        for (double at = 0; at < 4; ++at) s = s + (at + cn <= 8 ? at + cn : 9) + whole_numbers_first(at);
+        o.i = (int64_t)s, o.j = (int64_t)(3 * lead), o.n = 3;
+        if (flag) o.x = p + 5;
+        else if (!PURE_LOOP_WHOLE(p, 5.0)) return PURE_FAULT_LIMIT;
+        else if (p < 0) o.z = -0.0;
+        break;
+    }
+    case 30: o.z = 0.5, o.n = -0.0, o.x = ((cn > 0 ? 7 : 2) - 7.0) * 0.0, o.y = cn >= 1 ? 7 : p; break;
+    case 31:
+        o.x = p * 0.0;
+        for (size_t at = 0; at < (c < 4 ? c : 4); ++at) s = s + (((double)at + 3) * 2 + xs[at]);
+        o.y = s;
+        if (!c) return PURE_FAULT_NOT_FOUND;
+        o.n = cn + 6;
+        break;
+    case 32:
+        o.x = (cn + 10 >= 100 ? 3 : 2) + cn, o.i = (int64_t)c + 1, o.y = cn + 2, o.j = 2, o.n = 2 * cn;
+        if (c) o.z = cn;
+        break;
+    case 33: {
+        const size_t rounds = c < 3 ? c : 3;
+        if (p == 299) return PURE_FAULT_NOT_FOUND;
+        for (double at = 0; at < 700; ++at) s += at;
+        o.i = (int64_t)s, o.y = cn * (cn - 1) / 2 + 7 * cn, o.x = cn + 6;
+        o.n = rounds ? p : 2, o.j = rounds == 3 ? 24 : 0;
+        o.z = flag ? p + (p + p) : 3 * cn + 6;
+        break;
+    }
+    case 34: {
+        const size_t rounds = c < 3 ? c : 3;
+        for (size_t at = 0; at < rounds; ++at) s += xs[at];
+        v = 0;
+        if (rounds) {
+            v = flag ? p : (double)(rounds - 1);
+            for (int more = 0; more < 4; ++more) v = p + v;
+        }
+        o.z = v, o.n = s;
+        break;
+    }
+    default:
+        o.n = ((flag ? p : 4.0) - 4.0) * 0.0, o.z = c ? cn - 1 : p;
+        if (flag) o.x = p + 4;
+        else if (!PURE_LOOP_WHOLE(p, 4.0)) return PURE_FAULT_LIMIT;
+        else if (p < 0) o.y = -0.0;
+        break;
+    }
+#undef XS_AT
+    *w = o;
+    return PURE_FAULT_NONE;
+}
+
+static void emitted_whole_numbers(void) {
+    enum { N = WN_N, X = WN_X, Y = WN_Y, Z = WN_Z, IV = WN_I, JV = WN_J, LIST = WN_XS, CASES = WN_CASES };
+    static const S nums[] = {{"n", 0}, {"x", 0}, {"y", 0}, {"z", 0}};
+    static const T others[] = {{"i", PURE_STATE_I64, 0}, {"j", PURE_STATE_I64, 0}, {"let.xs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}};
+    static const RF fields[] = {{"v", 0, 0}};
+    static const R records[] = {{"One", fields, 1}};
+    static const F put_fields[] = {{"p", PURE_FIELD_NUMBER}, {"flag", PURE_FIELD_BOOL}, {"data", PURE_FIELD_BYTES}};
+    static const double ps[] = {0.0, -0.0, 1, 2, 3, 4, 5, 6, 13, 19, 20, 21, 299, 300, 301, -1, 0.5, 2.5, 1e300, 9007199254740992.0};
+    static const unsigned char some[20] = {3, 7, 1, 19, 0, 12, 5, 2, 9, 4, 18, 255, 128, 6, 11, 8, 10, 13, 14, 15};
+    static unsigned char long_[300];
+    for (unsigned at = 0; at < sizeof(long_); ++at) long_[at] = (unsigned char)(at * 7 + 3);
+    const struct { const unsigned char *bytes; size_t length; } datas[] = {{(const unsigned char *)"", 0}, {(const unsigned char *)"abcde", 5}, {some, 20}, {long_, 300}};
+    static char names[WN_CASES][8];
+    I inputs[WN_CASES];
+    for (unsigned k = 0; k < CASES; ++k) snprintf(names[k], sizeof(names[k]), "w%u", k), inputs[k] = (I){names[k], NULL, PURE_KIND_MESSAGE, put_fields, 3};
+    static O code[4000];
+    H handlers[WN_CASES];
+    FN fns[WN_FNS];
+    unsigned count = whole_numbers_build(code, handlers, fns, -1, 0);
+    CHECK(count <= LEN(code));
+    Spec spec = {nums, LEN(nums), inputs, CASES, NULL, 0, handlers, CASES, code, count, NULL, 0, others, LEN(others), NULL, 0, NULL, 0, records, 1, NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load_functions(spec, fns, LEN(fns), &module_a) != PURE_OK) { fprintf(stderr, "emitted whole numbers: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load_functions(spec, fns, LEN(fns), &module_b) == PURE_OK && !module_b.jit);
+    bool made = module_a.jit != NULL; /* (none where the emitter makes no code for the machine) */
+#if defined(__aarch64__) && defined(__linux__)
+    CHECK(made);
+#endif
+    /* What the verifier noted of the module, where the load notes (it makes code, or the build checks). */
+    unsigned noted[4] = {0, 0, 0, 0};
+    for (uint32_t pc = 0; module_a.known && pc < module_a.code_count; ++pc) {
+        noted[0] += pure_whole(&module_a, pc), noted[1] += pure_whole_taken(&module_a, pc), noted[2] += (unsigned)__builtin_popcountll(pure_whole_before(&module_a, pc));
+        if (pure_whole_taken(&module_a, pc)) noted[3] += pc;
+    }
+    if ((made || module_a.known) && !(noted[0] == WN_NOTED_WHOLE && noted[1] == WN_NOTED_TAKEN && noted[2] == WN_NOTED_BEFORE && noted[3] == WN_NOTED_AT)) {
+        fprintf(stderr, "emitted whole numbers: noted %u whole, %u taken as such (their places add up to %u), %u locals before loops\n", noted[0], noted[1], noted[3], noted[2]);
+        abort();
+    }
+#ifdef PURE_STACK_TEST
+    const uint64_t held = pure_whole_held, quiet = pure_emit_quiet;
+#endif
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    CHECK(module_a.list_buffer[LIST]);
+    unsigned passed = 0, faults = 0, plain = 0, read[WN_CASES] = {0}, failed[WN_CASES] = {0}, least = ~0u;
+    /* budget 0: no budget, the list held as a buffer; 301: none, and the list not held as one (every item the step's) */
+    for (uint64_t budget = 0; budget <= 301; ++budget) {
+        const bool whole = budget == 0 || budget == 301;
+        pure_app_work(&a, whole ? 0 : budget), pure_app_work(&b, whole ? 0 : budget);
+        for (unsigned v = 0; v < 160; v += whole ? 1 : 7) {
+            const unsigned which = v % 4, at = v / 4 % 20, turn = v / 80;
+            const double p = ps[turn ? (at * 3 + 1) % 20 : at];
+            const bool flag = (at + which + turn) & 1;
+            const unsigned char *d = datas[which].bytes;
+            const size_t length = datas[which].length;
+            unsigned char payload[9 + 300];
+            put_double(payload, p), payload[8] = flag;
+            if (length) memcpy(payload + 9, d, length);
+            for (unsigned k = 0; k < CASES; ++k) {
+                for (PureApp *app = &a; app; app = app == &a ? &b : NULL) {
+                    app->values[N].num = app->values[X].num = app->values[Y].num = app->values[Z].num = 3, app->values[IV].i64 = app->values[JV].i64 = 4;
+                    if (app->lists[LIST]) app->lists[LIST]->pinned = budget != 301;
+                }
+                PureResult ra = pure_app_message(&a, k, (PureSpan){payload, 9 + length});
+                PureResult rb = pure_app_message(&b, k, (PureSpan){payload, 9 + length});
+                bool same = ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.grown == b.grown && a.spent == b.spent &&
+                            !memcmp(a.values, b.values, WN_STATES * sizeof(*a.values));
+                WholeNumbers w = {3, 3, 3, 3, 4, 4};
+                const PureFault fault = whole ? whole_numbers_wanted(k, p, flag, d, length, &w) : PURE_FAULT_NONE;
+                bool right = !whole || ((fault ? rb != PURE_OK && b.fault == fault : rb == PURE_OK) && !memcmp(&b.values[N].num, &w.n, 8) &&
+                                        !memcmp(&b.values[X].num, &w.x, 8) && !memcmp(&b.values[Y].num, &w.y, 8) && !memcmp(&b.values[Z].num, &w.z, 8) &&
+                                        b.values[IV].i64 == w.i && b.values[JV].i64 == w.j);
+                if (!same || !right) {
+                    fprintf(stderr, "emitted whole numbers: case %u, message %u with %llu of work: result %d and %d, fault %d at %u and %d at %u (wanted %d), "
+                                    "work %llu and %llu, n %.17g and %.17g (wanted %.17g), x %.17g and %.17g (%.17g), y %.17g and %.17g (%.17g), z %.17g and %.17g (%.17g), "
+                                    "i %lld and %lld (%lld), j %lld and %lld (%lld)\n",
+                            k, v, (unsigned long long)budget, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc, (int)fault,
+                            (unsigned long long)a.work, (unsigned long long)b.work, a.values[N].num, b.values[N].num, w.n, a.values[X].num, b.values[X].num, w.x,
+                            a.values[Y].num, b.values[Y].num, w.y, a.values[Z].num, b.values[Z].num, w.z,
+                            (long long)a.values[IV].i64, (long long)b.values[IV].i64, (long long)w.i, (long long)a.values[JV].i64, (long long)b.values[JV].i64,
+                            (long long)w.j);
+                    abort();
+                }
+                passed += !whole && ra == PURE_OK, faults += whole && fault, plain += whole, read[k] += !budget && !fault, failed[k] += !budget && fault;
+            }
+        }
+    }
+    for (unsigned k = 0; k < CASES; ++k) least = read[k] < least ? read[k] : least; /* (the messages each handler reads through, with no fault) */
+    CHECK(passed > 2000 && faults > 400 && least >= 16);
+    /* the faults are each handler's own: of those with a position the message may put outside, some messages fault */
+    CHECK(failed[2] && failed[3] && failed[4] && failed[7] && failed[8] && failed[11] && failed[18] && failed[21] && failed[33]);
+    /* What the code took of the event's arena it gave back as the executor does: the two apps' arenas are as large. */
+    if (a.arena.capacity != b.arena.capacity) {
+        fprintf(stderr, "emitted whole numbers: the arena of the app that ran the code is %zu bytes, the other's %zu\n", (size_t)a.arena.capacity, (size_t)b.arena.capacity);
+        abort();
+    }
+#ifdef PURE_STACK_TEST
+    /* The checking builds hold each whole number noted to its bounds as the executor steps (pure_whole_held), and the
+     * emitted code holds each integer to the number its slot has; a loop's round that leaves the arena as it is finds
+     * it as the loop began (pure_emit_quiet). */
+    CHECK(pure_whole_held - held > 100000);
+    if (made) CHECK(pure_emit_quiet - quiet > 10000);
+#endif
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_a);
+    pure_module_release(&module_b);
+    /* What it is for, counted in the code's length: a statement written five times over in a loop's block is four
+     * times its words longer; k is the loop's number and m a local the block does not store, each kept as its integer,
+     * y one every store leaves whole, s a number. `y = k + m` and `y = m - k` are a word, the integers' sum and
+     * difference made in y's register with no test (the bounds say it is whole and under 2^53); `y = k * 3` is two, the
+     * constant and the product. `s = s + xs[k]` is 59, of which 22 run where the list is held as a buffer: the
+     * position held to the count 4 (no test that it is whole, and no integer made of it), the buffer's read 12, the
+     * sum with its test that it is finite 6; the rest lies out of the way, the read's step and three faults' exits.
+     * With `k + 1` for k a word more. `xs[k] = 2.5` is 49. `s = s + k` is 10: the number made of the integer (a word),
+     * the sum with its test 6, its exit 3; so a local read as a number more often than as a whole number is kept as a
+     * number. `y = min(k, m)` is 23: the two numbers made, a number's least, and the integer made of that for y (the
+     * least of two integers is not built). `s = s + num(h[k + 1])` is 46. `y = len(h) - k` is 2, the length as it lies
+     * and the difference; `y = count(xs) - k` 3, the list, its count and the difference; `y = (k + m) + (k + m)` by a
+     * copy 3 and `y = k + m` moved down over m 2 (a copy and a value moved are integers as what they are of). And
+     * before the loop, where no local is a register's, `u = m + 1` is 5: m's 8 bytes read and the integer made of
+     * them, 1 added, the number made and stored. The checking builds hold each integer made of a number to that
+     * number, and note the stack around a step. */
+#ifdef PURE_STACK_TEST
+    static const unsigned statements[WN_STATEMENTS] = {116, 117, 1, 2, 1, 106, 10, 31, 46, 2, 3, 3, 2, 13};
+#else
+    static const unsigned statements[WN_STATEMENTS] = {59, 60, 1, 2, 1, 49, 10, 23, 46, 2, 3, 3, 2, 5};
+#endif
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    unsigned words[WN_STATEMENTS] = {0};
+    bool as_said = true;
+    for (int f = 0; made && f < WN_STATEMENTS; ++f) {
+        size_t bytes[2];
+        H one[1];
+        for (unsigned times = 1; times <= 5; times += 4) {
+            Spec lengths = spec;
+            lengths.no = whole_numbers_build(code, one, fns, f, times), lengths.h = one, lengths.nh = 1;
+            if (load_functions(lengths, fns, LEN(fns), &module_a) != PURE_OK || !module_a.jit) { fprintf(stderr, "emitted whole numbers: statement %d: %s\n", f, error); abort(); }
+            bytes[times > 1] = (size_t)((const unsigned char *)module_a.jit->sites - module_a.jit->memory);
+            pure_module_release(&module_a);
+        }
+        words[f] = (unsigned)((bytes[1] - bytes[0]) / 16);
+        as_said = as_said && (bytes[1] - bytes[0]) % 16 == 0 && words[f] == statements[f];
+    }
+    if (made && !as_said) {
+        fprintf(stderr, "emitted whole numbers: the statements are");
+        for (int f = 0; f < WN_STATEMENTS; ++f) fprintf(stderr, " %u", words[f]);
+        fprintf(stderr, " words of code a time\n");
+        abort();
+    }
+    /* And `s = s + k` eight times and nine times over, where k is read as a number more often than as a whole number
+     * (six times, whatever the statement): k is kept as a number, and one statement more is the sum alone, with no
+     * number made of an integer. */
+    if (made) {
+        size_t bytes[2];
+        H one[1];
+        for (unsigned times = 8; times <= 9; ++times) {
+            Spec lengths = spec;
+            lengths.no = whole_numbers_build(code, one, fns, 6, times), lengths.h = one, lengths.nh = 1;
+            if (load_functions(lengths, fns, LEN(fns), &module_a) != PURE_OK || !module_a.jit) { fprintf(stderr, "emitted whole numbers: statement 6, %u times: %s\n", times, error); abort(); }
+            bytes[times - 8] = (size_t)((const unsigned char *)module_a.jit->sites - module_a.jit->memory);
+            pure_module_release(&module_a);
+        }
+        if (bytes[1] - bytes[0] != 4 * WN_MORE) {
+            fprintf(stderr, "emitted whole numbers: `s = s + k` a ninth time is %zu words of code\n", (bytes[1] - bytes[0]) / 4);
+            abort();
+        }
+    }
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"emitted_whole_numbers\":{\"cases\":%u,\"events\":%u,\"faults\":%u,\"least\":%u,\"passed\":%u}}\n", (unsigned)CASES, plain, faults, least, passed);
 }
 
 int main(void) {
@@ -13610,6 +14579,7 @@ int main(void) {
     emitted_wholes();
     emitted_branches();
     emitted_calls();
+    emitted_whole_numbers();
     view_bodies();
     ranges();
     keyed();
