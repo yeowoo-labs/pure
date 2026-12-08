@@ -491,7 +491,9 @@ typedef struct {
      * leaves is a whole number under 2^53 in size and no -0 (of an INDEX_AT: the position of the index it leaves; of a
      * LOCAL_STORE: the number it takes; of a LOOP: its local in every round), and that what takes that value takes it
      * as such (an operation of whole numbers that is noted so itself, a position). And of a LOOP, which of the block's
-     * locals hold such numbers where it is come to (pure_whole_before: a bit a local, in the LOOP's `constant`). */
+     * locals hold such numbers where it is come to (pure_whole_before: a bit a local, in the LOOP's `constant`); and of
+     * an INDEX_AT whose position is such a number from 0 up, the most that position is (pure_index_most: in the
+     * INDEX_AT's `constant`). */
     uint8_t *known;
     int64_t *constant;
 #ifdef PURE_STACK_TEST

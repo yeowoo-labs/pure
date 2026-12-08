@@ -216,7 +216,7 @@ typedef int (*PureStepped)(Frame *, uint32_t pc);
 PureStepped pure_step_as(unsigned op);
 
 /* What the verifier notes of an instruction's value in m->known (module.h). */
-enum { NOTED_CONSTANT = 1, NOTED_WHOLE = 2, NOTED_TAKEN = 4, NOTED_BEFORE = 8 };
+enum { NOTED_CONSTANT = 1, NOTED_WHOLE = 2, NOTED_TAKEN = 4, NOTED_BEFORE = 8, NOTED_MOST = 16 };
 /* Whether the number of the instruction at pc is a whole number under 2^53 in size and no -0, as the verifier noted;
  * and whether, being one, it is taken as one: what makes code has it as an integer then, in an i64's register. */
 static inline bool pure_whole(const PureModule *m, uint32_t pc) { return m->known && m->known[pc] & NOTED_WHOLE; }
@@ -228,6 +228,9 @@ static inline bool pure_whole_taken(const PureModule *m, uint32_t pc) {
 static inline uint64_t pure_whole_before(const PureModule *m, uint32_t pc) {
     return m->known && m->known[pc] & NOTED_BEFORE ? (uint64_t)m->constant[pc] : 0;
 }
+/* The most the position of the INDEX_AT at pc is, where the verifier bounded it as a whole number from 0 up (-1: not
+ * bounded so). */
+static inline int64_t pure_index_most(const PureModule *m, uint32_t pc) { return m->known && m->known[pc] & NOTED_MOST ? m->constant[pc] : -1; }
 /* Whether the value the instruction at pc leaves is a constant the load knows, and which (its 8 bytes: a number's, a
  * bool's, an i64's): a CONST's is the instruction's own, another's what the verifier noted of it (m->known, m->constant:
  * module.h). */
@@ -323,6 +326,6 @@ PureBack pure_emit_return(Frame *, struct Call **top);
 void pure_emit_unwind(Frame *, struct Call **top);
 #ifdef PURE_STACK_TEST
 void pure_emit_noted(Frame *, uint32_t pc, uint32_t below);
-extern uint64_t pure_emit_steps, pure_emit_quiet, pure_whole_held; /* (pure_whole_held: the whole numbers noted that the executor's step held to their bounds) */
+extern uint64_t pure_emit_steps, pure_emit_quiet, pure_whole_held, pure_emit_held; /* (pure_whole_held: the whole numbers noted that the executor's step held to their bounds) */
 #endif
 #endif

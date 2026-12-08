@@ -772,6 +772,18 @@ def shapes():
         'BUFFER_GET_NUM_AT': spec('set', ('raw', '((const double *)cells)[at]', ('x', 'x'), (), BUFFER_READ), out='d'),
         'CELL_SET_AT': spec('store', ('raw', '((double *)p1)[at] = p3', ('x', 'x', 'x', 'd'), (),
                                       f'uint64_t at = (uint64_t)p2; if (__builtin_expect(at >= ((const PureList *)p0)->count, 0)) {{ lose2_{OTHER}(); return; }}')),
+        # a typed buffer held through a loop's block: its cells' address where the list is held as one (else 0), with bit
+        # 63 set where the list has kI0 items at least and clear where not (a user address's top byte is no part of
+        # where it points: the hardware leaves it out, as Linux sets the translation up for every process); the branch
+        # where that bit is set; and the checking builds' own: what is held is the list's cells still and the position
+        # is within its count, and one more use of cells held
+        'HOLD': spec('set', ('raw', '(i64)(cells ? ((uint64_t)cells & (UINT64_MAX >> 1)) | (uint64_t)(list->count >= (uint64_t)kI0) << 63 : 0)', ('x',), ('I',),
+                             'const PureList *list = (const PureList *)p0; const int64_t *cells = pure_buffer_cells(list);')),
+        'IF_COUNTED': spec('branch', ('raw', 'p0 < 0', ('x',))),
+        'HELD_SAME': spec('check', ('raw', 'p1 && (pure_buffer_cells((const PureList *)p0) != (const int64_t *)((uint64_t)p1 & (UINT64_MAX >> 1)) || (uint64_t)p2 >= ((const PureList *)p0)->count)',
+                                    ('x', 'x', 'x')), fault=STOP),
+        'COUNT_HELD': spec('store', ('raw', '*(uint64_t *)p0 += p1 != 0', ('x', 'x'))),
+        'COUNT_COUNTED': spec('store', ('raw', '*(uint64_t *)p0 += p1 < 0', ('x', 'x'))),
         'WHOLE_SAME': spec('check', ('raw', '(double)p0 != p1 || (!p0 && __builtin_signbit(p1))', ('x', 'd')), fault=STOP),
         'WHOLE_SAME_AT': spec('check', ('raw', '(double)p1 != ((const double *)p0)[kO0] || (!p1 && __builtin_signbit(((const double *)p0)[kO0]))', ('x', 'x'), ('O',)), fault=STOP),
         # a call written in where it is opens no frame: what the executor's call counts for one (enter_call's grows) is

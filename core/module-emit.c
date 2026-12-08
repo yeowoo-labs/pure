@@ -76,7 +76,7 @@ enum { FRAME_BYTES = 112, TOP_AT = 96 };
 static const uint16_t X_POOL = 0x7EFF, D_POOL = 0x00FF; /* x0-x7, x9-x14; d0-d7 */
 /* How many of them a loop's block may keep locals in: the values have the rest, and an instruction holds at most four of
  * a kind at once (the three registers a stencil of operations reads at most, and its result's). */
-enum { KEPT_X = 10, KEPT_D = 4 };
+enum { KEPT_X = 10, KEPT_D = 4, HELD = 2 }; /* (HELD: the typed buffers a block holds at most, each in one of KEPT_X) */
 
 enum { V_LOOP, V_EACH, V_ITERATE, V_BREAK, V_OPEN, V_CALL, V_RETURN, V_UNWIND, V_NOTED, VENEERS };
 
@@ -110,7 +110,26 @@ enum { IN_SLOT, IN_CONST, IN_X, IN_D, IN_OP, IN_HELD };
  * left: memory is where a local is read outside it), and each one's register. A value of the stack may be such a
  * local's as it is read there (Value.local: not 0): the register is the local's, not the value's, and which local it
  * is the register says (a body written in has locals of its own numbers, in registers no other local is in). */
-typedef struct { uint64_t all, d, set, whole; uint8_t reg[PURE_MODULE_LOCALS]; } Kept; /* (whole: the numbers kept as integers, in i64s' registers) */
+typedef struct { /* (whole: the numbers kept as integers, in i64s' registers) */
+    uint64_t all, d, set, whole;
+    uint8_t reg[PURE_MODULE_LOCALS];
+    /* And the typed buffers it holds (keep_locals), of a block whose own code makes no list shorter or another's (an
+     * item put where its column has room leaves the cells where they lie and the count larger): each one's list and
+     * the register its cells' address is in (0: the list is not held as a buffer), read where the locals are read,
+     * which is where the block is come to and after every step: a step may move a list's cells. Bit 63 of the address
+     * says the list has `needs` items at least, the most a position the verifier bounded is in the block and one more:
+     * no part of where the address points (the hardware leaves an address's top byte out, as Linux sets up every
+     * process: Documentation/arch/arm64/tagged-pointers.rst), so an item is read by it as it is, and an INDEX_AT of
+     * such a position goes over its check where the bit is set.
+     * An index that is an integer in its register still was made by an INDEX_AT of the block, and no list is shorter
+     * since: a step the code leaves the block for puts every value in its slot, a place two ways meet takes an index
+     * as a number, and the steps left to be written in such a block (an item's read or write, one put, a remainder)
+     * make no list shorter. So the list's item at it is read and written where the cells lie, with no question but
+     * whether cells are held. */
+    uint16_t list[HELD], needs[HELD];
+    uint8_t cells[HELD], lists;
+    uint32_t read; /* the label + 1 of its reading written once (read_again; 0: none asked for) */
+} Kept;
 /* What is known of a function for writing a call of it in where the call is (fits: 1 it may be; 2 it may not; 0 not
  * looked at yet). x, d: its locals, by the register each is in. once: those whose one store is among the function's
  * first instructions, which store its arguments: such a local is the register its argument is in. total: its
@@ -754,6 +773,46 @@ static void move_kept(Emit *e, uint32_t kept, uint64_t which, bool write) {
         place_with(e, write ? d ? ST_STORE_NUM_AT : whole ? ST_STORE_WHOLE_AT : ST_STORE_AT : d ? ST_LOAD_NUM_AT : whole ? ST_LOAD_WHOLE_AT : ST_LOAD_AT, registers, slot, 0);
         if (CHECKING && whole && !write) place_with(e, ST_WHOLE_SAME_AT, registers, slot, 0); /* (the test builds: the integer is the number that lies there) */
     }
+    for (unsigned i = 0; !write && i < e->kepts[kept - 1].lists; ++i) { /* and the lists it holds: read with the locals, where the block is entered and after each step */
+        uint8_t list[2] = {X_LISTS, X_TEMP}, cells[2] = {X_TEMP, e->kepts[kept - 1].cells[i]};
+        place_with(e, ST_LOAD_AT, list, e->kepts[kept - 1].list[i], 0);
+        place_with(e, ST_HOLD, cells, e->kepts[kept - 1].needs[i], 0);
+    }
+}
+
+/* A Kept's reading (all its locals, its lists) as code written once after the module's code, which a step left to be
+ * written calls where it comes back, of a block that holds lists (a list's reading is some ten words, and such a
+ * step is seldom run): its label. */
+static uint32_t read_again(Emit *e, uint32_t kept) {
+    if (!e->kepts[kept - 1].read) e->kepts[kept - 1].read = new_label(e) + 1;
+    return e->kepts[kept - 1].read - 1;
+}
+
+/* Which of the lists the block the emitter stands in holds (Kept) a list is, or -1. */
+static int held_list(const Emit *e, uint32_t list) {
+    for (unsigned i = 0; e->keeping && i < e->kepts[e->keeping - 1].lists; ++i)
+        if (e->kepts[e->keeping - 1].list[i] == list) return (int)i;
+    return -1;
+}
+
+/* Which of the held lists a list is for the item at the index a slot has: an index that is an integer in its register
+ * still, which an INDEX_AT of the block made (Kept; that it is an index, and of that list, is the verifier's); or -1. */
+static int held_at(const Emit *e, unsigned slot, uint32_t list) { return whole_in(&e->stack[slot]) ? held_list(e, list) : -1; }
+
+/* The test builds' check where the code uses a held list's cells (the address in `cells`) at a position: the cells are
+ * the list's still and the position is within its count, or the process stops; and the uses counted (pure_emit_held):
+ * those with cells held, or (counted: an INDEX_AT's) those that went over the check. */
+static void held_same(Emit *e, uint32_t list, unsigned cells, unsigned at, bool counted) {
+#ifdef PURE_STACK_TEST
+    uint8_t read[2] = {X_LISTS, (uint8_t)take(e, false)}, same[3] = {read[1], (uint8_t)cells, (uint8_t)at};
+    place_with(e, ST_LOAD_AT, read, list, 0);
+    place(e, ST_HELD_SAME, same, NULL, 0, 0);
+    set_bits(e, read[1], (int64_t)(uintptr_t)&pure_emit_held);
+    place(e, counted ? ST_COUNT_COUNTED : ST_COUNT_HELD, same, NULL, 0, 0);
+    e->used_x &= (uint16_t)~(1u << read[1]);
+#else
+    (void)e, (void)list, (void)cells, (void)at, (void)counted;
+#endif
 }
 
 /* Whether a local is kept in a register where the emitter stands, and which. */
@@ -937,8 +996,9 @@ static uint32_t keep_locals(Emit *e, uint32_t pc) {
     uint32_t end = pc + 1 + (loop->arg >> 16), fold = 0;
     uint16_t reads[PURE_MODULE_LOCALS] = {0}, taken[PURE_MODULE_LOCALS] = {0};
     uint64_t x = 0, d = 0, set = 0, no = 0, whole = ~UINT64_C(0);
-    unsigned calls = 0, own = loop->arg & 0xFF;
-    bool is_d;
+    unsigned calls = 0, own = loop->arg & 0xFF, lists = 0, uses[HELD] = {0};
+    Kept held = {.lists = 0};
+    bool is_d, moved = false;
     if (own >= PURE_MODULE_LOCALS) return 0;
     for (uint32_t at = pc + 1; at < end; ++at) {
         const PureOp *op = &m->code[at];
@@ -961,6 +1021,16 @@ static uint32_t keep_locals(Emit *e, uint32_t pc) {
             if (op->op == PURE_OP_LOCAL_STORE && !pure_whole(m, at)) whole &= ~(UINT64_C(1) << slot); /* (a local of another kind has no store noted so, and is in no LOOP's note) */
             break;
         case PURE_OP_LOAD: case PURE_OP_FIELD: calls += at >= fold && !simple(m->pushed[at], &is_d); break;
+        case PURE_OP_INDEX_AT: case PURE_OP_LIST_BIND: case PURE_OP_BUFFER_DROP: do { /* a whole position held to a typed buffer, of the first HELD lists so used: the item at it is read or written where the list's cells lie */
+            if (op->op != PURE_OP_INDEX_AT) { moved = true; break; } /* (a list another's or shorter by code of the block's own, by whichever of its names: nothing is held through such a block) */
+            const int64_t most = pure_index_most(m, at); /* (the most the position is, where the verifier bounded it from 0) */
+            unsigned i = 0;
+            while (i < lists && held.list[i] != op->arg) ++i;
+            if (i == HELD || op->arg > 4095 || op->arg >= m->states || !m->list_buffer[op->arg] || !pure_whole(m, at)) break;
+            if (i == lists) held.list[lists++] = (uint16_t)op->arg, held.needs[i] = 1;
+            if (most >= held.needs[i] && most < 4095) held.needs[i] = (uint16_t)(most + 1);
+            uses[i] += 3 + (most >= 0); /* (an item's use is some ten instructions less, a bounded position's check three; a step's reading of the cells again some ten more: below) */
+        } while (0); /* fall through - each of the three is counted as any other instruction is */
         default: calls += at >= fold && !owned[op->op]; break;
         }
     }
@@ -983,8 +1053,13 @@ static uint32_t keep_locals(Emit *e, uint32_t pc) {
     Kept *k = &e->kepts[e->kept_count];
     *k = (Kept){.d = d};
     /* The most read first, into the pool's registers from its end: of x's 14 at most KEPT_X, of d's 8 at most KEPT_D
-     * (the rest are the values'). */
+     * (the rest are the values'). Before them the lists the block holds (no LIST_BIND and no BUFFER_DROP in it: Kept),
+     * each where its uses save more than reading its cells again after each step costs. */
     unsigned left_x = KEPT_X, left_d = KEPT_D, next_x = 14, next_d = 7;
+    for (unsigned i = 0; !moved && i < lists; ++i) {
+        if (uses[i] <= 3 * calls) continue;
+        k->list[k->lists] = held.list[i], k->needs[k->lists] = held.needs[i], k->cells[k->lists++] = (uint8_t)next_x--, --left_x;
+    }
     for (uint64_t open = (x | d) & ~no; open;) {
         unsigned best = PURE_MODULE_LOCALS;
         for (uint64_t rest = open; rest; rest &= rest - 1) {
@@ -1000,7 +1075,7 @@ static uint32_t keep_locals(Emit *e, uint32_t pc) {
             k->reg[best] = (uint8_t)next_x--, --left_x;
         }
     }
-    if (!k->all) return 0;
+    if (!k->all && !k->lists) return 0;
     k->set = set & k->all, k->whole = whole & k->all;
     return (uint32_t)++e->kept_count;
 }
@@ -1236,7 +1311,8 @@ static void put_slows(Emit *e) {
         call(e, V_NOTED);
 #endif
         call_step(e, s->pc, s->live);
-        if (s->kept) move_kept(e, s->kept, e->kepts[s->kept - 1].all, false);
+        if (s->kept && e->kepts[s->kept - 1].lists) branch(e, BL, read_again(e, s->kept)); /* (with lists to read: a call of the block's one reading) */
+        else if (s->kept) move_kept(e, s->kept, e->kepts[s->kept - 1].all, false);
         for (unsigned slot = 0; slot + s->pops < s->height; ++slot) {
             const Value *v = &s->stack[slot];
             if ((v->where != IN_X && v->where != IN_D) || v->local) continue; /* (a local's register is read with the locals) */
@@ -1394,14 +1470,24 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         whole_now(e, &e->stack[e->height - 1], whole);
         return true;
     }
-    case PURE_OP_INDEX_AT: { /* a position held to its list: whole, and within its count; an index of that list from there */
+    case PURE_OP_INDEX_AT: { /* a position held to its list: whole, and within its count; an index of that list from there.
+                              * Of a list the block holds, a position the verifier bounded from 0 to under the count the
+                              * held address's bit says the list has is within it: the check is gone over where the bit is set. */
         if (arg > 4095 || !h) return false;
         bool whole = pure_whole(m, pc); /* (a whole number: held to the count as an integer, and not asked whether it is whole) */
+        const int held = held_list(e, arg);
+        const uint8_t cells = held < 0 ? 0 : e->kepts[e->keeping - 1].cells[held];
+        const bool under = held >= 0 && whole && pure_index_most(m, pc) >= 0 && pure_index_most(m, pc) < e->kepts[e->keeping - 1].needs[held];
+        /* And where the item's read is the next instruction and no other way's, the check is left to the read's code: one branch for the two. */
+        const bool next = under && !e->joins[pc + 1] && m->code[pc + 1].op == PURE_OP_BUFFER_GET; /* (a read that takes this index is of this list: the verifier's) */
         uint8_t list[2] = {X_LISTS, X_TEMP}, registers[2] = {X_TEMP, (uint8_t)(whole ? in_whole(e, h - 1) : in_register(e, h - 1, true))}; /* (the position first: x15 is the list's from here) */
-        place_with(e, ST_LOAD_AT, list, arg, pc);
-        place(e, whole ? ST_INDEX_WHOLE : ST_INDEX_AT, registers, NULL, 0, pc);
+        const uint32_t over = under ? new_label(e) : 0;
+        if (under && !next) place(e, ST_IF_COUNTED, &cells, NULL, over, pc);
+        if (!next) place_with(e, ST_LOAD_AT, list, arg, pc), place(e, whole ? ST_INDEX_WHOLE : ST_INDEX_AT, registers, NULL, 0, pc);
+        if (under && !next) bind(e, over), held_same(e, arg, cells, registers[1], true);
         release(e);
         e->stack[h - 1].kind = STACK_INDEX, e->stack[h - 1].owner = (uint16_t)arg;
+        e->stack[h - 1].op = next; /* (an index's op: its check is the next instruction's to make) */
         return true;
     }
     case PURE_OP_BUFFER_GET: { /* a typed buffer's item at a position, where it lies; the step where the list is not held as one */
@@ -1410,12 +1496,26 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         ripen_all(e);
         unsigned to;
         bool at = whole_in(&e->stack[h - 1]); /* (the position an integer) */
+        const int held = held_at(e, h - 1, list_of(arg));
         uint8_t registers[3] = {X_TEMP, (uint8_t)in_register(e, h - 1, !at), 0};
         registers[2] = (uint8_t)result_in(e, pc, number, 1, NULL, NULL, 0, &to); /* (its position is an index's: no local is that and the result's) */
         uint32_t back = new_label(e), slow = slow_step(e, pc, below, 1, true, number, registers[2], back);
         uint8_t list[2] = {X_LISTS, X_TEMP};
-        place_with(e, ST_LOAD_AT, list, list_of(arg), pc);
-        place(e, number ? at ? ST_BUFFER_GET_NUM_AT : ST_BUFFER_GET_NUM : at ? ST_BUFFER_GET_AT : ST_BUFFER_GET, registers, NULL, slow, pc);
+        if (held >= 0) { /* of a list the block holds, at a position made within its count in the block: read where the cells held lie (none held: the step, as where the list is not held as a buffer) */
+            const bool check = e->stack[h - 1].op; /* (the position's check left to here: gone over where the held address says the list has the items; its fault is the INDEX_AT's) */
+            const uint32_t read = new_label(e);
+            uint8_t position[2] = {X_TEMP, registers[1]};
+            registers[0] = e->kepts[e->keeping - 1].cells[held];
+            if (check) place(e, ST_IF_COUNTED, registers, NULL, read, pc), place_with(e, ST_LOAD_AT, list, list_of(arg), pc - 1), place(e, ST_INDEX_WHOLE, position, NULL, 0, pc - 1);
+            place(e, ST_LIST_NONE, registers, NULL, slow, pc);
+            bind(e, read);
+            if (check) held_same(e, list_of(arg), registers[0], registers[1], true);
+            held_same(e, list_of(arg), registers[0], registers[1], false);
+            place(e, number ? ST_LOAD_NUM : ST_LOAD, registers, NULL, 0, pc);
+        } else {
+            place_with(e, ST_LOAD_AT, list, list_of(arg), pc);
+            place(e, number ? at ? ST_BUFFER_GET_NUM_AT : ST_BUFFER_GET_NUM : at ? ST_BUFFER_GET_AT : ST_BUFFER_GET, registers, NULL, slow, pc);
+        }
         bind(e, back);
         release(e);
         e->height = h - 1; /* (the position off; the result's register is taken already) */
@@ -1429,8 +1529,23 @@ static bool emit_own(Emit *e, uint32_t pc, uint32_t below) {
         Value *value = &e->stack[h - 1];
         as_numbers(e, 1);
         bool number = value->where == IN_D, at = whole_in(&e->stack[h - 2]);
+        const int held = held_at(e, h - 2, list_of(arg));
         uint8_t position = (uint8_t)in_register(e, h - 2, !at), bits = (uint8_t)in_register(e, h - 1, number);
-        uint8_t list[2] = {X_LISTS, X_TEMP}, cells[2] = {X_TEMP, (uint8_t)take(e, false)}, moved[2] = {bits, 0};
+        uint8_t list[2] = {X_LISTS, X_TEMP};
+        if (held >= 0) { /* as a get's: written where the cells held lie, from the register the 8 bytes are in; the list's version moved on */
+            uint8_t there[3] = {e->kepts[e->keeping - 1].cells[held], position, bits};
+            uint32_t back = new_label(e), slow = slow_step(e, pc, below, 2, false, false, 0, back);
+            place(e, ST_LIST_NONE, there, NULL, slow, pc);
+            held_same(e, list_of(arg), there[0], position, false);
+            place(e, number ? ST_STORE_NUM : ST_STORE, there, NULL, 0, pc);
+            place_with(e, ST_LOAD_AT, list, list_of(arg), pc);
+            place(e, ST_LIST_CHANGED, &list[1], NULL, 0, pc);
+            bind(e, back);
+            release(e);
+            pop(e, 2);
+            return true;
+        }
+        uint8_t cells[2] = {X_TEMP, (uint8_t)take(e, false)}, moved[2] = {bits, 0};
         if (!number) moved[1] = (uint8_t)take(e, true); /* (the 8 bytes are stored from a number's register) */
         uint32_t back = new_label(e), slow = slow_step(e, pc, below, 2, false, false, 0, back); /* (after the registers taken, as an append's) */
         if (!number) place(e, ST_BITS_NUM, moved, NULL, 0, pc);
@@ -2247,6 +2362,7 @@ static void emit_block(Emit *e, PureBlock block, unsigned how, uint32_t rise, ui
                 e->keeping = loop->kept, e->kept_end = ends;
                 for (unsigned slot = 0; slot < PURE_MODULE_LOCALS; ++slot)
                     if (k->all >> slot & 1) *(k->d >> slot & 1 ? &e->lent_d : &e->lent_x) |= (uint16_t)(1u << k->reg[slot]);
+                for (unsigned i = 0; i < k->lists; ++i) e->lent_x |= (uint16_t)(1u << k->cells[i]);
                 move_kept(e, loop->kept, k->all, false);
             }
             bind(e, loop->body);
@@ -2521,6 +2637,12 @@ struct PureJit *pure_emit_make(const PureModule *m) {
         if (CHECKING) { /* (the test builds: where a hold of theirs on the code fails, the process stops) */
             bind(e, e->stop);
             put(e, 0xD4200000 | 0x5E7 << 5); /* brk */
+        }
+        for (size_t k = 0; k < e->kept_count; ++k) { /* the readings asked for (read_again) */
+            if (!e->kepts[k].read) continue;
+            bind(e, e->kepts[k].read - 1);
+            move_kept(e, (uint32_t)k + 1, e->kepts[k].all, false);
+            put(e, 0xD65F03C0); /* ret */
         }
         /* The runtime's functions, each through its address here: the code may lie anywhere from them. */
         for (unsigned v = 0; v < VENEERS + PURE_OP_STEPS; ++v) { /* (the helpers, then the step of each kind of instruction called for) */

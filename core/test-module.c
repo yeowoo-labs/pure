@@ -14463,10 +14463,14 @@ static void emitted_whole_numbers(void) {
      * times its words longer; k is the loop's number and m a local the block does not store, each kept as its integer,
      * y one every store leaves whole, s a number. `y = k + m` and `y = m - k` are a word, the integers' sum and
      * difference made in y's register with no test (the bounds say it is whole and under 2^53); `y = k * 3` is two, the
-     * constant and the product. `s = s + xs[k]` is 59, of which 22 run where the list is held as a buffer: the
-     * position held to the count 4 (no test that it is whole, and no integer made of it), the buffer's read 12, the
-     * sum with its test that it is finite 6; the rest lies out of the way, the read's step and three faults' exits.
-     * With `k + 1` for k a word more. `xs[k] = 2.5` is 49. `s = s + k` is 10: the number made of the integer (a word),
+     * constant and the product. `s = s + xs[k]` is 41, of which 13 lie where they run, the list's cells held through the
+     * block (its own code makes no list shorter or another's: the cells' address is a register's, read where the
+     * block is come to and after each step): the position 5 (a branch over its check where the held address says the list has the
+     * nine items the loop's bounds ask, and the check, 4: no test that it is whole, and no integer made of it), the
+     * read 2 (the branch where no cells are held, the load), the sum with its test that it is finite 6; the rest
+     * lies out of the way, the read's step and two faults' exits. With `k + 1` for k a word more. `xs[k] = 2.5` is 34,
+     * of which 12 lie where they run: the position 5, the constant, the branch, the store, and the list's version
+     * moved on, 4. `s = s + k` is 10: the number made of the integer (a word),
      * the sum with its test 6, its exit 3; so a local read as a number more often than as a whole number is kept as a
      * number. `y = min(k, m)` is 23: the two numbers made, a number's least, and the integer made of that for y (the
      * least of two integers is not built). `s = s + num(h[k + 1])` is 46. `y = len(h) - k` is 2, the length as it lies
@@ -14476,9 +14480,9 @@ static void emitted_whole_numbers(void) {
      * them, 1 added, the number made and stored. The checking builds hold each integer made of a number to that
      * number, and note the stack around a step. */
 #ifdef PURE_STACK_TEST
-    static const unsigned statements[WN_STATEMENTS] = {116, 117, 1, 2, 1, 106, 10, 31, 46, 2, 3, 3, 2, 13};
+    static const unsigned statements[WN_STATEMENTS] = {122, 123, 1, 2, 1, 115, 10, 31, 46, 2, 3, 3, 2, 13};
 #else
-    static const unsigned statements[WN_STATEMENTS] = {59, 60, 1, 2, 1, 49, 10, 23, 46, 2, 3, 3, 2, 5};
+    static const unsigned statements[WN_STATEMENTS] = {41, 42, 1, 2, 1, 34, 10, 23, 46, 2, 3, 3, 2, 5};
 #endif
     setenv("PURE_EMIT", "1", 1);
     unsetenv("PURE_JIT");
@@ -14527,6 +14531,465 @@ static void emitted_whole_numbers(void) {
     else unsetenv("PURE_JIT");
     free(emit), free(jit);
     printf("{\"emitted_whole_numbers\":{\"cases\":%u,\"events\":%u,\"faults\":%u,\"least\":%u,\"passed\":%u}}\n", (unsigned)CASES, plain, faults, least, passed);
+}
+
+/* ---- A typed buffer's cells held through a loop's block (the emitter's Kept: its lists). Each handler fills four
+ * lists from the message's bytes (xs: each byte as a number; ys: three times each as an i64; bs: whether each is
+ * under 100; zs: each and a half), then reads and writes them in loops, on the emitted code and on the executor
+ * alone: the same result, fault and its place, work, growth, what is spent, the states and how far each list's
+ * version moved, and the answer C computes; under no budget, under every work budget, and with the lists not held as
+ * buffers (unpinned by hand: every item is then the step's). What the handlers are for:
+ *   0  positions a loop's constant bounds give, of a list with as many items, more, and fewer (the fault is the
+ *      INDEX_AT's, at the round whose position the list does not have)
+ *   1  two lists in one block, one of i64s, read and written; 2 three lists, of which the block holds the first two
+ *   3  a list of bools, read for a branch and written; 4 positions to the list's count, which nothing bounds below it
+ *   5  steps in the block between the uses (a number's text made and read again); 6 a remainder of two numbers, whose
+ *      step is left to be written where they are not whole, and its fault by 0
+ *   7  a block that takes the list's last item off between a position and its use; 9 one that binds another list to
+ *      the name it reads by: in neither is anything held; 8 a block that puts an item each round and reads and writes
+ *      another: held, the cells read again where an item's step moved them
+ *   10 a block with more steps than its one item saves; 11 positions past the list's end that a condition keeps
+ *      from use: no fault, whatever the list has; 12 a position bounded from below 0
+ *   13 a function written in where it is called, between a position and its use
+ *   14 positions to 4094, the most a block may ask a list to have, and in the same block to 4095, which it does not
+ *      ask: the list has 4,095 items where the message has none, and the last position's check is not gone over
+ *   15 a position the verifier does not know whole; 16 one item and two steps, 17 one item, bounded from below 0, and
+ *      one step: less saved than the steps' reading of the cells again costs; 18 a list that is no typed buffer: in
+ *      none of the four is anything held
+ *   19 a read two ways come to, each with a position of its own: neither position's check is the read's to make
+ *   20 a block that keeps no local in a register and holds a list; 21 thirteen i64s on the stack at once in a block
+ *      that holds a list: more than the registers left to values (the cells' register is no value's: the last of
+ *      the thirteen are no zeros, so that one lying in that register is taken for an address, not for "no cells")
+ *   22 two lists of different counts in one block, the first read and written, with fewer items than the block asks:
+ *      its positions are held to its count, the other's go over their checks
+ *   23 an index made before an item is put and one made before a remainder is taken, each used after: an index that
+ *      is an integer in its register through code of the block's own, and through a step left to be written (the
+ *      item's where its column has no room, the remainder's where its pair is not whole), which reads the cells again
+ * The first handler has a loop of no round before the rest, which holds a list and has a step left to be written: the
+ * module's first block with a reading of its own, which is no other block's.
+ * The checking builds count the uses of cells held and the checks gone over (pure_emit_held): each event's count is
+ * held to what C says the handler makes of the message, and is none where the lists are not held as buffers. And each
+ * handler's code is counted in words, alone in a module: which lists a block holds, and what it places for them, is
+ * another count. */
+enum { HD_N, HD_X, HD_I, HD_J, HD_XS, HD_YS, HD_BS, HD_ZS, HD_R, HD_WS, HD_STATES = 4, HD_CASES = 24, HD_P = 0, HD_Q, HD_FLAG, HD_D, HD_MOST = 300, HD_MORE = 4095 };
+enum { HD_NOTED = 48, HD_NOTED_SUM = 50339971 };
+#define HD_ANY UINT64_MAX /* (a count C does not say: it is as the list's column had room) */ /* the INDEX_ATs whose position the verifier bounded from 0, and their mosts added up */
+static unsigned held_build(O *code, H *handlers, FN *fns) {
+    enum { N = HD_N, X = HD_X, IV = HD_I, XS_ = HD_XS, YS_ = HD_YS, BS_ = HD_BS, ZS_ = HD_ZS, R_ = HD_R, WS_ = HD_WS };
+    unsigned count = 0, depth = 0, opened[4], nifs = 0, ifs[4], k = 0;
+#define P(...) (code[count++] = (O){__VA_ARGS__})
+#define K(v) P(C, 0, (v))
+#define NL(slot) P(PURE_OP_LOCAL_LOAD, (slot), 0)
+#define NS(slot) P(PURE_OP_LOCAL_STORE, (slot), 0)
+#define OP(name) P(PURE_OP_##name, 0, 0)
+#define LOOP(slot) (opened[depth++] = count, P(PURE_OP_LOOP, (slot), 0))
+#define CLOSE() (--depth, code[opened[depth]].arg |= (count - opened[depth] - 1) << 16)
+#define IF() (ifs[nifs++] = count, P(JZ, 0, 0))
+#define ENDIF() (--nifs, code[ifs[nifs]].arg = count)
+#define CNT(list) P(LC, (list), 0)
+#define AT(list) P(XAT, (list), 0)
+#define GET(list) P(IG, ITEM((list), 0), 0)
+#define SET(list) P(IS, ITEM((list), 0), 0)
+#define BYTES() P(HLD, 0, 0)
+#define BYTE() (BYTES(), NL(0), P(BAT, 0, 0))
+#define SUM(...) (NL(1), __VA_ARGS__, OP(ADD), NS(1)) /* s = s + ... */
+#define OVER(from, to) (K(0), NS(1), K(from), K(to), LOOP(2)) /* s = 0; for k in from .. to */
+#define DONE() (CLOSE(), NL(1), P(ST, N, 0)) /* n = s */
+#define TEXTED() (NL(2), P(NTX, 0, 0), OP(NUM_PARSE)) /* number(text(k)) */
+    /* inc(v): v + 1 (of scalars: its body is written in where its call stands) */
+    fns[0] = (FN){count, 0, 1, 1, {0}, {0}};
+    NS(0), NL(0), K(1), OP(ADD), P(RET, 0, 0);
+    fns[0].length = count;
+    /* h = m.data; for k in 0 .. len(h) { xs.append(num(h[k])); ys.append(h[k] * 3); bs.append(h[k] < 100); zs.append(num(h[k]) + 0.5) } */
+#define CASE() (k ? (void)(handlers[k - 1].length = count - handlers[k - 1].start) : (void)0, handlers[k].event = 2 * k + 1, handlers[k++].start = count, \
+                (k == 1 ? (void)(K(0), K(0), LOOP(3), NL(3), AT(XS_), GET(XS_), NS(4), CLOSE()) : (void)0), /* (for j in 0 .. 0 { t = xs[j] }) */ \
+                P(FIELD, HD_D, 0), P(HST, 0, 0), K(0), BYTES(), P(LEN_, 0, 0), LOOP(0), BYTE(), P(NFROM, 0, 0), P(LA, XS_, 0), \
+                BYTE(), (code[count++] = IC(3)), P(IMUL, 0, 0), P(LA, YS_, 0), BYTE(), (code[count++] = IC(100)), P(ICMP, PURE_LESS, 0), P(LA, BS_, 0), \
+                BYTE(), P(NFROM, 0, 0), K(0.5), OP(ADD), P(LA, ZS_, 0), CLOSE())
+    /* 0 for k in 0 .. 8 { s = s + xs[k] } */
+    CASE(), OVER(0, 8), SUM(NL(2), AT(XS_), GET(XS_)), DONE();
+    /* 1 for k in 0 .. 6 { s = s + xs[k] * num(ys[k]); ys[k] = ys[k] + i64(k) }; i = ys[5] */
+    CASE(), OVER(0, 6), SUM(NL(2), AT(XS_), GET(XS_), NL(2), AT(YS_), GET(YS_), P(NFROM, 0, 0), OP(MUL));
+    NL(2), AT(YS_), NL(2), AT(YS_), GET(YS_), NL(2), P(IFROM, 0, 0), P(IADD, 0, 0), SET(YS_), DONE(), K(5), AT(YS_), GET(YS_), P(ST, IV, 0);
+    /* 2 for k in 0 .. 4 { zs[k] = xs[k] + num(ys[k]) }; for k in 0 .. 4 { s = s + zs[k] } */
+    CASE(), K(0), K(4), LOOP(2), NL(2), AT(ZS_), NL(2), AT(XS_), GET(XS_), NL(2), AT(YS_), GET(YS_), P(NFROM, 0, 0), OP(ADD), SET(ZS_), CLOSE();
+    OVER(0, 4), SUM(NL(2), AT(ZS_), GET(ZS_)), DONE();
+    /* 3 for k in 0 .. 5 { if bs[k] { s = s + 1 }; bs[k] = not bs[k] }; for k in 0 .. 5 { if bs[k] { s = s + 10 } } */
+    CASE(), OVER(0, 5), NL(2), AT(BS_), GET(BS_), IF(), SUM(K(1)), ENDIF(), NL(2), AT(BS_), NL(2), AT(BS_), GET(BS_), OP(NOT), SET(BS_), CLOSE();
+    K(0), K(5), LOOP(2), NL(2), AT(BS_), GET(BS_), IF(), SUM(K(10)), ENDIF(), DONE();
+    /* 4 for k in 0 .. count(xs) { xs[k] = xs[k] * 2 + k }; for k in 0 .. count(xs) { s = s + xs[k] }; x = count(xs) */
+    CASE(), K(0), CNT(XS_), LOOP(2), NL(2), AT(XS_), NL(2), AT(XS_), GET(XS_), K(2), OP(MUL), NL(2), OP(ADD), SET(XS_), CLOSE();
+    K(0), NS(1), K(0), CNT(XS_), LOOP(2), SUM(NL(2), AT(XS_), GET(XS_)), DONE(), CNT(XS_), P(ST, X, 0);
+    /* 5 for k in 0 .. 5 { s = s + xs[k]; s = s + number(text(k)); s = s + xs[k] } */
+    CASE(), OVER(0, 5), SUM(NL(2), AT(XS_), GET(XS_)), SUM(TEXTED()), SUM(NL(2), AT(XS_), GET(XS_)), DONE();
+    /* 6 for k in 0 .. 5 { s = s + p mod q + xs[k] } */
+    CASE(), OVER(0, 5), SUM(P(FIELD, HD_P, 0), P(FIELD, HD_Q, 0), OP(MOD)), SUM(NL(2), AT(XS_), GET(XS_)), DONE();
+    /* 7 for k in 0 .. 3 { s = s + (the item at xs's last position, read after xs lost its last item) } */
+    CASE(), OVER(0, 3), NL(1), CNT(XS_), K(1), OP(SUB), AT(XS_), P(XE, XS_, 0), P(LR, XS_, 0), GET(XS_), OP(ADD), NS(1), DONE();
+    /* 8 for k in 0 .. 40 { xs.append(1); xs[0] = xs[0] + 1; s = s + xs[0] }; x = xs[0] */
+    CASE(), OVER(0, 40), K(1), P(LA, XS_, 0), K(0), AT(XS_), K(0), AT(XS_), GET(XS_), K(1), OP(ADD), SET(XS_), SUM(K(0), AT(XS_), GET(XS_)), DONE();
+    K(0), AT(XS_), GET(XS_), P(ST, X, 0);
+    /* 9 r = zs; for k in 0 .. 3 { r = xs; s = s + r[k] } */
+    CASE(), P(LV, ZS_, 0), P(BIND, R_, 0), OVER(0, 3), P(LV, XS_, 0), P(BIND, R_, 0), SUM(NL(2), AT(R_), GET(R_)), DONE();
+    /* 10 for k in 0 .. 3 { s = s + xs[k] + number(text(k)) + number(text(k)) } */
+    CASE(), OVER(0, 3), SUM(NL(2), AT(XS_), GET(XS_)), SUM(TEXTED()), SUM(TEXTED()), DONE();
+    /* 11 for k in 0 .. 12 { if k < count(xs) { s = s + xs[k] } } */
+    CASE(), OVER(0, 12), NL(2), CNT(XS_), OP(LT), IF(), SUM(NL(2), AT(XS_), GET(XS_)), ENDIF(), DONE();
+    /* 12 for k in -1 .. 4 { s = s + xs[k] } */
+    CASE(), OVER(-1, 4), SUM(NL(2), AT(XS_), GET(XS_)), DONE();
+    /* 13 for k in 0 .. 5 { s = s + inc(xs[k]); xs[k] = inc(xs[k]) } */
+    CASE(), OVER(0, 5), SUM(NL(2), AT(XS_), GET(XS_), P(CALL, 0, 0)), NL(2), AT(XS_), NL(2), AT(XS_), GET(XS_), P(CALL, 0, 0), SET(XS_), DONE();
+    /* 14 for k in 0 .. 4095 { xs.append(k) }; for k in 4090 .. 4095 { s = s + xs[k]; s = s + xs[k + 1] } */
+    CASE(), K(0), K(HD_MORE), LOOP(2), NL(2), P(LA, XS_, 0), CLOSE();
+    OVER(HD_MORE - 5, HD_MORE), SUM(NL(2), AT(XS_), GET(XS_)), SUM(NL(2), K(1), OP(ADD), AT(XS_), GET(XS_)), DONE();
+    /* 15 for k in 0 .. 8 { s = s + xs[k + (p - p)] } */
+    CASE(), OVER(0, 8), SUM(NL(2), P(FIELD, HD_P, 0), P(FIELD, HD_P, 0), OP(SUB), OP(ADD), AT(XS_), GET(XS_)), DONE();
+    /* 16 for k in 0 .. 3 { s = s + xs[k]; s = s + number(text(k)) } */
+    CASE(), OVER(0, 3), SUM(NL(2), AT(XS_), GET(XS_)), SUM(TEXTED()), DONE();
+    /* 17 for k in 0 .. 3 { s = s + xs[count(xs) - 1 - k]; s = s + (xs's last item) } */
+    CASE(), OVER(0, 3), SUM(CNT(XS_), K(1), OP(SUB), NL(2), OP(SUB), AT(XS_), GET(XS_)), SUM(P(XE, XS_, 0), GET(XS_)), DONE();
+    /* 18 if count(ws) < 2 { ws.append(1); ws.append(2) }; for k in 0 .. 2 { s = s + (the position of ws's item k) }: ws is a state's list */
+    CASE(), CNT(WS_), K(2), OP(LT), IF(), K(1), P(LA, WS_, 0), K(2), P(LA, WS_, 0), ENDIF(), OVER(0, 2), SUM(NL(2), AT(WS_), P(XN, WS_, 0)), DONE();
+    /* 19 for k in 0 .. 8 { s = s + xs[flag ? k : k + 4] }: the position made on each way, the read where they meet */
+    CASE(), OVER(0, 8), NL(1), P(FIELD, HD_FLAG, 0), IF(), NL(2), AT(XS_), P(JMP, 0, 0), code[ifs[nifs - 1]].arg = count, ifs[nifs - 1] = count - 1;
+    NL(2), K(4), OP(ADD), AT(XS_), ENDIF(), GET(XS_), OP(ADD), NS(1), DONE();
+    /* 20 for k in 0 .. 3 { xs[0] = xs[0] + (the position of xs's last item) }; n = xs[0] */
+    CASE(), K(0), K(3), LOOP(2), K(0), AT(XS_), K(0), AT(XS_), GET(XS_), P(XE, XS_, 0), P(XN, XS_, 0), OP(ADD), SET(XS_), CLOSE();
+    K(0), AT(XS_), GET(XS_), P(ST, N, 0);
+    /* 21 a = i; for k in 0 .. 2 { s = s + num(a / 13 + a / 12 + ... + a / 1) + xs[k] } */
+    CASE(), P(L, HD_I, 0), P(PURE_OP_LOCAL_STORE, I64_LOCAL(3), 0), OVER(0, 2), NL(1);
+    for (int j = 13; j >= 1; --j) P(PURE_OP_LOCAL_LOAD, I64_LOCAL(3), 0), (code[count++] = IC(j)), P(IDIV, 0, 0);
+    for (int j = 1; j < 13; ++j) P(IADD, 0, 0);
+    P(NFROM, 0, 0), OP(ADD), NL(2), AT(XS_), GET(XS_), OP(ADD), NS(1), DONE();
+    /* 22 zs less its last two items; for k in 0 .. 4 { zs[k] = zs[k] + xs[k] }; for k in 0 .. 4 { s = s + zs[k] } */
+    CASE(), P(XE, ZS_, 0), P(LR, ZS_, 0), P(XE, ZS_, 0), P(LR, ZS_, 0);
+    K(0), K(4), LOOP(2), NL(2), AT(ZS_), NL(2), AT(ZS_), GET(ZS_), NL(2), AT(XS_), GET(XS_), OP(ADD), SET(ZS_), CLOSE();
+    OVER(0, 4), SUM(NL(2), AT(ZS_), GET(ZS_)), DONE();
+    /* 23 for k in 0 .. 3 { s = s + (xs[k], its index made before xs.append(k)); xs[k] = p mod q (its index made before the remainder) }; x = xs[0] */
+    CASE(), OVER(0, 3), NL(1), NL(2), AT(XS_), NL(2), P(LA, XS_, 0), GET(XS_), OP(ADD), NS(1);
+    NL(2), AT(XS_), P(FIELD, HD_P, 0), P(FIELD, HD_Q, 0), OP(MOD), SET(XS_), DONE(), K(0), AT(XS_), GET(XS_), P(ST, X, 0);
+    handlers[k - 1].length = count - handlers[k - 1].start;
+    if (k != HD_CASES || depth || nifs) abort();
+#undef CASE
+#undef TEXTED
+#undef DONE
+#undef OVER
+#undef SUM
+#undef BYTE
+#undef BYTES
+#undef SET
+#undef GET
+#undef AT
+#undef CNT
+#undef ENDIF
+#undef IF
+#undef CLOSE
+#undef LOOP
+#undef OP
+#undef NS
+#undef NL
+#undef K
+#undef P
+    return count;
+}
+
+/* What C makes of a handler and a message: the fault, or none and n, x and i (an event that faults leaves them as
+ * they were); *uses: the uses of cells held and the checks gone over that the checking builds count where the lists
+ * are held as buffers. */
+typedef struct { double n, x; int64_t i; } HeldStates;
+static PureFault held_wanted(unsigned k, double p, double q, bool flag, const unsigned char *d, size_t length, HeldStates *w, uint64_t *uses) {
+    static double xs[HD_MOST + 1 + HD_MORE + 40], zs[HD_MOST + 1];
+    int64_t ys[HD_MOST + 1];
+    bool bs[HD_MOST + 1];
+    size_t c = length;
+    double s = 0;
+    if (length > HD_MOST) abort();
+    for (size_t at = 0; at < length; ++at) xs[at] = d[at], ys[at] = (int64_t)d[at] * 3, bs[at] = d[at] < 100, zs[at] = (double)d[at] + 0.5;
+    *uses = 0;
+#define SHORT(rounds, each) do { if (c < (rounds)) { *uses = (each) * (uint64_t)c; return PURE_FAULT_NOT_FOUND; } } while (0) /* (the rounds before the one whose position the list does not have) */
+    switch (k) {
+    case 0:
+        SHORT(8, 1);
+        for (size_t at = 0; at < 8; ++at) s = s + xs[at];
+        *uses = 16;
+        break;
+    case 1:
+        SHORT(6, 4);
+        for (size_t at = 0; at < 6; ++at) s = s + xs[at] * (double)ys[at], ys[at] += (int64_t)at;
+        w->i = ys[5], *uses = 48;
+        break;
+    case 2:
+        SHORT(4, 2);
+        for (size_t at = 0; at < 4; ++at) zs[at] = xs[at] + (double)ys[at];
+        for (size_t at = 0; at < 4; ++at) s = s + zs[at];
+        *uses = 24;
+        break;
+    case 3:
+        SHORT(5, 3);
+        for (size_t at = 0; at < 5; ++at) s = bs[at] ? s + 1 : s, bs[at] = !bs[at];
+        for (size_t at = 0; at < 5; ++at) s = bs[at] ? s + 10 : s;
+        *uses = 40;
+        break;
+    case 4:
+        for (size_t at = 0; at < c; ++at) xs[at] = xs[at] * 2 + (double)at;
+        for (size_t at = 0; at < c; ++at) s = s + xs[at];
+        w->x = (double)c, *uses = 3 * (uint64_t)c;
+        break;
+    case 5:
+        SHORT(5, 2);
+        for (size_t at = 0; at < 5; ++at) s = s + xs[at], s = s + (double)at, s = s + xs[at];
+        *uses = 20;
+        break;
+    case 6:
+        if (q == 0) return PURE_FAULT_DIVIDE;
+        SHORT(5, 1);
+        for (size_t at = 0; at < 5; ++at) s = s + pure_number_modulo(p, q), s = s + xs[at];
+        *uses = 10;
+        break;
+    case 7: return PURE_FAULT_NOT_FOUND; /* (the position is the list's last no more, or the list has none) */
+    case 8:
+        *uses = c ? 240 : HD_ANY; /* (of an empty list the first rounds' positions are held to the count: until a step, which the column's room says) */
+        for (size_t at = 0; at < 40; ++at) xs[c++] = 1, xs[0] = xs[0] + 1, s = s + xs[0];
+        w->x = xs[0];
+        break;
+    case 9:
+        SHORT(3, 0);
+        for (size_t at = 0; at < 3; ++at) s = s + xs[at];
+        break;
+    case 10:
+        SHORT(3, 0);
+        for (size_t at = 0; at < 3; ++at) s = s + xs[at], s = s + (double)at, s = s + (double)at;
+        break;
+    case 11:
+        for (size_t at = 0; at < 12 && at < c; ++at) s = s + xs[at];
+        *uses = c < 12 ? (uint64_t)c : 24;
+        break;
+    case 12: return PURE_FAULT_NOT_FOUND; /* (its first position is -1) */
+    case 13:
+        SHORT(5, 3);
+        for (size_t at = 0; at < 5; ++at) s = s + (xs[at] + 1), xs[at] = xs[at] + 1;
+        *uses = 30;
+        break;
+    case 15:
+        SHORT(8, 0);
+        for (size_t at = 0; at < 8; ++at) s = s + xs[at];
+        break;
+    case 16:
+        SHORT(3, 0);
+        for (size_t at = 0; at < 3; ++at) s = s + xs[at], s = s + (double)at;
+        break;
+    case 17:
+        SHORT(3, 0);
+        for (size_t at = 0; at < 3; ++at) s = s + xs[c - 1 - at], s = s + xs[c - 1];
+        break;
+    case 18: s = 1; break;
+    case 19:
+        if (c < (flag ? 8u : 12u)) return PURE_FAULT_NOT_FOUND;
+        for (size_t at = 0; at < 8; ++at) s = s + xs[flag ? at : at + 4];
+        *uses = c >= 12 ? 8 : 0; /* (the read's index is a number again where the ways meet: the step's or the stencil's, by no cells held) */
+        break;
+    case 20:
+        SHORT(1, 0);
+        for (size_t at = 0; at < 3; ++at) xs[0] = xs[0] + (double)(c - 1);
+        s = xs[0], *uses = 9; /* (a round's write is the stencil's own: its index was in its slot around the two steps) */
+        break;
+    case 21:
+        SHORT(2, 1);
+        for (size_t at = 0; at < 2; ++at) s = s + 8, s = s + xs[at]; /* (nine quotients of 0, then 4 / 4 + 4 / 3 + 4 / 2 + 4 / 1) */
+        *uses = 4;
+        break;
+    case 22:
+        if (c < 2) return PURE_FAULT_NOT_FOUND;
+        if (c < 6) { *uses = (uint64_t)(c - 2) * (c >= 4 ? 4 : 3); return PURE_FAULT_NOT_FOUND; } /* (zs has two items fewer: its positions are held to its count each round) */
+        for (size_t at = 0; at < 4; ++at) zs[at] = zs[at] + xs[at];
+        for (size_t at = 0; at < 4; ++at) s = s + zs[at];
+        *uses = 32;
+        break;
+    case 23:
+        SHORT(1, 0);
+        /* (a list of fewer than three items has its positions held to its count until a step reads it again with three: which round that is, the column's room and the pair say) */
+        if (q == 0) { *uses = length < 3 ? HD_ANY : 3; return PURE_FAULT_DIVIDE; }
+        for (size_t at = 0; at < 3; ++at) s = s + xs[at], xs[c++] = (double)at, xs[at] = pure_number_modulo(p, q);
+        w->x = xs[0], *uses = length < 3 ? HD_ANY : 12;
+        break;
+    default:
+        for (size_t at = 0; at < HD_MORE; ++at) xs[c++] = (double)at;
+        *uses = c > HD_MORE ? 15 : 14;
+        for (size_t at = HD_MORE - 5; at < HD_MORE; ++at) {
+            s = s + xs[at];
+            if (at + 1 >= c) return PURE_FAULT_NOT_FOUND; /* (4095, which the list of 4,095 items does not have) */
+            s = s + xs[at + 1];
+        }
+        break;
+    }
+#undef SHORT
+    w->n = s;
+    return PURE_FAULT_NONE;
+}
+
+static void emitted_held(void) {
+    enum { N = HD_N, X = HD_X, IV = HD_I, JV = HD_J, CASES = HD_CASES };
+    static const S nums[] = {{"n", 0}, {"x", 0}};
+    static const T others[] = {{"i", PURE_STATE_I64, 0}, {"j", PURE_STATE_I64, 0}, {"let.xs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0},
+                               {"let.ys", 3 | (uint32_t)PURE_LIST_ROWS << 8, 1}, {"let.bs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 2},
+                               {"let.zs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}, {"let.r", 3 | (uint32_t)(PURE_LIST_ROWS | PURE_LIST_BOUND) << 8, 0},
+                               {"ws", 3, 0}};
+    static const RF of_number[] = {{"v", 0, 0}}, of_i64[] = {{"v", 3, 0}}, of_bool[] = {{"v", 2, 0}};
+    static const R records[] = {{"One", of_number, 1}, {"Big", of_i64, 1}, {"Flag", of_bool, 1}};
+    static const F put_fields[] = {{"p", PURE_FIELD_NUMBER}, {"q", PURE_FIELD_NUMBER}, {"flag", PURE_FIELD_BOOL}, {"data", PURE_FIELD_BYTES}};
+    static const double ps[] = {0, 1, 5.5, -7, 1e300, 12}, qs[] = {2.5, 0, 1, -3, 8, 0.5};
+    static const unsigned char some[20] = {3, 7, 1, 19, 0, 12, 5, 2, 9, 4, 18, 255, 128, 6, 11, 8, 10, 13, 14, 15};
+    static const size_t lengths[] = {0, 1, 3, 4, 5, 6, 7, 8, 11, 12, 20};
+    static char names[HD_CASES][8];
+    I inputs[HD_CASES];
+    for (unsigned k = 0; k < CASES; ++k) snprintf(names[k], sizeof(names[k]), "h%u", k), inputs[k] = (I){names[k], NULL, PURE_KIND_MESSAGE, put_fields, 4};
+    static O code[1500];
+    H handlers[HD_CASES];
+    FN fns[1];
+    unsigned count = held_build(code, handlers, fns);
+    CHECK(count <= LEN(code));
+    Spec spec = {nums, LEN(nums), inputs, CASES, NULL, 0, handlers, CASES, code, count, NULL, 0, others, LEN(others), NULL, 0, NULL, 0, records, LEN(records), NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load_functions(spec, fns, 1, &module_a) != PURE_OK) { fprintf(stderr, "emitted held: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load_functions(spec, fns, 1, &module_b) == PURE_OK && !module_b.jit);
+    bool made = module_a.jit != NULL; /* (none where the emitter makes no code for the machine) */
+#if defined(__aarch64__) && defined(__linux__)
+    CHECK(made);
+#endif
+    for (unsigned list = HD_XS; list <= HD_R; ++list) CHECK(module_a.list_buffer[list] && module_b.list_buffer[list]);
+    CHECK(!module_a.list_buffer[HD_WS]);
+    /* What the verifier noted of the positions, where the load notes (it makes code, or the build checks). */
+    unsigned noted[2] = {0, 0};
+    for (uint32_t pc = 0; module_a.known && pc < module_a.code_count; ++pc)
+        if (pure_index_most(&module_a, pc) >= 0) ++noted[0], noted[1] += (unsigned)pure_index_most(&module_a, pc);
+    if ((made || module_a.known) && !(noted[0] == HD_NOTED && noted[1] == HD_NOTED_SUM)) {
+        fprintf(stderr, "emitted held: %u positions bounded from 0, their mosts %u in all\n", noted[0], noted[1]);
+        abort();
+    }
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    unsigned passed = 0, faults = 0, plain = 0, read[HD_CASES] = {0}, failed[HD_CASES] = {0};
+    uint64_t counted = 0, id, moved[2][4] = {{0}};
+    enum { BUDGETS = 400 };
+    /* budget 0: no budget; BUDGETS + 1: none, and the lists not held as buffers (every item the step's) */
+    for (uint64_t budget = 0; budget <= BUDGETS + 1; ++budget) {
+        const bool whole = budget == 0 || budget == BUDGETS + 1;
+        pure_app_work(&a, whole ? 0 : budget), pure_app_work(&b, whole ? 0 : budget);
+        for (unsigned v = 0; v < LEN(lengths) * 6; v += whole ? 1 : 5) {
+            const size_t length = lengths[v % LEN(lengths)];
+            const double p = ps[v / LEN(lengths)], q = qs[(v / LEN(lengths) + v % LEN(lengths)) % 6];
+            unsigned char payload[17 + 20];
+            put_double(payload, p), put_double(payload + 8, q), payload[16] = v & 1;
+            memcpy(payload + 17, some, length);
+            for (unsigned k = 0; k < CASES; ++k) {
+                if (k == 14 && !whole) continue; /* (4,095 items put: under no budget alone) */
+                uint64_t before[2][4], after;
+                for (PureApp *app = &a; app; app = app == &a ? &b : NULL) {
+                    app->values[N].num = app->values[X].num = 3, app->values[IV].i64 = app->values[JV].i64 = 4;
+                    for (unsigned list = HD_XS; list <= HD_ZS; ++list) {
+                        if (app->lists[list]) app->lists[list]->pinned = budget != BUDGETS + 1;
+                        before[app == &b][list - HD_XS] = 0;
+                        if (app->lists[list]) pure_list_stamp(app->lists[list], &id, &before[app == &b][list - HD_XS]);
+                    }
+                }
+#ifdef PURE_STACK_TEST
+                const uint64_t used = pure_emit_held;
+#else
+                const uint64_t used = 0, pure_emit_held = 0;
+#endif
+                PureResult ra = pure_app_message(&a, k, (PureSpan){payload, 17 + length});
+                const uint64_t uses = pure_emit_held - used;
+                PureResult rb = pure_app_message(&b, k, (PureSpan){payload, 17 + length});
+                bool same = ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.grown == b.grown && a.spent == b.spent &&
+                            !memcmp(a.values, b.values, HD_STATES * sizeof(*a.values));
+                for (unsigned list = HD_XS; list <= HD_ZS; ++list)
+                    for (PureApp *app = &a; app; app = app == &a ? &b : NULL)
+                        if (app->lists[list]) pure_list_stamp(app->lists[list], &id, &after), moved[app == &b][list - HD_XS] += after - before[app == &b][list - HD_XS];
+                same = same && !memcmp(moved[0], moved[1], sizeof(moved[0]));
+                HeldStates w = {3, 3, 4};
+                uint64_t each = 0;
+                const PureFault fault = whole ? held_wanted(k, p, q, v & 1, some, length, &w, &each) : PURE_FAULT_NONE;
+                bool right = !whole || ((fault ? rb != PURE_OK && b.fault == fault : rb == PURE_OK) && !memcmp(&b.values[N].num, &w.n, 8) &&
+                                        !memcmp(&b.values[X].num, &w.x, 8) && b.values[IV].i64 == w.i && b.values[JV].i64 == 4);
+#ifdef PURE_STACK_TEST
+                /* (the checking builds: the uses of cells held, each held to the list first, are as many as C says; none with the lists unpinned) */
+                right = right && (!made || !whole || (budget ? !uses : each == HD_ANY || uses == each));
+#endif
+                if (!same || !right) {
+                    fprintf(stderr, "emitted held: case %u, message %u with %llu of work: result %d and %d, fault %d at %u and %d at %u (wanted %d), "
+                                    "work %llu and %llu, n %.17g and %.17g (wanted %.17g), x %.17g and %.17g (%.17g), i %lld and %lld (%lld), "
+                                    "versions moved %llu %llu %llu %llu and %llu %llu %llu %llu, %llu uses of cells held (%llu)\n",
+                            k, v, (unsigned long long)budget, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc, (int)fault,
+                            (unsigned long long)a.work, (unsigned long long)b.work, a.values[N].num, b.values[N].num, w.n, a.values[X].num, b.values[X].num, w.x,
+                            (long long)a.values[IV].i64, (long long)b.values[IV].i64, (long long)w.i,
+                            (unsigned long long)moved[0][0], (unsigned long long)moved[0][1], (unsigned long long)moved[0][2], (unsigned long long)moved[0][3],
+                            (unsigned long long)moved[1][0], (unsigned long long)moved[1][1], (unsigned long long)moved[1][2], (unsigned long long)moved[1][3],
+                            (unsigned long long)uses, (unsigned long long)(budget ? 0 : each));
+                    abort();
+                }
+                passed += !whole && ra == PURE_OK, faults += whole && fault, plain += whole, read[k] += !budget && !fault, failed[k] += !budget && fault;
+                counted += uses;
+            }
+        }
+    }
+    CHECK(passed > 1000 && faults > 300);
+    for (unsigned k = 0; k < CASES; ++k) CHECK((k == 7 || k == 12 ? !read[k] : read[k] >= 6) && (k == 4 || k == 8 || k == 11 || k == 18 ? !failed[k] : failed[k] >= 6));
+    if (a.arena.capacity != b.arena.capacity) {
+        fprintf(stderr, "emitted held: the arena of the app that ran the code is %zu bytes, the other's %zu\n", (size_t)a.arena.capacity, (size_t)b.arena.capacity);
+        abort();
+    }
+#ifdef PURE_STACK_TEST
+    if (made) CHECK(counted > 100000); /* (the checking builds: the uses were made) */
+#else
+    (void)counted;
+#endif
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_a);
+    pure_module_release(&module_b);
+    /* What each handler's code is, in words: the handler alone in a module, with the function. A block that holds a
+     * list has the list's reading where it is come to and after each step, a branch for each item, and one reading
+     * for the steps left to be written; the checking builds' are longer by their holds. */
+#ifdef PURE_STACK_TEST
+    static const unsigned lengths_wanted[HD_CASES] = {1244, 1484, 1459, 1473, 1340, 1269, 1109, 1042, 1342, 1156, 1099, 1014, 984, 1296, 1186, 949, 1013, 1071, 990, 1039, 1251, 1371, 1714, 1379};
+#else
+    static const unsigned lengths_wanted[HD_CASES] = {790, 876, 894, 857, 880, 783, 738, 724, 817, 754, 713, 673, 668, 793, 759, 677, 687, 717, 666, 699, 803, 1030, 1002, 873};
+#endif
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    unsigned words[HD_CASES] = {0};
+    bool as_said = true;
+    for (unsigned k = 0; made && k < CASES; ++k) {
+        static O one[1500];
+        unsigned n = fns[0].length;
+        memcpy(one, code, n * sizeof(*one));
+        for (uint32_t pc = handlers[k].start; pc < handlers[k].start + handlers[k].length; ++pc, ++n) {
+            one[n] = code[pc];
+            if (one[n].op == JZ || one[n].op == JMP) one[n].arg = one[n].arg - handlers[k].start + fns[0].length;
+        }
+        const H alone = {1, fns[0].length, handlers[k].length};
+        Spec single = spec;
+        single.ni = 1, single.h = &alone, single.nh = 1, single.o = one, single.no = n;
+        if (load_functions(single, fns, 1, &module_a) != PURE_OK || !module_a.jit) { fprintf(stderr, "emitted held: handler %u alone: %s\n", k, error); abort(); }
+        words[k] = (unsigned)(((const unsigned char *)module_a.jit->sites - module_a.jit->memory) / 4);
+        as_said = as_said && words[k] == lengths_wanted[k];
+        pure_module_release(&module_a);
+    }
+    if (made && !as_said) {
+        fprintf(stderr, "emitted held: the handlers are");
+        for (unsigned k = 0; k < CASES; ++k) fprintf(stderr, " %u,", words[k]);
+        fprintf(stderr, " words of code\n");
+        abort();
+    }
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"emitted_held\":{\"cases\":%u,\"events\":%u,\"faults\":%u,\"passed\":%u}}\n", (unsigned)CASES, plain, faults, passed);
 }
 
 int main(void) {
@@ -14580,6 +15043,7 @@ int main(void) {
     emitted_branches();
     emitted_calls();
     emitted_whole_numbers();
+    emitted_held();
     view_bodies();
     ranges();
     keyed();

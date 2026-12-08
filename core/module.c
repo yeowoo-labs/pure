@@ -956,6 +956,7 @@ KNOWN_APART static void bound_step(Knowing *b, const PureModule *m, uint32_t pc,
     case PURE_OP_INDEX_AT: /* an index's position is the number it took */
         is = bound_get(b, run, to, &lo, &hi, &wholly) && wholly;
         if (is) TAKEN(to);
+        if (is && lo >= 0 && (m->known || known_room(m))) m->known[pc] |= NOTED_MOST, m->constant[pc] = hi; /* (from 0 up: its most, for what holds the list's cells through a block) */
         break;
     case PURE_OP_BYTE_AT:
         if (!op->arg && HELD(to + 1) && b->whole >> (to + 1) & 1) TAKEN(to + 1);
@@ -7894,6 +7895,7 @@ void pure_emit_unwind(Frame *frame, Call **top) {
 uint64_t pure_emit_steps; /* (the steps the emitted code has called: the tests read which instructions took one) */
 uint64_t pure_emit_quiet; /* (and the times a loop's round or BREAK left the arena as it was, and it was as the loop began) */
 uint64_t pure_whole_held;
+uint64_t pure_emit_held; /* (the uses the emitted code made of a list's cells held through a block, each held to the list first) */
 void pure_emit_noted(Frame *frame, uint32_t pc, uint32_t below) {
     ++pure_emit_steps;
     stack_as_noted(frame, pc, below);
