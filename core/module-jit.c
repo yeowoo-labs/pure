@@ -3947,7 +3947,11 @@ typedef struct TList {
 static bool tfinite(const TVal *v) { return v->lo > -INFINITY && v->hi < INFINITY; }
 static bool tsmall(double lo, double hi) { return lo > -0x1p53 && hi < 0x1p53; }
 
-/* The facts of each value, from its operands' (a phi from its ways', widened past a few passes). */
+/* The facts of each value, from its operands' (a phi from its ways', widened past a few passes). They are facts only
+ * once settled: a pass that changes none, and no number left not known. What reads a value not known yet takes it for
+ * no objection (a phi's way, a local's value where the tier begins), so a value never known, or one whose pass was not
+ * made, leaves its readers held to nothing: a loop's local kept as an integer that the loop gives a number. A nest
+ * whose facts have not settled is not the tier's. */
 static void tier_facts(Tier *t) {
     for (size_t i = 0; i < t->val_count; ++i) { /* what is computed from nothing yet (optimistic: grown to what it may be) */
         TVal *v = &t->vals[i];
@@ -3956,7 +3960,8 @@ static void tier_facts(Tier *t) {
             continue;
         v->lo = INFINITY, v->hi = -INFINITY, v->whole = true, v->zero = false;
     }
-    for (unsigned pass = 0; pass < 16; ++pass) {
+    bool settled = false, known = true;
+    for (unsigned pass = 0; pass < 16 && !settled; ++pass) {
         bool changed = false;
         for (size_t i = 0; i < t->val_count; ++i) {
             TVal *v = &t->vals[i];
@@ -4070,10 +4075,15 @@ static void tier_facts(Tier *t) {
             if (v->whole != whole || v->lo != lo || v->hi != hi || v->zero != zero) changed = true;
             v->whole = whole, v->lo = lo, v->hi = hi, v->zero = zero;
         }
-        if (!changed && pass) break;
+        settled = !changed && pass;
     }
-    for (size_t i = 0; i < t->val_count; ++i) /* never known (never reached): any number */
-        if (t->vals[i].lo > t->vals[i].hi && t->vals[i].rep != R_BOOL) t->vals[i].lo = -INFINITY, t->vals[i].hi = INFINITY, t->vals[i].whole = false, t->vals[i].zero = true;
+    for (size_t i = 0; i < t->val_count; ++i) { /* never known: any number (a bool's value is: no pass makes facts of one) */
+        TVal *v = &t->vals[i];
+        if (v->lo <= v->hi || v->rep == R_BOOL) continue;
+        known = known && v->kind == K_BOOL;
+        v->lo = -INFINITY, v->hi = INFINITY, v->whole = false, v->zero = true;
+    }
+    if (!settled || !known) t->failed = true, t->why = settled ? "a number never known" : "facts not settled";
 }
 
 /* A run of numbers' arithmetic each read by the next alone, right after it

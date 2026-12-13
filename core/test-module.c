@@ -7759,6 +7759,90 @@ static void number_texts(void) {
     printf("{\"number_texts\":%zu}\n", checked);
 }
 
+/* The tier's facts of a nest's values are facts only once they have settled (core/module-jit.c, tier_facts): a loop's
+ * local is kept as an integer where every value the loop gives it is a whole number, and a value the passes had not
+ * come to know was no objection. Each handler runs as the module loads and on the executor alone, to the same result,
+ * fault, place, work and n, and to what C computes:
+ *   past     x = x + a * a / 1e18, a 2^30 + 1: the product is whole and never below 2^53, so its bounds held to 2^53
+ *            were turned about, which is what "not known yet" looks like; what the loop adds has a fraction
+ *   grows    x = x * 48271.5 - b * b, b 2^31 - 1: not finite at its 63rd round, a fault at the first product
+ *   against  twenty locals, each given the next one's value and the last a half more: "no whole number" goes one local
+ *            a pass, against the order the values are made in
+ *   along    the same the other way about (a quarter more): one pass */
+static void settled_facts(void) {
+    enum { N, PAST = 0, GROWS, AGAINST, ALONG, CASES, LOOP = PURE_OP_LOOP, LL = PURE_OP_LOCAL_LOAD, LS = PURE_OP_LOCAL_STORE,
+           SUB = PURE_OP_SUB, CHAIN = 20, ROUNDS = 100 };
+    static const S nums[] = {{"n", 0}};
+    static const I inputs[] = {KEY("past", "KeyP"), KEY("grows", "KeyG"), KEY("against", "KeyA"), KEY("along", "KeyL")};
+    static O code[2 * 16 + 2 * (4 * CHAIN + 8)];
+    H handlers[CASES];
+    uint32_t count = 0, product = 0;
+    const double a = 1073741825, b = 2147483647;
+    for (uint32_t k = 0; k < CASES; ++k) {
+        handlers[k] = (H){2 * k + 1, count, 0};
+        if (k == PAST || k == GROWS) {
+            const O made[] = {{C, 0, k == GROWS}, {LS, 0, 0}, {C, 0, 0}, {C, 0, ROUNDS}, {LOOP, 1 | 8u << 16, 0},
+                              {LL, 0, 0}, {C, 0, k == PAST ? a : 48271.5}, {k == PAST ? C : MUL, 0, k == PAST ? a : 0},
+                              {k == PAST ? MUL : C, 0, k == PAST ? 0 : b}, {C, 0, k == PAST ? 1e18 : b}, {k == PAST ? DIV : MUL, 0, 0},
+                              {k == PAST ? ADD : SUB, 0, 0}, {LS, 0, 0}, {LL, 0, 0}, {ST, N, 0}};
+            memcpy(code + count, made, sizeof(made));
+            if (k == GROWS) product = count + 7;
+            count += LEN(made);
+        } else {
+            for (uint32_t j = 0; j < CHAIN; ++j) code[count++] = (O){C, 0, 0}, code[count++] = (O){LS, j, 0};
+            code[count++] = (O){C, 0, 0}, code[count++] = (O){C, 0, ROUNDS}, code[count++] = (O){LOOP, CHAIN | (uint32_t)(2 * CHAIN + 2) << 16, 0};
+            for (uint32_t j = 0; j + 1 < CHAIN; ++j) { /* against: a0 = a1, a1 = a2, ...; along: a19 = a18, a18 = a17, ... */
+                uint32_t to = k == AGAINST ? j : CHAIN - 1 - j;
+                code[count++] = (O){LL, k == AGAINST ? to + 1 : to - 1, 0}, code[count++] = (O){LS, to, 0};
+            }
+            uint32_t last = k == AGAINST ? CHAIN - 1 : 0;
+            code[count++] = (O){LL, last, 0}, code[count++] = (O){C, 0, k == AGAINST ? 0.5 : 0.25}, code[count++] = (O){ADD, 0, 0};
+            code[count++] = (O){LS, last, 0}, code[count++] = (O){LL, CHAIN - 1 - last, 0}, code[count++] = (O){ST, N, 0};
+        }
+        handlers[k].length = count - handlers[k].start;
+    }
+    CHECK(count <= LEN(code));
+    Spec spec = {nums, 1, inputs, CASES, NULL, 0, handlers, CASES, code, count, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0};
+    struct { PureResult result; PureFault fault; uint32_t pc; uint64_t work; double n; } got[2][CASES];
+    char *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    for (int alone = 0; alone < 2; ++alone) {
+        if (alone) setenv("PURE_JIT", "0", 1);
+        if (load(spec, &module_a) != PURE_OK) { fprintf(stderr, "%s\n", error); abort(); }
+        CHECK(!alone || !module_a.jit);
+        PureApp app;
+        CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK);
+        for (uint32_t k = 0; k < CASES; ++k) {
+            got[alone][k].result = press(&app, k);
+            got[alone][k].fault = app.fault, got[alone][k].pc = app.fault_pc, got[alone][k].work = app.work, got[alone][k].n = app.values[N].num;
+        }
+        pure_app_stop(&app);
+        pure_module_release(&module_a);
+    }
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(jit);
+    double past = 0, taps[2][CHAIN] = {{0}};
+    for (int r = 0; r < ROUNDS; ++r) {
+        past = past + a * a / 1e18;
+        for (int j = 0; j + 1 < CHAIN; ++j) taps[0][j] = taps[0][j + 1], taps[1][CHAIN - 1 - j] = taps[1][CHAIN - 2 - j];
+        taps[0][CHAIN - 1] += 0.5, taps[1][0] += 0.25;
+    }
+    const double wanted[CASES] = {past, past, taps[0][0], taps[1][CHAIN - 1]}; /* (the fault leaves n as it was) */
+    for (uint32_t k = 0; k < CASES; ++k) {
+        if (got[0][k].result != got[1][k].result || got[0][k].fault != got[1][k].fault || got[0][k].pc != got[1][k].pc ||
+            got[0][k].work != got[1][k].work || got[0][k].n != got[1][k].n || got[0][k].n != wanted[k] ||
+            got[0][k].result != (k == GROWS ? PURE_INVALID : PURE_OK)) {
+            fprintf(stderr, "settled_facts %u: result %d fault %d at %u work %llu n %.17g as loaded; %d, %d at %u, %llu, %.17g alone; wanted %.17g\n", k,
+                    (int)got[0][k].result, (int)got[0][k].fault, got[0][k].pc, (unsigned long long)got[0][k].work, got[0][k].n,
+                    (int)got[1][k].result, (int)got[1][k].fault, got[1][k].pc, (unsigned long long)got[1][k].work, got[1][k].n, wanted[k]);
+            abort();
+        }
+    }
+    CHECK(got[0][GROWS].fault == PURE_FAULT_NON_FINITE && got[0][GROWS].pc == product && past != floor(past) &&
+          wanted[AGAINST] == 0.5 * (ROUNDS - CHAIN + 1) && wanted[ALONG] == 0.25 * (ROUNDS - CHAIN + 1));
+    printf("{\"settled_facts\":%d}\n", (int)CASES);
+}
+
 /* Loops (docs/design/018): LOOP counts from low up to before high with a
  * local holding the value, BREAK ends the innermost loop, walks nest, and
  * an event's list (let.name) is the event's alone. Work counts as a loop
@@ -15023,6 +15107,7 @@ int main(void) {
     view_arguments();
     locals();
     loops();
+    settled_facts();
     typed_buffers();
     buffer_budgets();
     blocks_apart();
