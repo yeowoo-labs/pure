@@ -3365,34 +3365,36 @@ static int batch_run(Frame *frame, Loop *loop, unsigned *done) {
         for (uint64_t bits = plan->sets[w]; bits; bits &= bits - 1) b->state[w * 64 + (unsigned)__builtin_ctzll(bits)] = 0;
     if (plan->failed || !recurrences(b) || !recur(b))
         b->failed = true; /* more sums than a batch holds; the recurrences ahead, round by round */
+    const double *rows[SUMS] = {NULL}, *es[SUMS] = {NULL}; /* each sum's rows and e as numbers (made below, with its lanes) */
     if (!b->failed && pass(b, guard ? loop->start + 5 : loop->start, loop->end)) {
         arrive(b, loop->end);
         if (b->filter_count && !keep_filtered(b)) b->failed = true; /* the filters' rounds in the batch's own lanes */
-        for (unsigned w = 0; w < LOCALS / 64; ++w) /* the lanes each local was set in, made before anything changes */
+        for (unsigned w = 0; w < LOCALS / 64; ++w) /* the lanes each local was set in, made before anything changes: whatever
+                                                    * takes lanes at the end is made here, so that a batch with none left
+                                                    * fails with nothing changed */
             for (uint64_t bits = b->sets[w]; bits; bits &= bits - 1) {
                 unsigned at = w * 64 + (unsigned)__builtin_ctzll(bits);
                 if (b->state[at] == 2) mask_lanes(b, b->written[at]);
             }
         for (unsigned a = 0; a < b->append_count; ++a) mask_lanes(b, b->appends[a].mask);
-        for (unsigned i = 0; i < b->scatter_count; ++i) mask_lanes(b, b->scatters[i].mask);
+        for (unsigned i = 0; i < b->scatter_count; ++i) { /* and each sum's rows and e as numbers */
+            mask_lanes(b, b->scatters[i].mask), rows[i] = numbers(b, &b->scatters[i].rows), es[i] = numbers(b, &b->scatters[i].e);
+            if (!rows[i] || !es[i]) b->failed = true;
+        }
     }
     uint64_t work = (n - 1) * per + b->work; /* the rounds after the first, and every round of their nested loops */
     if (b->failed || work > budget - app->work || (b->filter_count && !decide(b)) || !settle(b)) {
+        /* (the last place a batch gives its rounds back: what settle sets is its first change) */
         loop->resume = ++loop->failures >= FAILURES ? UINT64_MAX : round + n; /* its rounds one by one, then batches again */
         return STEP_NEXT;
     }
     if (b->scatter_count) { /* the sums into cells round by round, as the executor adds and sets (each its own cells) */
-        const double *rows[SUMS], *es[SUMS];
         const uint32_t *masks[SUMS];
         PureCells cells[SUMS];
         for (unsigned i = 0; i < b->scatter_count; ++i) {
             const Scatter *sc = &b->scatters[i];
-            rows[i] = numbers(b, &sc->rows), es[i] = numbers(b, &sc->e), masks[i] = mask_lanes(b, sc->mask);
+            masks[i] = mask_lanes(b, sc->mask);
             pure_list_cells(b->app->lists[sc->list], &cells[i]);
-            if (!rows[i] || !es[i]) { /* no lanes left to make them: as the executor, round by round */
-                loop->resume = ++loop->failures >= FAILURES ? UINT64_MAX : round + n;
-                return STEP_NEXT;
-            }
         }
         unsigned from_round, from_sum;
         sums_in_words(b, rows, es, masks, cells, &from_round, &from_sum);

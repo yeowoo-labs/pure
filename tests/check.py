@@ -2142,6 +2142,67 @@ on go {
     return used[0]
 
 
+def module_batch_sums(aup, pure, work):
+    """A batch with sums into a keyed list's cells gives its rounds back only while nothing has changed: the sums'
+    rows and amounts as numbers take lanes, and where none were left they were made after the batch had written its
+    stores, and the rounds then ran on cells that held their values (a cell doubled twice). Each of 26 modules has
+    the walk with more locals than the one before, so that the lanes left run out across them; each module's
+    answer is the same by batches, by rounds and as it loads: 128 and 256."""
+    import os
+    given = 'message go 40000000\n'  # n = 64
+    ways = (('batches', {'PURE_JIT': '0'}), ('rounds', {'PURE_JIT': '0', 'PURE_BATCH': '0'}), ('loaded', {}))
+    for fill in range(26):
+        source, module = work / f'sums{fill}.aup', work / f'sums{fill}.pmod'
+        lets = ''.join(f'    let a{j} = g * g + {j + 3}\n' for j in range(fill))
+        source.write_text(f"""record Cell {{
+  at = 0
+  grp = 0
+  twice = 1
+}}
+record Sum {{
+  id = 0
+  t1 = 0
+  t2 = 0
+  t3 = 0
+  t4 = 0
+}}
+state k = 0
+state q = 0
+input go = message {{
+  n: u32
+}}
+on go {{
+  let table: list of Cell by at
+  let sums: list of Sum by id
+  for c in 0 .. go.n {{
+    table.add(Cell {{ at: c, grp: c - floor(c / 4) * 4, twice: 1 }})
+  }}
+  for c in 0 .. 4 {{
+    sums.add(Sum {{ id: c }})
+  }}
+  for c in table {{
+    let g = c.grp
+    c.twice = c.twice * 2
+{lets}    sums[g].t1 = sums[g].t1 + 1
+    sums[g].t2 = sums[g].t2 + 1
+    sums[g].t3 = sums[g].t3 + 1
+    sums[g].t4 = sums[g].t4 + 1
+  }}
+  k = sum(c.twice for c in table)
+  q = sum(s.t1 + s.t2 + s.t3 + s.t4 for s in sums)
+}}
+""")
+        compile_module(aup, source, module)
+        outputs = {name: subprocess.run([str(pure / 'build/pure-run'), str(module)], input=given, capture_output=True, text=True,
+                                        timeout=60, env=dict(os.environ, **env)).stdout
+                   for name, env in ways}
+        states = json.loads(outputs['rounds'].splitlines()[-1])['states']
+        assert (states['k'], states['q']) == (128, 256), (fill, outputs['rounds'])
+        for name in ('batches', 'loaded'):
+            assert outputs[name] == outputs['rounds'], (fill, name, outputs[name], outputs['rounds'])
+    return fill + 1
+
+
 def module_specs(aup, pure, work):
     """Specs written in aup (docs/research/140), checked by their own cases
     on Pure's three paths, each path's output the same byte for byte: SHA-256
@@ -7694,6 +7755,7 @@ def main():
         report['module_store_restarts'] = module_store_restarts(aup, pure, work)
         report['module_specs'] = module_specs(aup, pure, work)
         report['module_bounded_batches'] = module_bounded_batches(aup, pure, work)
+        report['module_batch_sums'] = module_batch_sums(aup, pure, work)
         report['module_several_sets'] = module_several_sets(aup, pure, work)
         report['module_tier'] = module_tier(aup, pure, work)
         report['server_documents_requests'] = sum(server_documents(aup, pure, work, range(args.seeds), threads=threads)
