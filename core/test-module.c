@@ -8071,6 +8071,263 @@ static void carried_kinds(void) {
     printf("{\"carried_kinds\":{\"cases\":%u,\"begun\":%u}}\n", BOOLS + SUMS, begun_count);
 }
 
+/* What the tier knows of a nest's values holds of every value it is said of (core/module-jit.c, tier_reps and tier_facts):
+ * floor(a / b) of whole numbers, a from 0 and b above it, is the FLOOR's division of integers, and the quotient stays
+ * the number it is where a BREAK or a step the tier gives up to reads it; a message's number, a product too small to be
+ * a number, and the low of the outermost count may each be -0. Each case runs as the module loads and on the executor
+ * alone, to the same result, fault, place, work and states (each state's 8 bytes), and to what is written here; in a
+ * checking build each begins its nest's tier code but the last three, whose low has its sign: -0 (the tier gives such a
+ * nest to the executor where it begins) and below 0.
+ *   brk, kept   x = 7 / 3; if floor(x) > 1 { break }; x = 0: x read after the loop (a local; a state)
+ *   give        the same with a whole state doubled to 2^53 in the round: the tier gives up there, x in its snapshot
+ *   sum, by0    n = n + floor(7 / 3); n = 1 / floor(1 / 3) (a division by 0)
+ *   neg, half   floor(-7 / 2), floor(7.5 / 2): no division of integers
+ *   field       m = floor(min(max(f, -5), 5)) of a message's number: -0, 0, -0.5 and 7.5
+ *   fieldmax    m = floor(min(max(f, 0), 5)) of -0: 0, the most of -0 and 0
+ *   tiny        m = floor(-1e-200 * 1e-200), and with the signs the other way about: -0
+ *   lowzero     for i in -0 .. 1 { n = i }: -0
+ *   lowmin      for i in -0 .. 2 { m = min(m, i) }: -0
+ *   lowneg      for i in -2 .. 1 { m = 1 / (i + 1) }: a division by 0 at i = -1 */
+static void exact_facts(void) {
+    enum { N, M, S_, LOOP_ = PURE_OP_LOOP, BREAK_ = PURE_OP_BREAK, LL_ = PURE_OP_LOCAL_LOAD, LS_ = PURE_OP_LOCAL_STORE,
+           X = 0, I_ = 1, Y = 2, FIELD_INPUT = 7, MAX_INPUT = 8, HANDLERS = 14, CASES = 18 };
+    static const S nums[] = {{"n", 5}, {"m", 5}, {"s", 0}};
+    static const F number[] = {{"f", PURE_FIELD_NUMBER}};
+    static I inputs[HANDLERS];
+    static char input_names[HANDLERS][8], keys[HANDLERS][8];
+    for (uint32_t k = 0; k < HANDLERS; ++k) {
+        snprintf(input_names[k], sizeof(input_names[k]), "k%u", k), snprintf(keys[k], sizeof(keys[k]), "Key%c", 'A' + (int)k);
+        inputs[k] = k == FIELD_INPUT || k == MAX_INPUT ? (I){input_names[k], NULL, PURE_KIND_MESSAGE, number, 1}
+                                                     : (I){input_names[k], keys[k], 0, NULL, 0};
+    }
+    static O c[400];
+    H handlers[HANDLERS];
+    uint32_t count = 0, at, way, h = 0;
+#define OP(o, a, v) (c[count++] = (O){(uint8_t)(o), (uint32_t)(a), (double)(v)})
+#define BEGIN (handlers[h] = (H){2 * h + 1, count, 0}, ++h, OP(C, 0, 5), OP(ST, N, 0), OP(C, 0, 5), OP(ST, M, 0), OP(C, 0, 0), OP(ST, S_, 0))
+#define FROM(low, high) (OP(C, 0, low), OP(C, 0, high), at = count, OP(LOOP_, I_, 0))
+#define CLOSE (c[at].arg = (uint32_t)I_ | (count - at - 1) << 16)
+#define QUOTIENT(into, from) (OP(C, 0, 7), OP(C, 0, 3), OP(DIV, 0, 0), OP(into, X, 0), OP(from, X, 0), OP(FLOOR, 0, 0), OP(LS_, Y, 0))
+#define BREAKS (OP(LL_, Y, 0), OP(C, 0, 1), OP(GT, 0, 0), way = count, OP(JZ, 0, 0), OP(BREAK_, 0, 0), c[way].arg = count)
+    BEGIN, OP(C, 0, 0), OP(LS_, X, 0), FROM(0, 10), QUOTIENT(LS_, LL_), BREAKS, OP(C, 0, 0), OP(LS_, X, 0), CLOSE; /* brk */
+    OP(LL_, X, 0), OP(ST, N, 0);
+    BEGIN, FROM(0, 10), OP(C, 0, 7), OP(C, 0, 3), OP(DIV, 0, 0), OP(ST, N, 0), OP(L, N, 0), OP(FLOOR, 0, 0), OP(LS_, Y, 0); /* kept */
+    BREAKS, OP(C, 0, 0), OP(ST, N, 0), CLOSE;
+    BEGIN, OP(C, 0, 0x1p52), OP(ST, S_, 0), OP(C, 0, 0), OP(LS_, X, 0), FROM(0, 10), QUOTIENT(LS_, LL_); /* give */
+    OP(L, S_, 0), OP(C, 0, 2), OP(MUL, 0, 0), OP(ST, S_, 0), BREAKS, OP(C, 0, 0), OP(LS_, X, 0), CLOSE, OP(LL_, X, 0), OP(ST, N, 0);
+    BEGIN, FROM(0, 10), OP(L, N, 0), OP(C, 0, 7), OP(C, 0, 3), OP(DIV, 0, 0), OP(FLOOR, 0, 0), OP(ADD, 0, 0), OP(ST, N, 0), CLOSE; /* sum */
+    BEGIN, FROM(0, 3), OP(C, 0, 1), OP(C, 0, 1), OP(C, 0, 3), OP(DIV, 0, 0), OP(FLOOR, 0, 0); /* by0 */
+    const uint32_t by0 = count;
+    OP(DIV, 0, 0), OP(ST, N, 0), CLOSE;
+    for (int k = 0; k < 2; ++k) /* neg, half */
+        BEGIN, FROM(0, 3), OP(C, 0, k ? 7.5 : -7), OP(C, 0, 2), OP(DIV, 0, 0), OP(FLOOR, 0, 0), OP(ST, N, 0), CLOSE;
+    for (int k = 0; k < 2; ++k) /* field, fieldmax */
+        BEGIN, FROM(0, 3), OP(FIELD, 0, 0), OP(C, 0, k ? 0 : -5), OP(MAX, 0, 0), OP(C, 0, 5), OP(MIN, 0, 0), OP(FLOOR, 0, 0), OP(ST, M, 0), CLOSE;
+    for (int k = 0; k < 2; ++k) /* tiny */
+        BEGIN, FROM(0, 3), OP(C, 0, k ? 1e-200 : -1e-200), OP(C, 0, k ? -1e-200 : 1e-200), OP(MUL, 0, 0), OP(FLOOR, 0, 0), OP(ST, M, 0), CLOSE;
+    BEGIN, FROM(-0.0, 1), OP(LL_, I_, 0), OP(ST, N, 0), CLOSE; /* lowzero */
+    BEGIN, FROM(-0.0, 2), OP(L, M, 0), OP(LL_, I_, 0), OP(MIN, 0, 0), OP(ST, M, 0), CLOSE; /* lowmin */
+    BEGIN, FROM(-2, 1), OP(C, 0, 1), OP(LL_, I_, 0), OP(C, 0, 1), OP(ADD, 0, 0); /* lowneg */
+    const uint32_t neg_div = count;
+    OP(DIV, 0, 0), OP(ST, M, 0), CLOSE;
+#undef OP
+#undef BEGIN
+#undef FROM
+#undef CLOSE
+#undef QUOTIENT
+#undef BREAKS
+    CHECK(h == HANDLERS && count <= LEN(c));
+    for (uint32_t k = 0; k < HANDLERS; ++k) handlers[k].length = (k + 1 < HANDLERS ? handlers[k + 1].start : count) - handlers[k].start;
+    /* the cases: the handler, a message's number (a key's: none), and what each leaves (a fault: the states the case before left) */
+    static const struct { uint32_t input; double f; PureResult result; double n, m, s; const char *name; } cases[CASES] = {
+        {0, 0, PURE_OK, 7.0 / 3, 5, 0, "brk"}, {1, 0, PURE_OK, 7.0 / 3, 5, 0, "kept"}, {2, 0, PURE_OK, 7.0 / 3, 5, 0x1p53, "give"},
+        {3, 0, PURE_OK, 25, 5, 0, "sum"}, {4, 0, PURE_INVALID, 25, 5, 0, "by0"}, {5, 0, PURE_OK, -4, 5, 0, "neg"},
+        {6, 0, PURE_OK, 3, 5, 0, "half"}, {FIELD_INPUT, -0.0, PURE_OK, 5, -0.0, 0, "field -0"},
+        {FIELD_INPUT, 0.0, PURE_OK, 5, 0.0, 0, "field 0"}, {FIELD_INPUT, -0.5, PURE_OK, 5, -1, 0, "field -0.5"},
+        {FIELD_INPUT, 7.5, PURE_OK, 5, 5, 0, "field 7.5"}, {MAX_INPUT, -0.0, PURE_OK, 5, 0.0, 0, "fieldmax -0"},
+        {9, 0, PURE_OK, 5, -0.0, 0, "tiny"}, {10, 0, PURE_OK, 5, -0.0, 0, "tiny the other way"}, {11, 0, PURE_OK, -0.0, 5, 0, "lowzero"},
+        {12, 0, PURE_OK, 5, -0.0, 0, "lowmin"}, {13, 0, PURE_INVALID, 5, -0.0, 0, "lowneg"}, {3, 0, PURE_OK, 25, 5, 0, "sum again"}};
+    const Spec spec = {nums, 3, inputs, HANDLERS, NULL, 0, handlers, HANDLERS, c, count, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    unsetenv("PURE_EMIT"); /* (the emitted code is not the tier: the tier is what this holds) */
+    struct { PureResult result; PureFault fault; uint32_t pc; uint64_t work, begun; double v[3]; } got[2][CASES];
+    bool tiered = false;
+    for (int alone = 0; alone < 2; ++alone) {
+        if (alone) setenv("PURE_JIT", "0", 1);
+        else unsetenv("PURE_JIT");
+        if (load(spec, &module_a) != PURE_OK) { fprintf(stderr, "exact_facts: %s\n", error); abort(); }
+        CHECK(!alone || !module_a.jit);
+        if (!alone) tiered = module_a.jit != NULL;
+        PureApp app;
+        CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK);
+        for (uint32_t k = 0; k < CASES; ++k) {
+            uint64_t begun = 0;
+#if defined(__aarch64__) && defined(__linux__) && defined(PURE_STACK_TEST)
+            begun = pure_tier_begun;
+#endif
+            uint32_t input = cases[k].input;
+            got[alone][k].result = input == FIELD_INPUT || input == MAX_INPUT
+                                       ? pure_app_message(&app, input, (PureSpan){(const unsigned char *)&cases[k].f, 8})
+                                       : press(&app, input);
+#if defined(__aarch64__) && defined(__linux__) && defined(PURE_STACK_TEST)
+            begun = pure_tier_begun - begun;
+#endif
+            got[alone][k].fault = app.fault, got[alone][k].pc = app.fault_pc, got[alone][k].work = app.work, got[alone][k].begun = begun;
+            for (uint32_t v = 0; v < 3; ++v) got[alone][k].v[v] = app.values[v].num;
+        }
+        pure_app_stop(&app);
+        pure_module_release(&module_a);
+    }
+    bool wrong = false;
+    for (uint32_t k = 0; k < CASES; ++k) {
+        const double wanted[3] = {cases[k].n, cases[k].m, cases[k].s};
+        bool same = got[0][k].result == cases[k].result && got[1][k].result == cases[k].result && got[0][k].fault == got[1][k].fault &&
+                    got[0][k].pc == got[1][k].pc && got[0][k].work == got[1][k].work && !memcmp(got[0][k].v, got[1][k].v, sizeof(wanted)) &&
+                    !memcmp(got[1][k].v, wanted, sizeof(wanted));
+        if (cases[k].result != PURE_OK) /* (its fault and place) */
+            same = same && got[1][k].fault == PURE_FAULT_DIVIDE && got[1][k].pc == (cases[k].input == 4 ? by0 : neg_div);
+        if (same) continue;
+        wrong = true;
+        fprintf(stderr, "exact_facts %s: result %d and %d, fault %d at %u and %d at %u, work %llu and %llu", cases[k].name, (int)got[0][k].result,
+                (int)got[1][k].result, (int)got[0][k].fault, got[0][k].pc, (int)got[1][k].fault, got[1][k].pc,
+                (unsigned long long)got[0][k].work, (unsigned long long)got[1][k].work);
+        for (uint32_t v = 0; v < 3; ++v) {
+            uint64_t a, b, w;
+            memcpy(&a, &got[0][k].v[v], 8), memcpy(&b, &got[1][k].v[v], 8), memcpy(&w, &wanted[v], 8);
+            fprintf(stderr, "; state %u %016llx as loaded, %016llx alone, %016llx wanted", v, (unsigned long long)a, (unsigned long long)b,
+                    (unsigned long long)w);
+        }
+        fputc('\n', stderr);
+    }
+    if (wrong) abort();
+    unsigned begun_count = 0;
+#if defined(__aarch64__) && defined(__linux__) && defined(PURE_STACK_TEST)
+    if (tiered)
+        for (uint32_t k = 0; k < CASES; ++k) { /* each nest's tier code began, but where its low is -0 or below 0 */
+            bool refused = cases[k].input >= 11 && cases[k].input <= 13;
+            if ((got[0][k].begun > 0) == refused) {
+                fprintf(stderr, "exact_facts %s: the tier's code began %llu times\n", cases[k].name, (unsigned long long)got[0][k].begun);
+                abort();
+            }
+            begun_count += !refused;
+        }
+#endif
+    (void)tiered;
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"exact_facts\":{\"cases\":%u,\"begun\":%u}}\n", (unsigned)CASES, begun_count);
+}
+
+/* The tier keeps a value it is making by a pointer into its values, which a value made meanwhile may move (core/module-jit.c,
+ * tier_reps and tier_steps): a number over a power of two made a product, whose reciprocal is a value of its own, and a
+ * list's count, made where a find by key in an inner loop first needs it. The nests here store from 192 to 255 constants (a value each),
+ * so that in one of them the values fill their array at each of those two places and it grows there (eight nests a
+ * module); a checking build (ASan) holds each read to the array as it is then. Each handler runs as the module loads
+ * and on the executor alone, to the same result, work and states, and to what is written here; in a checking build each
+ * begins its nest's tier code.
+ *   power  for i in 0 .. 3 { s = 1; s = 2; ...; n = n / 2 }
+ *   key    for i in 0 .. 3 { s = 1; s = 2; ...; n = n + 1; for j in 0 .. 3 { m = ks.find(j).v } }, ks holding 0, 1 and 2
+ *          with v 0, 10 and 20 (an inner loop's key, which its opening finds in range) */
+static void grown_values(void) {
+    enum { N, M, S_, KS, I_ = 0, J_ = 1, LOOP_ = PURE_OP_LOOP, LL_ = PURE_OP_LOCAL_LOAD, FIND_ = PURE_OP_LIST_FIND, FROM = 192, PARTS = 8, HANDLERS = 8 };
+    static const S nums[] = {{"n", 0}, {"m", 0}, {"s", 0}};
+    static const T states[] = {{"let.ks", 3 | (uint32_t)(PURE_LIST_ROWS | 1) << 8, 0}};
+    static const RF fields[] = {{"k", 0, 0}, {"v", 0, 0}};
+    static const R records[] = {{"Keyed", fields, 2}};
+    static I inputs[HANDLERS];
+    static char input_names[HANDLERS][8], keys[HANDLERS][8];
+    for (uint32_t k = 0; k < HANDLERS; ++k) {
+        snprintf(input_names[k], sizeof(input_names[k]), "k%u", k), snprintf(keys[k], sizeof(keys[k]), "Key%c", 'A' + (int)k);
+        inputs[k] = (I){input_names[k], keys[k], 0, NULL, 0};
+    }
+    static O c[HANDLERS * (2 * (FROM + PARTS * HANDLERS) + 32)];
+    static H handlers[HANDLERS];
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    unsetenv("PURE_EMIT"); /* (the emitted code is not the tier: the tier is what this holds) */
+    unsigned begun_count = 0;
+    for (uint32_t run = 0; run < 2 * PARTS; ++run) { /* each shape's modules */
+        const int shape = run >= PARTS;
+        const uint32_t from = FROM + run % PARTS * HANDLERS; /* the constants its first nest stores */
+        uint32_t count = 0, at, inner;
+#define OP(o, a, v) (c[count++] = (O){(uint8_t)(o), (uint32_t)(a), (double)(v)})
+        for (uint32_t h = 0; h < HANDLERS; ++h) {
+            handlers[h] = (H){2 * h + 1, count, 0};
+            OP(C, 0, 5), OP(ST, N, 0), OP(C, 0, 0), OP(ST, M, 0), OP(C, 0, 0), OP(ST, S_, 0);
+            if (shape)
+                for (int r = 0; r < 3; ++r) OP(C, 0, r), OP(C, 0, 10 * r), OP(LA, KS, 0);
+            OP(C, 0, 0), OP(C, 0, 3), at = count, OP(LOOP_, I_, 0);
+            for (uint32_t k = 0; k < from + h; ++k) OP(C, 0, k + 1), OP(ST, S_, 0);
+            if (!shape) OP(L, N, 0), OP(C, 0, 2), OP(DIV, 0, 0), OP(ST, N, 0);
+            else {
+                OP(L, N, 0), OP(C, 0, 1), OP(ADD, 0, 0), OP(ST, N, 0), OP(C, 0, 0), OP(C, 0, 3), inner = count, OP(LOOP_, J_, 0);
+                OP(LL_, J_, 0), OP(FIND_, KS, 0), OP(IG, ITEM(KS, 1), 0), OP(ST, M, 0);
+                c[inner].arg = (uint32_t)J_ | (count - inner - 1) << 16;
+            }
+            c[at].arg = (uint32_t)I_ | (count - at - 1) << 16;
+            handlers[h].length = count - handlers[h].start;
+        }
+#undef OP
+        CHECK(count <= LEN(c));
+        const Spec spec = {nums, 3, inputs, HANDLERS, NULL, 0, handlers, HANDLERS, c, count, NULL, 0, shape ? states : NULL, shape ? 1u : 0u,
+                           NULL, 0, NULL, 0, shape ? records : NULL, shape ? 1u : 0u, NULL, 0};
+        static struct { PureResult result; uint64_t work, begun; double v[3]; } got[2][HANDLERS];
+        bool tiered = false;
+        for (int alone = 0; alone < 2; ++alone) {
+            if (alone) setenv("PURE_JIT", "0", 1);
+            else unsetenv("PURE_JIT");
+            if (load(spec, &module_a) != PURE_OK) { fprintf(stderr, "grown_values: %s\n", error); abort(); }
+            CHECK(!alone || !module_a.jit);
+            if (!alone) tiered = module_a.jit != NULL;
+            CHECK(!shape || !module_a.list_buffer[KS]); /* (no typed buffer) */
+            PureApp app;
+            CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK);
+            for (uint32_t h = 0; h < HANDLERS; ++h) {
+                uint64_t begun = 0;
+#if defined(__aarch64__) && defined(__linux__) && defined(PURE_STACK_TEST)
+                begun = pure_tier_begun;
+#endif
+                got[alone][h].result = press(&app, h);
+#if defined(__aarch64__) && defined(__linux__) && defined(PURE_STACK_TEST)
+                begun = pure_tier_begun - begun;
+#endif
+                got[alone][h].work = app.work, got[alone][h].begun = begun;
+                for (uint32_t v = 0; v < 3; ++v) got[alone][h].v[v] = app.values[v].num;
+            }
+            pure_app_stop(&app);
+            pure_module_release(&module_a);
+        }
+        for (uint32_t h = 0; h < HANDLERS; ++h) {
+            const double wanted[3] = {shape ? 8 : 0.625, shape ? 20 : 0, from + h};
+            if (got[0][h].result == PURE_OK && got[1][h].result == PURE_OK && got[0][h].work == got[1][h].work &&
+                !memcmp(got[0][h].v, got[1][h].v, sizeof(wanted)) && !memcmp(got[1][h].v, wanted, sizeof(wanted)))
+                continue;
+            fprintf(stderr, "grown_values %s, %u constants: result %d and %d, work %llu and %llu; n %g and %g (%g), m %g and %g (%g), s %g and %g\n",
+                    shape ? "key" : "power", from + h, (int)got[0][h].result, (int)got[1][h].result, (unsigned long long)got[0][h].work,
+                    (unsigned long long)got[1][h].work, got[0][h].v[0], got[1][h].v[0], wanted[0], got[0][h].v[1], got[1][h].v[1], wanted[1],
+                    got[0][h].v[2], got[1][h].v[2]);
+            abort();
+        }
+#if defined(__aarch64__) && defined(__linux__) && defined(PURE_STACK_TEST)
+        CHECK(tiered); /* (a module of no code holds nothing here) */
+        for (uint32_t h = 0; h < HANDLERS; ++h) {
+            if (!got[0][h].begun) {
+                fprintf(stderr, "grown_values %s, %u constants: the tier's code began 0 times\n", shape ? "key" : "power", from + h);
+                abort();
+            }
+            ++begun_count;
+        }
+#endif
+        (void)tiered;
+    }
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"grown_values\":{\"cases\":%u,\"begun\":%u}}\n", 2u * PARTS * HANDLERS, begun_count);
+}
+
 /* Loops (docs/design/018): LOOP counts from low up to before high with a
  * local holding the value, BREAK ends the innermost loop, walks nest, and
  * an event's list (let.name) is the event's alone. Work counts as a loop
@@ -15337,6 +15594,8 @@ int main(void) {
     loops();
     settled_facts();
     carried_kinds();
+    exact_facts();
+    grown_values();
     typed_buffers();
     buffer_budgets();
     blocks_apart();

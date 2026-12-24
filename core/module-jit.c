@@ -3031,7 +3031,7 @@ enum { V_STATE = 64, V_STACK = 96, V_STEP = 96 + PURE_MODULE_STACK + 1, STEPS = 
 
 typedef struct {
     uint8_t op, rep, kind;
-    bool integers;     /* T_DIV: whole numbers divided as integers (its one use a FLOOR, docs/design/023) */
+    bool integers;     /* T_FLOOR: of a whole a from 0 over a whole b above 0 (its a and b): integers' division (docs/design/023) */
     bool negzero;      /* T_MUL of integers: 0 times a number below 0 is -0 (checked: else it gives up) */
     bool bounded;      /* an integer its loop's opening bounds (its ends checked there: no check of its own) */
     bool proven;       /* a list access whose key or position its loop's opening found in range */
@@ -3150,7 +3150,7 @@ static int tval(Tier *t, unsigned op, unsigned rep, int a, int b, int c) {
     memset(v, 0, sizeof(*v));
     v->op = (uint8_t)op, v->rep = (uint8_t)rep, v->a = a, v->b = b, v->c = c;
     v->snap = -1, v->loop = t->cur_loop, v->var = -1, v->label = -1, v->reg = -1, v->d = -1, v->retry = -1, v->step = -1;
-    v->lo = -INFINITY, v->hi = INFINITY;
+    v->lo = -INFINITY, v->hi = INFINITY, v->zero = true; /* nothing known: any number, -0 too (a message's number) */
     int made = (int)t->val_count++;
     if (op == T_PHI) return made; /* bound at its merge */
     if (t->cur_loop < 0) { /* where the tier begins */
@@ -3958,6 +3958,13 @@ static bool tsmall(double lo, double hi) { return lo > -0x1p53 && hi < 0x1p53; }
  * no objection (a phi's way, a local's value where the tier begins), so a value never known, or one whose pass was not
  * made, leaves its readers held to nothing: a loop's local kept as an integer that the loop gives a number. A nest
  * whose facts have not settled is not the tier's. */
+/* The least size a value not 0 may have: a whole number's 1; of a number whose range holds 0 the least there is; else
+ * its range's nearer end. */
+static double tleast(const TVal *v) {
+    if (v->lo > 0 || v->hi < 0) return fmin(fabs(v->lo), fabs(v->hi));
+    return v->whole ? 1 : 0x1p-1074;
+}
+
 static void tier_facts(Tier *t) {
     for (size_t i = 0; i < t->val_count; ++i) { /* what is computed from nothing yet (optimistic: grown to what it may be) */
         TVal *v = &t->vals[i];
@@ -3988,7 +3995,7 @@ static void tier_facts(Tier *t) {
             case T_IN:
                 if (v->var == T_LIST) continue;
                 if (v->var == V_ROUND0 || v->var == V_COUNT0) whole = true, lo = 0, hi = 0x1p32 - 1, zero = false; /* checked where the tier begins */
-                else if (v->var == V_LOW0) whole = true, lo = 0, hi = 0x1p53, zero = false; /* from 0 (checked where the tier begins) */
+                else if (v->var == V_LOW0) whole = true, lo = 0, hi = 0x1p53, zero = false; /* from 0, never -0 (its sign checked where the tier begins) */
                 else if (v->kind == K_INDEX) whole = true, lo = 0, hi = 0x1p32, zero = false; /* (checked where the tier begins) */
                 else if (v->var >= 0 && v->var < V_STACK) { /* whole where every value the nest gives it is (checked where the tier begins) */
                     whole = true, lo = -0x1p53, hi = 0x1p53, zero = false;
@@ -4041,12 +4048,13 @@ static void tier_facts(Tier *t) {
                 bool negzero = (a->lo <= 0 && a->hi >= 0 && b->lo < 0) || (b->lo <= 0 && b->hi >= 0 && a->lo < 0);
                 whole = a->whole && b->whole; /* 0 times a number below 0 is -0: the code checks it */
                 v->negzero = whole && negzero;
-                zero = !whole && (negzero || a->zero || b->zero);
+                /* and a product below 0 too small to be a number is -0: of unlike signs, the least of each */
+                bool under = ((a->lo < 0 && b->hi > 0) || (a->hi > 0 && b->lo < 0)) && tleast(a) * tleast(b) == 0;
+                zero = !whole && (negzero || under || a->zero || b->zero);
                 break;
             }
             case T_DIV:
-                if (v->integers) whole = true, lo = 0, hi = a->hi, zero = false;
-                else if (b->lo > 0 || b->hi < 0) {
+                if (b->lo > 0 || b->hi < 0) {
                     double c[4] = {a->lo / b->lo, a->lo / b->hi, a->hi / b->lo, a->hi / b->hi};
                     lo = INFINITY, hi = -INFINITY;
                     for (int j = 0; j < 4; ++j) lo = fmin(lo, isnan(c[j]) ? -INFINITY : c[j]), hi = fmax(hi, isnan(c[j]) ? INFINITY : c[j]);
@@ -4056,7 +4064,8 @@ static void tier_facts(Tier *t) {
                 }
                 break;
             case T_FLOOR:
-                if (a->whole || (a->op == T_DIV && a->integers)) whole = true, lo = a->lo, hi = a->hi, zero = false;
+                if (v->integers) whole = true, lo = 0, hi = a->hi, zero = false; /* a // b: from 0 to a */
+                else if (a->whole) whole = true, lo = a->lo, hi = a->hi, zero = false;
                 else {
                     lo = floor(a->lo), hi = floor(a->hi), zero = a->zero;
                     whole = !zero && tsmall(lo, hi);
@@ -4125,22 +4134,27 @@ static void tier_reps(Tier *t) {
         if (v->d >= 0) ++t->vals[v->d].uses;
         for (unsigned w = 0; w < v->ins; ++w) ++t->vals[v->in[w]].uses;
     }
-    for (size_t i = 0; i < t->val_count; ++i) { /* floor(a / b) of whole numbers, a from 0 and b above it: an integer division */
+    for (size_t i = 0; i < t->val_count; ++i) { /* floor(a / b) of whole numbers, a from 0 and b above it: the FLOOR is an integer division of a and b */
         TVal *v = &t->vals[i];
         if (v->op != T_FLOOR || t->vals[v->a].op != T_DIV || t->vals[v->a].uses != 1) continue;
         TVal *d = &t->vals[v->a];
         const TVal *a = &t->vals[d->a], *b = &t->vals[d->b];
-        if (a->whole && b->whole && a->lo >= 0 && b->lo > 0) d->integers = true;
+        if (!(a->whole && b->whole && a->lo >= 0 && b->lo > 0)) continue;
+        /* the quotient stays the number it is, for a snapshot that holds it (made only where one is needed); neither
+         * gives up: a FLOOR never does, and a whole number over a whole one above 0 is finite */
+        v->integers = true, v->a = d->a, v->b = d->b;
+        ++t->vals[v->a].uses, ++t->vals[v->b].uses, --d->uses;
+        v->snap = d->snap = -1;
     }
     size_t made = t->val_count;
     for (size_t i = 0; i < made; ++i) { /* a number over a power of two: times its reciprocal (the same number, exactly) */
         TVal *v = &t->vals[i];
-        if (v->op != T_DIV || v->integers || t->vals[v->b].op != T_CONST) continue;
+        if (v->op != T_DIV || t->vals[v->b].op != T_CONST) continue;
         double b = t->vals[v->b].num;
-        int exp;
+        int exp, divisor = v->b;
         if (fabs(frexp(b, &exp)) != 0.5 || !(fabs(b) >= 0x1p-1000 && fabs(b) <= 0x1p1000)) continue;
-        int c = tconst(t, 1 / b); /* where the tier begins */
-        t->vals[c].uses = 1, --t->vals[v->b].uses;
+        int c = tconst(t, 1 / b); /* where the tier begins (the values may move: v is not read after it) */
+        t->vals[c].uses = 1, --t->vals[divisor].uses;
         t->vals[i].op = T_MUL, t->vals[i].b = c;
     }
     tier_facts(t);
@@ -4265,6 +4279,7 @@ static void tier_steps(Tier *t) {
         if (v->op == T_FIND_GET && !lists[v->list].full) { /* by key alone: full where the tier begins */
             lists[v->list].full = true;
             (void)tlist(t, lists, v->list, L_COUNT);
+            v = &t->vals[i]; /* (the values may have moved) */
         }
         int key = v->a, column = v->c, phi = -1;
         for (size_t j = values; j < t->val_count && phi < 0; ++j) /* one for a key and a column */
@@ -5271,12 +5286,7 @@ static void tier_value(Tier *t, int vi) {
                 tfinite_check(t, r, v->retry >= 0 ? tfail(t, v->retry) : fail);
             return;
         }
-    case T_DIV:
-        if (v->integers) { /* whole a from 0 over whole b above 0: the quotient's floor */
-            put(e, 0x9AC00800 | treg(t, v->b) << 16 | treg(t, v->a) << 5 | r); /* UDIV */
-            return;
-        }
-        {
+    case T_DIV: {
             unsigned x = td(t, v->a, D0), y = td(t, v->b, D1);
             if (!(b2->lo > 0 || b2->hi < 0)) {
                 fcmp_zero(e, y);
@@ -5291,6 +5301,10 @@ static void tier_value(Tier *t, int vi) {
         else fp2(e, FNEG, r, td(t, v->a, D0));
         return;
     case T_FLOOR:
+        if (v->integers) { /* whole a from 0 over whole b above 0: the quotient's floor */
+            put(e, 0x9AC00800 | treg(t, v->b) << 16 | treg(t, v->a) << 5 | r); /* UDIV */
+            return;
+        }
         if (a->rep != R_NUM) {
             if (r != treg(t, v->a)) mov_reg(e, r, treg(t, v->a));
             return;
@@ -5434,9 +5448,11 @@ static void tier_emit(Tier *t, int entry, int fallback) {
         int v = t->entry[i];
         TVal *x = &t->vals[v];
         if (x->reg < 0) continue;
-        if (x->op == T_IN && x->var == V_LOW0) { /* the outermost count's low: from 0 */
+        if (x->op == T_IN && x->var == V_LOW0) { /* the outermost count's low: from 0, and not -0, which the sign of the number
+                                                   * in memory says of both (the integer made of -0 is 0) */
             tier_value(t, v);
-            tbnz(e, (unsigned)x->reg, 63, fallback);
+            load64(e, X16, tbase(t, B_LOOPS, X17), loop_offset(l0) + offsetof(Loop, low));
+            tbnz(e, X16, 63, fallback);
             continue;
         }
         if (x->op == T_IN && (x->var == V_COUNT0 || x->var == V_ROUND0)) { /* its rounds below 2^32 */
