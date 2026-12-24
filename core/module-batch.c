@@ -3194,15 +3194,18 @@ static bool at_once(Batch *b, Frame *frame, unsigned from, unsigned n, uint64_t 
 
 /* The batch's appends round by round, as the executor's steps make them:
  * at once where they may (at_once), tried again after a round that changed
- * a list's form (a keyed list's first items make it DENSE or HASHED). */
-static int append_items(Batch *b, Frame *frame, unsigned n, uint64_t per) {
+ * a list's form (a keyed list's first items make it DENSE or HASHED). before:
+ * where a sum faults in the last round, that sum's instruction (0: none), so
+ * that each round is the step's and the last has only the appends before it,
+ * as the executor stops at the sum. */
+static int append_items(Batch *b, Frame *frame, unsigned n, uint64_t per, uint32_t before) {
     PureApp *app = b->app;
     unsigned forms[APPENDS];
     bool again = true;
     for (unsigned r = 0; r < n; ++r) {
         if (again) {
             int how;
-            if (at_once(b, frame, r, n, per, &how)) return how;
+            if (!before && at_once(b, frame, r, n, per, &how)) return how;
             for (unsigned i = 0; i < b->append_count; ++i) forms[i] = pure_list_form(app->lists[b->m->code[b->appends[i].pc].arg]);
             again = false;
         }
@@ -3210,7 +3213,7 @@ static int append_items(Batch *b, Frame *frame, unsigned n, uint64_t per) {
         for (unsigned i = 0; i < b->append_count; ++i) {
             const Append *a = &b->appends[i];
             const uint32_t *mask = mask_lanes(b, a->mask);
-            if (mask && !mask[l]) continue;
+            if ((mask && !mask[l]) || (before && r == n - 1 && a->pc > before)) continue;
             unsigned j = l;
             if (a->sel) { /* a selection's: its lane of l (the mask holds l: among them) */
                 for (j = 0; j < a->sel_count && a->sel[j] != l; ++j);
@@ -3396,9 +3399,10 @@ static int batch_run(Frame *frame, Loop *loop, unsigned *done) {
             masks[i] = mask_lanes(b, sc->mask);
             pure_list_cells(b->app->lists[sc->list], &cells[i]);
         }
-        unsigned from_round, from_sum;
+        unsigned from_round, from_sum, sum_round = 0;
+        uint32_t sum_fault = 0; /* a sum's fault: its round and instruction (0: none) */
         sums_in_words(b, rows, es, masks, cells, &from_round, &from_sum);
-        for (unsigned r = from_round; r < n; ++r) { /* the rest round by round, as the executor adds and sets */
+        for (unsigned r = from_round; r < n && !sum_fault; ++r) { /* the rest round by round, as the executor adds and sets */
             unsigned l = round_of(b, r);
             for (unsigned i = r == from_round ? from_sum : 0; i < b->scatter_count; ++i) {
                 const Scatter *sc = &b->scatters[i];
@@ -3410,10 +3414,9 @@ static int batch_run(Frame *frame, Loop *loop, unsigned *done) {
                 if (width == 8) memcpy(&cell, (const double *)column + row, sizeof(cell));
                 else cell = width == 4 ? ((const uint32_t *)column)[row] : ((const uint8_t *)column)[row];
                 v = cell + es[i][l];
-                if (!isfinite(v)) { /* its round's fault (the event undone) */
-                    app->work += (uint64_t)r * per;
-                    frame->kind = PURE_FAULT_NON_FINITE, frame->fault_pc = sc->add;
-                    return STEP_FAULT;
+                if (!isfinite(v)) { /* its round's fault (the event undone), said once the appends before it are made */
+                    sum_round = r, sum_fault = sc->add;
+                    break;
                 }
                 bool fits = width == 8 || (v >= 0 && v < (width == 4 ? 4294967296.0 : 256.0) && v == (double)(uint32_t)v &&
                                            !(v == 0 && signbit(v)));
@@ -3433,10 +3436,17 @@ static int batch_run(Frame *frame, Loop *loop, unsigned *done) {
                 else ((uint8_t *)column)[row] = (uint8_t)v;
             }
         }
+        if (sum_fault) { /* the appends of the rounds before it, and of its round those before it: one may fault first */
+            int how = b->append_count ? append_items(b, frame, sum_round + 1, per, sum_fault) : STEP_NEXT;
+            if (how != STEP_NEXT) return how;
+            app->work += (uint64_t)sum_round * per;
+            frame->kind = PURE_FAULT_NON_FINITE, frame->fault_pc = sum_fault;
+            return STEP_FAULT;
+        }
         for (unsigned i = 0; i < b->scatter_count; ++i) pure_list_touched(b->app->lists[b->scatters[i].list]);
     }
     if (b->append_count) {
-        int how = append_items(b, frame, n, per);
+        int how = append_items(b, frame, n, per, 0);
         if (how != STEP_NEXT) return how;
     }
     if (b->filter_count) {

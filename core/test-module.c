@@ -8595,6 +8595,78 @@ static void undone_tables(void) {
     printf("{\"undone_tables\":{\"presses\":%u}}\n", (unsigned)LEN(order));
 }
 
+/* A batch whose sum of a cell is past the largest number says that fault only where no append before it faults first,
+ * and makes the appends of the rounds before it, as the executor's rounds do (core/module-batch.c: batch_run): what an
+ * event that fails says and counts is the same both ways. Each handler seeds four sums at 1.7e308 and adds 1e306 * c to
+ * sum c mod 4 for c from 0 to 39 (round 7's sum the first past the largest number), and adds item c to a keyed list in
+ * each round, after the sum or before it, with key 5 or 7 there already or neither. Each press is run by batches and by
+ * rounds alone (the batches' plans taken off), with no code, to the same result, fault, place, work and counts. */
+static void batch_sum_faults(void) {
+    enum { N, SUMS, TABLE, LL_ = PURE_OP_LOCAL_LOAD, LST_ = PURE_OP_LOCAL_STORE, LOOP_ = PURE_OP_LOOP, LF_ = PURE_OP_LIST_FIND,
+           SUB_ = PURE_OP_SUB, FL_ = PURE_OP_FLOOR };
+#define BODY(slot, length) ((uint32_t)(slot) | (uint32_t)(length) << 16)
+#define SEED {C, 0, 0}, {C, 0, 4}, {LOOP_, BODY(0, 3), 0}, {LL_, 0, 0}, {C, 0, 1.7e308}, {LA, SUMS, 0}
+#define THERE(key) {C, 0, key}, {C, 0, 0}, {LA, TABLE, 0}
+#define ROUNDS {C, 0, 0}, {C, 0, 40}, {LOOP_, BODY(1, 22), 0}, {LL_, 1, 0}, {LL_, 1, 0}, {C, 0, 4}, {DIV, 0, 0}, {FL_, 0, 0}, \
+    {C, 0, 4}, {MUL, 0, 0}, {SUB_, 0, 0}, {LST_, 2, 0}
+#define ADDED {LL_, 1, 0}, {LL_, 2, 0}, {LA, TABLE, 0}
+#define SUMMED {LL_, 2, 0}, {LF_, SUMS, 0}, {LL_, 2, 0}, {LF_, SUMS, 0}, {IG, SUMS | 1u << 16, 0}, {C, 0, 1e306}, {LL_, 1, 0}, \
+    {MUL, 0, 0}, {ADD, 0, 0}, {IS, SUMS | 1u << 16, 0}
+    static const S nums[] = {{"n", 0}};
+    static const T states[] = {{"let.sums", 3 | (uint32_t)(PURE_LIST_ROWS | 1) << 8, 0}, {"let.table", 3 | (uint32_t)(PURE_LIST_ROWS | 1) << 8, 1}};
+    static const RF sum_fields[] = {{"id", 0, 0}, {"t1", 0, 0}}, cell_fields[] = {{"at", 0, 0}, {"grp", 0, 0}};
+    static const R records[] = {{"Sum", sum_fields, 2}, {"Cell", cell_fields, 2}};
+    static const I inputs[] = {{"early", "KeyA", 0, NULL, 0}, {"late", "KeyB", 0, NULL, 0}, {"after", "KeyC", 0, NULL, 0},
+                               {"before", "KeyD", 0, NULL, 0}, {"none", "KeyE", 0, NULL, 0}};
+    static const O code[] = {
+        SEED, THERE(5), ROUNDS, SUMMED, ADDED, /* early at 0: key 5 there, the append after the sum (34) */
+        SEED, ROUNDS, SUMMED, ADDED,           /* late at 34: no key there (31) */
+        SEED, THERE(7), ROUNDS, SUMMED, ADDED, /* after at 65: key 7 there, the sum first in its round (34) */
+        SEED, THERE(7), ROUNDS, ADDED, SUMMED, /* before at 99: key 7 there, the append first in its round (34) */
+        SEED, ROUNDS, ADDED, SUMMED,           /* none at 133 (31) */
+    };
+#undef BODY
+#undef SEED
+#undef THERE
+#undef ROUNDS
+#undef ADDED
+#undef SUMMED
+    static const H handlers[] = {{1, 0, 34}, {3, 34, 31}, {5, 65, 34}, {7, 99, 34}, {9, 133, 31}};
+    static const PureFault wanted[] = {PURE_FAULT_EXISTS, PURE_FAULT_NON_FINITE, PURE_FAULT_NON_FINITE, PURE_FAULT_EXISTS,
+                                       PURE_FAULT_NON_FINITE};
+    const Spec spec = {nums, 1, inputs, LEN(inputs), NULL, 0, handlers, LEN(handlers), code, LEN(code), NULL, 0, states, 2, NULL, 0,
+                       NULL, 0, records, 2, NULL, 0};
+    CHECK(load(spec, &module_a) == PURE_OK && load(spec, &module_b) == PURE_OK);
+    pure_jit_free(module_a.jit), pure_jit_free(module_b.jit);
+    module_a.jit = module_b.jit = NULL;
+    bool batched = !getenv("PURE_BATCH") || strcmp(getenv("PURE_BATCH"), "0");
+    unsigned planned = 0;
+    for (unsigned i = 0; i < LEN(code); ++i)
+        if (module_a.code[i].op == LOOP_) {
+            planned += !!(module_a.code[i].plan & PLAN_BATCH);
+            module_b.code[i].plan &= (uint8_t)~PLAN_BATCH;
+        }
+    CHECK(planned == (batched ? 10u : 0u));
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    static const uint8_t order[] = {0, 1, 2, 3, 4, 1, 0, 4, 3, 2};
+    for (unsigned at = 0; at < LEN(order); ++at) {
+        const unsigned k = order[at];
+        PureResult ra = press(&a, k), rb = press(&b, k);
+        if (ra != rb || a.fault != b.fault || a.fault_pc != b.fault_pc || a.work != b.work || a.grown != b.grown || a.spent != b.spent) {
+            fprintf(stderr, "batch_sum_faults: press %u (%u): result %d and %d, fault %d at %u and %d at %u, work %llu and %llu, grown "
+                    "%lld and %lld, spent %lld and %lld\n", at, k, (int)ra, (int)rb, (int)a.fault, (unsigned)a.fault_pc, (int)b.fault,
+                    (unsigned)b.fault_pc, (unsigned long long)a.work, (unsigned long long)b.work, (long long)a.grown, (long long)b.grown,
+                    (long long)a.spent, (long long)b.spent);
+            abort();
+        }
+        CHECK(rb != PURE_OK && b.fault == wanted[k]);
+    }
+    pure_app_stop(&a), pure_app_stop(&b);
+    pure_module_release(&module_b);
+    printf("{\"batch_sum_faults\":{\"presses\":%u}}\n", (unsigned)LEN(order));
+}
+
 /* Loops (docs/design/018): LOOP counts from low up to before high with a
  * local holding the value, BREAK ends the innermost loop, walks nest, and
  * an event's list (let.name) is the event's alone. Work counts as a loop
@@ -15877,6 +15949,7 @@ int main(void) {
     far_moves();
     failed_growths();
     undone_tables();
+    batch_sum_faults();
     typed_buffers();
     buffer_budgets();
     blocks_apart();
