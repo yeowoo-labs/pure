@@ -8437,6 +8437,103 @@ static void far_moves(void) {
     printf("{\"far_moves\":{\"runs\":%u,\"begun\":%u}}\n", (unsigned)RUNS, begun_count);
 }
 
+/* A nest whose memory the tier cannot have is the executor's (core/module-jit.c: tier_plan, tier_registers). In a checking
+ * build each growth of an array the tier and its code make is made to fail in turn (pure_grow_fail), and the module is
+ * then loaded and run, to the answers and work of the executor alone. Its handlers: a walk whose sum takes a cell where
+ * two ways meet; n halved and an inner loop's find by key, three rounds; an index moved on in a loop; and a loop that
+ * sets n 280 times, whose nest has more values, items and snapshots than the tier's arrays first have room for (a
+ * constant and its store each: cheap code, so that every branch of the nest's code reaches where it goes). */
+static void failed_growths(void) {
+#if defined(__aarch64__) && defined(__linux__) && defined(PURE_STACK_TEST)
+    enum { N, M, XS, KS, I_ = 0, J_ = 1, A = 2, Q = 3 | 1u << 8 | XS << 16, LOOP_ = PURE_OP_LOOP, LL_ = PURE_OP_LOCAL_LOAD,
+           LS_ = PURE_OP_LOCAL_STORE, LT_ = PURE_OP_LT, EACH_ = PURE_OP_EACH, ROW_ = PURE_OP_ROW, FIND_ = PURE_OP_LIST_FIND, PRESSES = 4,
+           SETS = 280 };
+    static const S nums[] = {{"n", 0}, {"m", 0}};
+    static const T states[] = {{"let.xs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}, {"let.ks", 3 | (uint32_t)(PURE_LIST_ROWS | 1) << 8, 1}};
+    static const RF row_fields[] = {{"v", 0, 0}, {"w", 0, 0}}, key_fields[] = {{"k", 0, 0}, {"v", 0, 0}};
+    static const R records[] = {{"Row", row_fields, 2}, {"Keyed", key_fields, 2}};
+    static const I inputs[] = {{"walk", "KeyA", 0, NULL, 0}, {"find", "KeyB", 0, NULL, 0}, {"move", "KeyC", 0, NULL, 0},
+                               {"many", "KeyD", 0, NULL, 0}};
+    static O c[200 + 2 * SETS];
+    H handlers[PRESSES];
+    uint32_t count = 0, at, inner, ways[2];
+#define OP(o, a, v) (c[count++] = (O){(uint8_t)(o), (uint32_t)(a), (double)(v)})
+#define FILL(list) for (int r = 0; r < 5; ++r) OP(C, 0, r), OP(C, 0, 10 * r), OP(LA, list, 0)
+    handlers[0] = (H){1, count, 0}; /* walk: n = 0; for row in xs { a = n < 25 ? row.w : 0.5; n = n + a } */
+    OP(C, 0, 0), OP(ST, N, 0);
+    FILL(XS);
+    at = count, OP(EACH_, 0, 0), OP(L, N, 0), OP(C, 0, 25), OP(LT_, 0, 0), ways[0] = count, OP(JZ, 0, 0), OP(ROW_, XS, 0);
+    OP(IG, ITEM(XS, 1), 0), OP(LS_, A, 0), ways[1] = count, OP(JMP, 0, 0), c[ways[0]].arg = count, OP(C, 0, 0.5), OP(LS_, A, 0);
+    c[ways[1]].arg = count, OP(L, N, 0), OP(LL_, A, 0), OP(ADD, 0, 0), OP(ST, N, 0);
+    c[at].arg = WALKING(XS, count - at - 1);
+    handlers[1] = (H){3, count, 0}; /* find: n = 40; for i in 0 .. 3 { n = n / 2; for j in 0 .. 5 { m = m + ks.find(j).v } } */
+    OP(C, 0, 40), OP(ST, N, 0), OP(C, 0, 0), OP(ST, M, 0);
+    FILL(KS);
+    OP(C, 0, 0), OP(C, 0, 3), at = count, OP(LOOP_, I_, 0), OP(L, N, 0), OP(C, 0, 2), OP(DIV, 0, 0), OP(ST, N, 0);
+    OP(C, 0, 0), OP(C, 0, 5), inner = count, OP(LOOP_, J_, 0), OP(L, M, 0), OP(LL_, J_, 0), OP(FIND_, KS, 0), OP(IG, ITEM(KS, 1), 0);
+    OP(ADD, 0, 0), OP(ST, M, 0), c[inner].arg = (uint32_t)J_ | (count - inner - 1) << 16, c[at].arg = (uint32_t)I_ | (count - at - 1) << 16;
+    handlers[2] = (H){5, count, 0}; /* move: q = xs.first; for i in 0 .. 3 { q = q + 1 }; n = q's position */
+    FILL(XS);
+    OP(XF, XS, 0), OP(LS_, Q, 0);
+    OP(C, 0, 0), OP(C, 0, 3), at = count, OP(LOOP_, I_, 0), OP(LL_, Q, 0), OP(C, 0, 1), OP(XM, XS, 0), OP(LS_, Q, 0);
+    c[at].arg = (uint32_t)I_ | (count - at - 1) << 16, OP(LL_, Q, 0), OP(XN, XS, 0), OP(ST, N, 0);
+    handlers[3] = (H){7, count, 0}; /* many: n = 0; for i in 0 .. 3 { n = 1; n = 2; ...; n = 280 } */
+    OP(C, 0, 0), OP(ST, N, 0), OP(C, 0, 0), OP(C, 0, 3), at = count, OP(LOOP_, I_, 0);
+    for (int j = 1; j <= SETS; ++j) OP(C, 0, j), OP(ST, N, 0);
+    c[at].arg = (uint32_t)I_ | (count - at - 1) << 16;
+#undef OP
+#undef FILL
+    CHECK(count <= LEN(c));
+    for (uint32_t h = 0; h < PRESSES; ++h) handlers[h].length = (h + 1 < PRESSES ? handlers[h + 1].start : count) - handlers[h].start;
+    const Spec spec = {nums, 2, inputs, PRESSES, NULL, 0, handlers, PRESSES, c, count, NULL, 0, states, 2, NULL, 0, NULL, 0, records, 2, NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    unsetenv("PURE_EMIT"); /* (the emitted code is not the tier: the tier is what this holds) */
+    struct { PureResult result; uint64_t work, begun; double v[2]; } want[PRESSES], got[PRESSES];
+    uint64_t at_most = 0;
+    for (uint64_t fail = 0;; ++fail) { /* fail 0: the executor alone; then the growths, the first to fail first */
+        if (!fail) setenv("PURE_JIT", "0", 1);
+        else unsetenv("PURE_JIT");
+        pure_grows = 0, pure_grow_fail = fail;
+        if (load(spec, &module_a) != PURE_OK) { fprintf(stderr, "failed_growths: %s\n", error); abort(); }
+        const uint64_t grows = pure_grows;
+        pure_grow_fail = 0;
+        CHECK(fail || !module_a.jit); /* (the executor alone has no code) */
+        PureApp app;
+        CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK);
+        for (uint32_t k = 0; k < PRESSES; ++k) {
+            uint64_t begun = pure_tier_begun;
+            got[k].result = press(&app, k), got[k].work = app.work, got[k].begun = pure_tier_begun - begun;
+            for (uint32_t v = 0; v < 2; ++v) got[k].v[v] = app.values[v].num;
+        }
+        pure_app_stop(&app);
+        pure_module_release(&module_a);
+        if (!fail) {
+            memcpy(want, got, sizeof(want));
+            const double wanted[PRESSES][2] = {{31, 0}, {5, 300}, {3, 300}, {SETS, 300}}; /* (m as the find left it) */
+            for (uint32_t k = 0; k < PRESSES; ++k) CHECK(want[k].result == PURE_OK && !memcmp(want[k].v, wanted[k], sizeof(wanted[k])));
+            continue;
+        }
+        for (uint32_t k = 0; k < PRESSES; ++k)
+            if (got[k].result != want[k].result || got[k].work != want[k].work || memcmp(got[k].v, want[k].v, sizeof(got[k].v))) {
+                fprintf(stderr, "failed_growths: growth %llu of %llu failed, press %u: result %d, work %llu, n %g, m %g where %d, %llu, %g, %g\n",
+                        (unsigned long long)fail, (unsigned long long)grows, k, (int)got[k].result, (unsigned long long)got[k].work, got[k].v[0],
+                        got[k].v[1], (int)want[k].result, (unsigned long long)want[k].work, want[k].v[0], want[k].v[1]);
+                abort();
+            }
+        if (grows < fail) { /* nothing failed: every press began its nest's tier code */
+            for (uint32_t k = 0; k < PRESSES; ++k) CHECK(got[k].begun > 0);
+            at_most = grows;
+            break;
+        }
+    }
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"failed_growths\":{\"growths\":%llu}}\n", (unsigned long long)at_most);
+#endif
+}
+
 /* Loops (docs/design/018): LOOP counts from low up to before high with a
  * local holding the value, BREAK ends the innermost loop, walks nest, and
  * an event's list (let.name) is the event's alone. Work counts as a loop
@@ -15706,6 +15803,7 @@ int main(void) {
     exact_facts();
     grown_values();
     far_moves();
+    failed_growths();
     typed_buffers();
     buffer_budgets();
     blocks_apart();

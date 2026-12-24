@@ -47,8 +47,15 @@ typedef struct {
     bool failed;
 } Emit;
 
+#ifdef PURE_STACK_TEST
+uint64_t pure_grows, pure_grow_fail; /* (the tests: the growths made, and the one that fails, counted from 1; 0 none) */
+#endif
+
 static bool grow_array(void **array, size_t *room, size_t need, size_t size) {
     if (need <= *room) return true;
+#ifdef PURE_STACK_TEST
+    if (++pure_grows == pure_grow_fail) return false;
+#endif
     size_t next = *room ? *room : 256;
     while (next < need) next *= 2;
     void *grown = realloc(*array, next * size);
@@ -3534,8 +3541,8 @@ static void tier_round(Tier *t, int n, uint32_t at) {
     l->head = tmerge(t, n);
     TMerge *head = &t->merges[l->head];
     head->back = true;
-    int way = tway(t, l->head);
-    (void)way;
+    (void)tway(t, l->head);
+    if (t->failed) return; /* the way in, whose variables are read below, is not there */
     head = &t->merges[l->head];
     head->phis = malloc(VARS * sizeof(int));
     if (!head->phis) {
@@ -4424,14 +4431,10 @@ static void tneed_affine(Tier *t, bool *need, int *work, size_t *top, int x, int
     tneed_affine(t, need, work, top, v->b, l);
 }
 
-/* The values something needs: the items', what may give up (its snapshot's too), and their operands. */
-static void tier_needed(Tier *t, bool *need) {
-    int *work = malloc(t->val_count * sizeof(int));
+/* The values something needs: the items', what may give up (its snapshot's too), and their operands. work: room for
+ * every value (each goes on it once, as it is first needed), its caller's: nothing here fails. */
+static void tier_needed(Tier *t, bool *need, int *work) {
     size_t top = 0;
-    if (!work) {
-        t->failed = true;
-        return;
-    }
 #define NEED(v) do { int v_ = (v); if (v_ >= 0 && !need[v_]) need[v_] = true, work[top++] = v_; } while (0)
 #define NEED_SNAP(s) do { if ((s) >= 0) { const TSnap *sn = &t->snaps[s]; \
         for (int var = 0; var < VARS; ++var) if ((var < V_STACK ? tchanged(t, var, sn->vars[var]) : sn->vars[var] >= 0) && \
@@ -4492,15 +4495,18 @@ static void tier_needed(Tier *t, bool *need) {
     }
 #undef NEED
 #undef NEED_SNAP
-    free(work);
 }
 
 /* Where each value is made and last read (a value made before a loop and read in it, to the loop's end); registers by linear scan. False when they run out. */
 static bool tier_registers(Tier *t) {
     int at = 0;
     bool *need = calloc(t->val_count + 1, sizeof(bool));
-    if (!need) return false;
-    tier_needed(t, need);
+    int *order = malloc(t->val_count * sizeof(int)); /* tier_needed's work first, then the values by where they are made */
+    if (!need || !order) {
+        free(need), free(order);
+        return false;
+    }
+    tier_needed(t, need, order);
     for (size_t i = 0; i < t->val_count; ++i) t->vals[i].at = -1, t->vals[i].last = -1;
     for (size_t e = 0; e < t->entry_count; ++e) t->vals[t->entry[e]].at = at++;
     int base = at;
@@ -4586,9 +4592,7 @@ static bool tier_registers(Tier *t) {
         }
     }
     /* Linear scan: by where they are made, a register each until its last read. */
-    int *order = malloc(t->val_count * sizeof(int));
     int x_until[32], d_until[32];
-    if (!order) return false;
     size_t n = 0;
     for (size_t v = 0; v < t->val_count; ++v)
         if (t->vals[v].at >= 0 && t->vals[v].op != T_SET && need[v] && !t->vals[v].fused) order[n++] = (int)v;
@@ -5687,7 +5691,12 @@ static Tier *tier_plan(Block *k, unsigned li) {
     t->k = k, t->nest = (int)li, t->input = tier_input(k->m, k->block);
     const LoopAt *l0 = &k->loops[li];
     t->merge_at = malloc((l0->end - l0->start + 1) * sizeof(int));
-    if (!t->merge_at || !tier_nest(t, li)) {
+    /* The arrays the builder writes through, there before it begins: where one cannot grow later, what it writes lands
+     * in what is there, of a plan given up (t->failed). */
+    if (!t->merge_at || !tier_nest(t, li) || !grow_array((void **)&t->vals, &t->val_room, 1, sizeof(*t->vals)) ||
+        !grow_array((void **)&t->items, &t->item_room, 1, sizeof(*t->items)) ||
+        !grow_array((void **)&t->merges, &t->merge_room, 1, sizeof(*t->merges)) ||
+        !grow_array((void **)&t->snaps, &t->snap_room, 1, sizeof(*t->snaps))) {
         tier_free(t);
         free(t);
         return NULL;

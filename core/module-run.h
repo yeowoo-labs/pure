@@ -326,7 +326,7 @@ PureBack pure_emit_return(Frame *, struct Call **top);
 void pure_emit_unwind(Frame *, struct Call **top);
 #ifdef PURE_STACK_TEST
 void pure_emit_noted(Frame *, uint32_t pc, uint32_t below);
-extern uint64_t pure_tier_begun; /* (core/module-jit.c) */
+extern uint64_t pure_tier_begun, pure_grows, pure_grow_fail; /* (core/module-jit.c) */
 extern uint64_t pure_emit_steps, pure_emit_quiet, pure_whole_held, pure_emit_held; /* (pure_whole_held: the whole numbers noted that the executor's step held to their bounds) */
 #endif
 #endif
