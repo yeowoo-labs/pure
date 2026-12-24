@@ -4693,7 +4693,9 @@ static unsigned td(Tier *t, int v, unsigned scratch) {
     return scratch;
 }
 
-/* Value v as an integer in an x register: an integer's or a bool's own; a number's made whole into scratch, else to fail. */
+/* Value v as an integer in an x register: an integer's or a bool's own; a number's made whole into scratch, else to fail.
+ * A number of 2^63 comes as 2^63 - 1 (the conversion's most, which converts back to 2^63): what takes it holds it to a
+ * bound far below either (2^53, a count, a limit, 2^32, the room to a list's end) or converts it back (tier_probe). */
 static unsigned tx(Tier *t, int v, unsigned scratch, int fail) {
     Emit *e = t->k->e;
     const TVal *x = &t->vals[v];
@@ -5321,16 +5323,18 @@ static void tier_value(Tier *t, int vi) {
     case T_NOT: eor_w_one(e, r, treg(t, v->a)); return;
     case T_AND: and_w(e, r, treg(t, v->a), treg(t, v->b)); return;
     case T_OR: orr_w(e, r, treg(t, v->a), treg(t, v->b)); return;
-    case T_MOVE: { /* within its list: from 0 to its last item */
+    case T_MOVE: { /* within its list: from 0 to its last item. The step is any i64 (a number's, from tx: 2^63 as 2^63 - 1),
+                    * so it is held to what is left to the last item before it is added, as the executor's minimum holds
+                    * the sum: the sum is then no more than the last, and ADDS's flags say "above 0" of the sum itself */
         unsigned at = treg(t, v->a), by = tx(t, v->b, X1, fail), count = treg(t, v->c);
-        add_reg(e, X16, at, by);
         sub_imm(e, X17, count, 1);
         cmp_imm(e, count, 0);
-        csel(e, X17, XZR, X17, EQ);
-        cmp_reg(e, X16, X17);
-        csel(e, X16, X16, X17, LT);
-        cmp_imm(e, X16, 0);
-        csel(e, r, X16, XZR, GT);
+        csel(e, X17, XZR, X17, EQ);                     /* x17: its last item's position (0: none) */
+        sub_reg(e, X16, X17, at);                       /* x16: how far on that is */
+        cmp_reg(e, by, X16);
+        csel(e, X16, by, X16, LT);                      /* the step, no farther */
+        put(e, 0xAB000000 | X16 << 16 | at << 5 | X16); /* ADDS x16, at, x16 */
+        csel(e, r, X16, XZR, GT);                       /* from 0 */
         return;
     }
     case T_GET: { /* by position: below the count (a walk's own place is), its cell (one or four bytes) */

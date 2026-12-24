@@ -8328,6 +8328,115 @@ static void grown_values(void) {
     printf("{\"grown_values\":{\"cases\":%u,\"begun\":%u}}\n", 2u * PARTS * HANDLERS, begun_count);
 }
 
+/* An index moved on stays within its list, from 0 to its last item, however far it is moved (core/module-jit.c, T_MOVE): a
+ * number's step comes to the tier's code as any 64-bit integer, 2^63 as 2^63 - 1, and the sum of a position and such a
+ * step is no 64-bit integer. move fills xs with `items` items and, three rounds, sets p to its first and moves p on by
+ * `from` and then by `by`, each a message's number, and n is p's position; steps moves on by a round's integer and by 2.
+ * Each run is as the module loads and on the executor alone, to the same result, fault, place, work and n (its 8 bytes),
+ * and to C's answer; in a checking build each begins a nest's tier code. */
+static double moved_on(double at, double by, double items) {
+    double last = items ? items - 1 : 0, to = at + by;
+    return to > last ? last : to > 0 ? to : 0;
+}
+
+static void far_moves(void) {
+    enum { N, XS, P = 0 | 1u << 8 | XS << 16, LOOP_ = PURE_OP_LOOP, LL_ = PURE_OP_LOCAL_LOAD, LS_ = PURE_OP_LOCAL_STORE, RUNS = 43 };
+    static const S nums[] = {{"n", 0}};
+    static const T states[] = {{"let.xs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}};
+    static const RF fields[] = {{"v", 0, 0}, {"w", 0, 0}};
+    static const R records[] = {{"Two", fields, 2}};
+    static const F three[] = {{"from", PURE_FIELD_NUMBER}, {"by", PURE_FIELD_NUMBER}, {"items", PURE_FIELD_NUMBER}};
+    static const I inputs[] = {{"move", NULL, PURE_KIND_MESSAGE, three, 3}, {"steps", "KeyS", 0, NULL, 0}};
+    static const O c[] = {
+        /* move: for i in 0 .. items { xs.add(i, 0) }; p = xs.first; for r in 0 .. 3 { p = xs.first; p moved on by from;
+         * p moved on by by }; n = p's position */
+        {C, 0, 0}, {FIELD, 2, 0}, {LOOP_, 3 | 3u << 16, 0}, {LL_, 3, 0}, {C, 0, 0}, {LA, XS, 0}, {XF, XS, 0}, {LS_, P, 0},
+        {C, 0, 0}, {C, 0, 3}, {LOOP_, 1 | 8u << 16, 0}, {XF, XS, 0}, {LS_, P, 0}, {LL_, P, 0}, {FIELD, 0, 0}, {XM, XS, 0},
+        {FIELD, 1, 0}, {XM, XS, 0}, {LS_, P, 0}, {LL_, P, 0}, {XN, XS, 0}, {ST, N, 0},
+        /* steps: eight items; for r in 0 .. 4 { p = xs.first; p moved on by r; p moved on by 2 }; n = p's position */
+        {C, 0, 0}, {C, 0, 8}, {LOOP_, 3 | 3u << 16, 0}, {LL_, 3, 0}, {C, 0, 0}, {LA, XS, 0}, {XF, XS, 0}, {LS_, P, 0},
+        {C, 0, 0}, {C, 0, 4}, {LOOP_, 1 | 8u << 16, 0}, {XF, XS, 0}, {LS_, P, 0}, {LL_, P, 0}, {LL_, 1, 0}, {XM, XS, 0},
+        {C, 0, 2}, {XM, XS, 0}, {LS_, P, 0}, {LL_, P, 0}, {XN, XS, 0}, {ST, N, 0}};
+    const H handlers[] = {{1, 0, 22}, {3, 22, 22}};
+    const Spec spec = {nums, 1, inputs, 2, NULL, 0, handlers, 2, c, LEN(c), NULL, 0, states, 1, NULL, 0, NULL, 0, records, 1, NULL, 0};
+    /* {items, from, by}; items < 0: the steps handler */
+    static const double runs[RUNS][3] = {
+        {1100, 1, 0x1p63}, {1100, 1024, 0x1p63 - 1024}, {1100, 1099, 0x1p63}, /* (a sum of 2^63 and more) */
+        {1100, 1023, 0x1p63 - 1024}, {1100, 0, 0x1p63}, {1100, 5, 0x1p62}, {1100, 5, 0x1p53}, {1100, 5, 0x1p53 - 1},
+        {1100, 7, -0x1p63}, {1100, 1099, -0x1p63}, {1100, 7, -0x1p62}, {1100, 7, -0x1p53},
+        {1100, 7, 3}, {1100, 7, -3}, {1100, 7, -7}, {1100, 7, -8}, {1100, 7, 1092}, {1100, 7, 1093}, {1100, 0, 0}, {1100, 2000, -1},
+        {1, 0, 5}, {1, 0, -5}, {1, 0, 0x1p63}, {0, 0, 5}, {0, 3, -1}, {0, 1, 0x1p63},
+        {1100, 7, 0x1p64}, {1100, 7, -0x1p64}, {1100, 7, 0x1p63 + 2048}, {1100, 7, -0x1p63 - 2048}, {1100, 7, 1e300},
+        {1100, 7, -1e300}, {1100, 7, -0.0}, {1100, 7, 0.5}, {1100, 0.5, 1}, /* (no 64-bit integer: the executor's; 0.5 faults) */
+        {-1, 0, 0}, {1100, 0x1p63, 0}, {1100, 0x1p63, -0x1p63}, {1100, -0x1p63, 0x1p63}, {1100, 1, 0x1p63 - 1024},
+        {1100, 3, 0x1p63 - 2048}, {2, 1, 0x1p63}, {-1, 0, 0}};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    unsetenv("PURE_EMIT"); /* (the emitted code is not the tier: the tier is what this holds) */
+    static struct { PureResult result; PureFault fault; uint32_t pc; uint64_t work, begun; double n; } got[2][RUNS];
+    bool tiered = false;
+    for (int alone = 0; alone < 2; ++alone) {
+        if (alone) setenv("PURE_JIT", "0", 1);
+        else unsetenv("PURE_JIT");
+        if (load(spec, &module_a) != PURE_OK) { fprintf(stderr, "far_moves: %s\n", error); abort(); }
+        CHECK(!alone || !module_a.jit);
+        if (!alone) tiered = module_a.jit != NULL;
+        CHECK(!module_a.list_buffer[XS] && module_a.input[0].prefix == 24); /* (no typed buffer; three numbers) */
+        PureApp app;
+        CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK);
+        for (uint32_t k = 0; k < RUNS; ++k) {
+            uint64_t begun = 0;
+#if defined(__aarch64__) && defined(__linux__) && defined(PURE_STACK_TEST)
+            begun = pure_tier_begun;
+#endif
+            const double payload[3] = {runs[k][1], runs[k][2], runs[k][0]};
+            got[alone][k].result = runs[k][0] < 0 ? press(&app, 1) : pure_app_message(&app, 0, (PureSpan){(const unsigned char *)payload, 24});
+#if defined(__aarch64__) && defined(__linux__) && defined(PURE_STACK_TEST)
+            begun = pure_tier_begun - begun;
+#endif
+            got[alone][k].fault = app.fault, got[alone][k].pc = app.fault_pc, got[alone][k].work = app.work, got[alone][k].begun = begun;
+            got[alone][k].n = app.values[N].num;
+        }
+        pure_app_stop(&app);
+        pure_module_release(&module_a);
+    }
+    double n = 0;
+    unsigned faults = 0, begun_count = 0;
+    bool wrong = false;
+    for (uint32_t k = 0; k < RUNS; ++k) {
+        const double *run = runs[k];
+        const bool faults_here = run[1] != floor(run[1]) || run[2] != floor(run[2]);
+        if (!faults_here) n = run[0] < 0 ? 5 : moved_on(moved_on(0, run[1], run[0]), run[2], run[0]);
+        bool same = got[0][k].result == got[1][k].result && got[0][k].fault == got[1][k].fault && got[0][k].pc == got[1][k].pc &&
+                    got[0][k].work == got[1][k].work && !memcmp(&got[0][k].n, &got[1][k].n, 8) && !memcmp(&got[1][k].n, &n, 8) &&
+                    (faults_here ? got[1][k].fault == PURE_FAULT_LIMIT && got[1][k].pc == (run[1] != floor(run[1]) ? 15u : 17u)
+                                 : got[1][k].result == PURE_OK);
+        faults += faults_here;
+        if (!same) {
+            fprintf(stderr, "far_moves {%g, %g, %g}: result %d and %d, fault %d at %u and %d at %u, work %llu and %llu, n %.17g and %.17g (C %.17g)\n",
+                    run[0], run[1], run[2], (int)got[0][k].result, (int)got[1][k].result, (int)got[0][k].fault, got[0][k].pc,
+                    (int)got[1][k].fault, got[1][k].pc, (unsigned long long)got[0][k].work, (unsigned long long)got[1][k].work, got[0][k].n,
+                    got[1][k].n, n);
+            wrong = true;
+            continue;
+        }
+#if defined(__aarch64__) && defined(__linux__) && defined(PURE_STACK_TEST)
+        if (tiered && !got[0][k].begun) {
+            fprintf(stderr, "far_moves {%g, %g, %g}: the tier's code began 0 times\n", run[0], run[1], run[2]);
+            abort();
+        }
+        begun_count += tiered;
+#endif
+    }
+    (void)tiered;
+    if (wrong) abort();
+    CHECK(faults == 2);
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"far_moves\":{\"runs\":%u,\"begun\":%u}}\n", (unsigned)RUNS, begun_count);
+}
+
 /* Loops (docs/design/018): LOOP counts from low up to before high with a
  * local holding the value, BREAK ends the innermost loop, walks nest, and
  * an event's list (let.name) is the event's alone. Work counts as a loop
@@ -15596,6 +15705,7 @@ int main(void) {
     carried_kinds();
     exact_facts();
     grown_values();
+    far_moves();
     typed_buffers();
     buffer_budgets();
     blocks_apart();
