@@ -3095,6 +3095,32 @@ static unsigned chunk_of(const Batch *b, const Val *v, const uint32_t *mask, uns
     return k;
 }
 
+/* An append's items of the rounds from to to (to not among them), in their
+ * rounds' order: how many, and where its list is keyed (key >= 0) their
+ * keys in keys. */
+static size_t items_of(Batch *b, const Append *a, int key, unsigned from, unsigned to, double *keys) {
+    const uint32_t *mask = mask_lanes(b, a->mask);
+    size_t count = 0;
+    if (a->sel) { /* a selection's: its lanes, in their rounds' order */
+        for (unsigned k = 0; k < a->sel_count; ++k) {
+            unsigned j = b->reverse ? a->sel_count - 1 - k : k, round = round_of(b, a->sel[j]);
+            if (round < from || round >= to) continue;
+            if (key >= 0) keys[count] = lane_of(&a->cells[key], j);
+            ++count;
+        }
+    } else if (!mask) {
+        count = to - from;
+        if (key >= 0) rounds_of(b, &a->cells[key], from, to - from, keys);
+    } else
+        for (unsigned r = from; r < to; ++r) {
+            unsigned l = round_of(b, r);
+            if (!mask[l]) continue;
+            if (key >= 0) keys[count] = lane_of(&a->cells[key], l);
+            ++count;
+        }
+    return count;
+}
+
 /* The batch's appends from round from on at once, each list's items by
  * one call a chunk (pure_list_add_many), when every list takes its items
  * so and the memory budget takes them all (each item only grows what the
@@ -3114,36 +3140,20 @@ static bool at_once(Batch *b, Frame *frame, unsigned from, unsigned n, uint64_t 
         if (!(m->state_flags[arg] & PURE_LIST_ROWS >> 8) || m->state_indexed[arg]) return false; /* an event's list, no index into it */
         for (unsigned j = 0; j < i; ++j)
             if (m->code[b->appends[j].pc].arg == arg) return false; /* two appends to one list: their items in turn */
-        const uint32_t *mask = mask_lanes(b, a->mask);
-        size_t count = 0, s, e;
-        if (a->sel) { /* a selection's: its lanes, in their rounds' order */
-            for (unsigned k = 0; k < a->sel_count; ++k) {
-                unsigned j = b->reverse ? a->sel_count - 1 - k : k;
-                if (round_of(b, a->sel[j]) < from) continue;
-                if (key >= 0) keys[count] = lane_of(&a->cells[key], j);
-                ++count;
-            }
-        } else if (!mask) {
-            count = n - from;
-            if (key >= 0) rounds_of(b, &a->cells[key], from, n - from, keys);
-        } else
-            for (unsigned r = from; r < n; ++r) {
-                unsigned l = round_of(b, r);
-                if (!mask[l]) continue;
-                if (key >= 0) keys[count] = lane_of(&a->cells[key], l);
-                ++count;
-            }
+        size_t count = items_of(b, a, key, from, n, keys), s, e;
         if (!pure_list_takes(app->lists[arg], key, count, keys, &s, &e)) return false;
         stored += s, extra += e;
     }
     if ((app->memory && app->grown + (int64_t)stored > (int64_t)app->memory) || app->spent + (int64_t)(stored + extra) > (int64_t)app->room)
         return false; /* it runs out at some round: there, round by round */
     unsigned fault = n, faulting = 0;
+    size_t made[APPENDS], had_of[APPENDS];
     for (unsigned i = 0; i < b->append_count; ++i) {
         const Append *a = &b->appends[i];
         PureList *list = app->lists[m->code[a->pc].arg];
         const uint32_t *mask = mask_lanes(b, a->mask);
         size_t was = pure_list_size(list), had = pure_list_extra(list);
+        made[i] = 0, had_of[i] = had;
         double cells[PURE_RECORD_FIELDS][CHUNK];
         const double *fields[PURE_RECORD_FIELDS];
         unsigned rounds[CHUNK];
@@ -3175,6 +3185,7 @@ static bool at_once(Batch *b, Frame *frame, unsigned from, unsigned n, uint64_t 
                 *how = STEP_REFUSED;
                 return true;
             }
+            made[i] += added;
             if (added < count) { /* its key there already: the executor's fault at that round, unless one comes before it */
                 if (rounds[added] < fault) fault = rounds[added], faulting = i;
                 break;
@@ -3184,7 +3195,19 @@ static bool at_once(Batch *b, Frame *frame, unsigned from, unsigned n, uint64_t 
         app->spent += (int64_t)(pure_list_size(list) + pure_list_extra(list)) - (int64_t)(was + had);
     }
     *how = STEP_NEXT;
-    if (fault < n) { /* the event's undone: only the fault and the work so far tell */
+    if (fault < n) { /* the event's undone: only the fault, the work so far and what it counts tell */
+        for (unsigned i = 0; b->append_count > 1 && i < b->append_count; ++i) {
+            /* each list counted as the executor's steps grow it, by its items of the rounds before the fault and, where it
+             * comes before the faulting append, of the fault's round: a list added to before another's fault was found,
+             * or after it in a chunk that runs past it, has more */
+            const Append *a = &b->appends[i];
+            uint32_t arg = m->code[a->pc].arg;
+            int key = m->state_key[arg] ? (int)m->state_key[arg] - 1 : -1;
+            size_t kept = items_of(b, a, key, from, fault + (i < faulting), keys), items, table;
+            if (kept >= made[i]) continue;
+            pure_list_kept(app->lists[arg], had_of[i], made[i], kept, keys, &items, &table);
+            app->grown -= (int64_t)items, app->spent -= (int64_t)(items + table);
+        }
         app->work += (uint64_t)fault * per;
         frame->kind = PURE_FAULT_EXISTS, frame->fault_pc = b->appends[faulting].pc, frame->sp = 0;
         *how = STEP_FAULT;

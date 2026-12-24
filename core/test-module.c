@@ -8595,6 +8595,71 @@ static void undone_tables(void) {
     printf("{\"undone_tables\":{\"presses\":%u}}\n", (unsigned)LEN(order));
 }
 
+/* An event undone after its batch found a key there already in one of two lists has both lists counted as the
+ * executor's rounds grow them (core/module-batch.c: at_once): what it counts, and the bits a cleared dense list keeps
+ * for the events after it, are the same both ways. "two" adds keys 0 and 103 to js, then in a batch of 32 rounds
+ * ks.add(Keyed { 8 * i, i }) and js.add(Keyed { i + 100, i }): round 3's js.add faults after round 3's ks.add (both
+ * lists dense, whose keys a batch adds at once; ks's bits are one word by rounds, four were all 32 added); "owt" the
+ * same with js.add first in each round, so that round 3's ks.add is not made; "fill" adds the 32 items of ks alone (its
+ * bits grown to four words) and n = n + 1. Each press is run by batches and by rounds alone (the batch plans taken
+ * off), with no code, to the same result, fault, place, work and counts. */
+static void undone_lists(void) {
+    enum { N, KS, JS, LOOP_ = PURE_OP_LOOP, LL_ = PURE_OP_LOCAL_LOAD };
+#define BODY(slot, length) ((uint32_t)(slot) | (uint32_t)(length) << 16)
+    static const S nums[] = {{"n", 0}};
+    static const T states[] = {{"let.ks", 3 | (uint32_t)(PURE_LIST_ROWS | 1) << 8, 0}, {"let.js", 3 | (uint32_t)(PURE_LIST_ROWS | 1) << 8, 0}};
+    static const RF key_fields[] = {{"k", 0, 0}, {"v", 0, 0}};
+    static const R records[] = {{"Keyed", key_fields, 2}};
+    static const I inputs[] = {{"two", "KeyA", 0, NULL, 0}, {"owt", "KeyB", 0, NULL, 0}, {"fill", "KeyC", 0, NULL, 0}};
+    static const O code[] = {
+        /* two: js.add(Keyed { 0, 0 }); js.add(Keyed { 103, 0 });
+         *      for i in 0 .. 32 { ks.add(Keyed { 8 * i, i }); js.add(Keyed { i + 100, i }) } (19) */
+        {C, 0, 0}, {C, 0, 0}, {LA, JS, 0}, {C, 0, 103}, {C, 0, 0}, {LA, JS, 0}, {C, 0, 0}, {C, 0, 32}, {LOOP_, BODY(0, 10), 0},
+        {LL_, 0, 0}, {C, 0, 8}, {MUL, 0, 0}, {LL_, 0, 0}, {LA, KS, 0}, {LL_, 0, 0}, {C, 0, 100}, {ADD, 0, 0}, {LL_, 0, 0}, {LA, JS, 0},
+        /* owt at 19: the same with js.add first (19) */
+        {C, 0, 0}, {C, 0, 0}, {LA, JS, 0}, {C, 0, 103}, {C, 0, 0}, {LA, JS, 0}, {C, 0, 0}, {C, 0, 32}, {LOOP_, BODY(0, 10), 0},
+        {LL_, 0, 0}, {C, 0, 100}, {ADD, 0, 0}, {LL_, 0, 0}, {LA, JS, 0}, {LL_, 0, 0}, {C, 0, 8}, {MUL, 0, 0}, {LL_, 0, 0}, {LA, KS, 0},
+        /* fill at 38: for i in 0 .. 32 { ks.add(Keyed { 8 * i, i }) }; n = n + 1 (12) */
+        {C, 0, 0}, {C, 0, 32}, {LOOP_, BODY(0, 5), 0}, {LL_, 0, 0}, {C, 0, 8}, {MUL, 0, 0}, {LL_, 0, 0}, {LA, KS, 0},
+        {L, N, 0}, {C, 0, 1}, {ADD, 0, 0}, {ST, N, 0},
+    };
+#undef BODY
+    static const H handlers[] = {{1, 0, 19}, {3, 19, 19}, {5, 38, 12}};
+    const Spec spec = {nums, 1, inputs, LEN(inputs), NULL, 0, handlers, LEN(handlers), code, LEN(code), NULL, 0, states, 2, NULL, 0,
+                       NULL, 0, records, 1, NULL, 0};
+    CHECK(load(spec, &module_a) == PURE_OK && load(spec, &module_b) == PURE_OK);
+    pure_jit_free(module_a.jit), pure_jit_free(module_b.jit);
+    module_a.jit = module_b.jit = NULL;
+    static const uint32_t loops[] = {8, 27, 40};
+    bool batched = !getenv("PURE_BATCH") || strcmp(getenv("PURE_BATCH"), "0");
+    for (unsigned i = 0; i < LEN(loops); ++i) {
+        CHECK(module_a.code[loops[i]].op == LOOP_ && !(module_a.code[loops[i]].plan & PLAN_BATCH) == !batched);
+        module_b.code[loops[i]].plan &= (uint8_t)~PLAN_BATCH;
+    }
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    static const uint8_t order[] = {0, 2, 1, 2, 0, 1, 2, 2};
+    unsigned faults = 0;
+    for (unsigned at = 0; at < LEN(order); ++at) {
+        const unsigned k = order[at];
+        PureResult ra = press(&a, k), rb = press(&b, k);
+        if (ra != rb || a.fault != b.fault || a.fault_pc != b.fault_pc || a.work != b.work || a.grown != b.grown || a.spent != b.spent ||
+            a.values[N].num != b.values[N].num) {
+            fprintf(stderr, "undone_lists: press %u (%u): result %d and %d, fault %d at %u and %d at %u, work %llu and %llu, grown %lld and %lld, "
+                    "spent %lld and %lld, n %g and %g\n", at, k, (int)ra, (int)rb, (int)a.fault, (unsigned)a.fault_pc, (int)b.fault,
+                    (unsigned)b.fault_pc, (unsigned long long)a.work, (unsigned long long)b.work, (long long)a.grown, (long long)b.grown,
+                    (long long)a.spent, (long long)b.spent, a.values[N].num, b.values[N].num);
+            abort();
+        }
+        CHECK((k == 2) == (rb == PURE_OK));
+        faults += rb != PURE_OK;
+    }
+    CHECK(faults == 4 && a.values[N].num == 4);
+    pure_app_stop(&a), pure_app_stop(&b);
+    pure_module_release(&module_b);
+    printf("{\"undone_lists\":{\"presses\":%u}}\n", (unsigned)LEN(order));
+}
+
 /* A batch whose sum of a cell is past the largest number says that fault only where no append before it faults first,
  * and makes the appends of the rounds before it, as the executor's rounds do (core/module-batch.c: batch_run): what an
  * event that fails says and counts is the same both ways. Each handler seeds four sums at 1.7e308 and adds 1e306 * c to
@@ -15949,6 +16014,7 @@ int main(void) {
     far_moves();
     failed_growths();
     undone_tables();
+    undone_lists();
     batch_sum_faults();
     typed_buffers();
     buffer_budgets();

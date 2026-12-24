@@ -1939,6 +1939,25 @@ bool pure_list_takes(const PureList *list, int key, size_t n, const double *keys
     return true;
 }
 
+void pure_list_kept(PureList *list, size_t had, size_t made, size_t kept, const double *keys, size_t *items, size_t *table) {
+    size_t steps = had / sizeof(*list->members), count = list->count - made;
+    *items = (made - kept) * list->layout.number_bytes;
+    if (list->form == DENSE && list->bitmap) { /* grown for the largest kept key, as dense_add grows them key after key */
+        size_t top = 0;
+        for (size_t i = 0; i < kept; ++i)
+            if ((size_t)keys[i] > top) top = (size_t)keys[i];
+        if (kept && top / 64 >= steps)
+            for (steps = steps ? steps : 1; steps <= top / 64;) steps *= 2;
+    } else if (list->form == HASHED) /* doubled where the next item would fill it */
+        for (size_t c = count; c < count + kept; ++c)
+            if (hashed_full(c + 1, steps)) steps *= 2;
+    *table = (list->member_capacity - steps) * sizeof(*list->members);
+    if (list->form == DENSE && list->bitmap && steps && steps < list->member_capacity) {
+        uint64_t *fewer = realloc(list->members, steps * sizeof(*fewer));
+        if (fewer) list->members = fewer, list->member_capacity = steps;
+    }
+}
+
 /* n numbers into a column of cells bytes wide from row at on. */
 static void column_out(void *column, uint8_t bytes, size_t at, const double *values, size_t n) {
     switch (bytes) {

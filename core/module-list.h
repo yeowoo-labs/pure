@@ -256,6 +256,16 @@ bool pure_list_takes(const PureList *, int key, size_t n, const double *keys, si
  * (its columns grown and widened once): how many went in before one whose
  * key it had already (n: all of them); SIZE_MAX when memory ran out. */
 size_t pure_list_add_many(PureList *, size_t n, const double *const *fields);
+/* A list a batch added made items to at once (pure_list_add_many), its
+ * table's bytes had before them (pure_list_extra), of which the executor's
+ * steps would have added the first kept alone (keys: theirs, where it is
+ * keyed): another list's key there already ended the event at an earlier
+ * round. The event is undone and the list emptied as it ends, so its items
+ * past those are not read again; what is counted is the steps': *items and
+ * *table, the bytes it holds past what they would have grown it to, and a
+ * DENSE list's bits, which a cleared list keeps, cut to as many words as
+ * they would have made. */
+void pure_list_kept(PureList *, size_t had, size_t made, size_t kept, const double *keys, size_t *items, size_t *table);
 /* What it keeps its items in now: 0 a tree, 1 FLAT arrays, 2 DENSE (for tests and counts). */
 unsigned pure_list_form(const PureList *);
 /* A new event's list with the items of one in FLAT arrays, not keyed, its cells numbers, bools and integers: its
