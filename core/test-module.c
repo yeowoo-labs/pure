@@ -8555,7 +8555,7 @@ static void loops(void) {
     constants[1] = page;
     static const I inputs[] = {KEY("sum", "KeyS"), KEY("brk", "KeyB"), KEY("nest", "KeyN"), KEY("seen", "KeyE"),
                                KEY("huge", "KeyH"), KEY("pages", "KeyP"), KEY("wide", "KeyI"), KEY("frac", "KeyF"),
-                               KEY("idle", "KeyZ"), KEY("add", "KeyA"), KEY("mid", "KeyM")};
+                               KEY("idle", "KeyZ"), KEY("add", "KeyA"), KEY("mid", "KeyM"), KEY("short", "KeyO")};
     O code[] = {
         /* sum: s = 0; for i in 0 .. n { s = s + i } (9) */
         {C, 0, 0}, {ST, S_, 0}, {C, 0, 0}, {L, N, 0}, {LOOP, BODY(0, 4), 0}, {L, S_, 0}, {LL, 0, 0}, {ADD, 0, 0}, {ST, S_, 0},
@@ -8592,12 +8592,18 @@ static void loops(void) {
         {LOOP, BODY(0, 12), 0}, {LL, 1, 0}, {C, 0, 3}, {PURE_OP_MUL, 0, 0}, {LL, 1, 0}, {C, 0, 5}, {PURE_OP_LOCAL_STORE, 1, 0},
         {PURE_OP_SUB, 0, 0}, {PURE_OP_LOCAL_STORE, 2, 0}, {LL, 3, 0}, {LL, 2, 0}, {ADD, 0, 0}, {PURE_OP_LOCAL_STORE, 3, 0},
         {LL, 3, 0}, {ST, S_, 0},
+        /* short at 121: a = 0; x = 1; for i in 0 .. 40 { t = x - i * i, with x = 5 set while x waits on the stack;
+         * a = a + t }; s = a (21): 1 + 39 * 5 - (1 + 4 + ... + 39^2) = -20344 */
+        {C, 0, 0}, {PURE_OP_LOCAL_STORE, 3, 0}, {C, 0, 1}, {PURE_OP_LOCAL_STORE, 1, 0}, {C, 0, 0}, {C, 0, 40},
+        {LOOP, BODY(0, 12), 0}, {LL, 1, 0}, {C, 0, 5}, {PURE_OP_LOCAL_STORE, 1, 0}, {LL, 0, 0}, {LL, 0, 0}, {PURE_OP_MUL, 0, 0},
+        {PURE_OP_SUB, 0, 0}, {PURE_OP_LOCAL_STORE, 2, 0}, {LL, 3, 0}, {LL, 2, 0}, {ADD, 0, 0}, {PURE_OP_LOCAL_STORE, 3, 0},
+        {LL, 3, 0}, {ST, S_, 0},
     };
     code[77] = IC(INT64_MAX - 3);
     code[78] = IC(INT64_MAX);
     code[85] = IC(INT64_MAX - 1);
     static const H handlers[] = {{1, 0, 9}, {3, 9, 14}, {5, 23, 23}, {7, 46, 15}, {9, 61, 7}, {11, 68, 7},
-                                 {13, 75, 13}, {15, 88, 3}, {17, 91, 3}, {19, 94, 6}, {21, 100, 21}};
+                                 {13, 75, 13}, {15, 88, 3}, {17, 91, 3}, {19, 94, 6}, {21, 100, 21}, {23, 121, 21}};
     Spec spec = {nums, 2, inputs, LEN(inputs), NULL, 0, handlers, LEN(handlers), code, LEN(code), NULL, 0, states, 3,
                  constants, 2, NULL, 0, records, 2, NULL, 0};
     CHECK(load(spec, &module_a) == PURE_OK);
@@ -8614,6 +8620,7 @@ static void loops(void) {
     CHECK(press(&app, 3) == PURE_OK && app.values[S_].num == 3); /* each event's own */
     CHECK(press(&app, 6) == PURE_OK && app.values[S_].num == 3);
     CHECK(press(&app, 10) == PURE_OK && app.values[S_].num == 2 + 39 * 10); /* x: 1, then 5 */
+    CHECK(press(&app, 11) == PURE_OK && app.values[S_].num == -20344);
     CHECK(press(&app, 3) == PURE_OK && app.values[S_].num == 3);
     /* A loop that would not end runs out of work, by default too, and changes nothing. */
     CHECK(press(&app, 4) == PURE_LIMIT && app.fault == PURE_FAULT_WORK && app.values[S_].num == 3);
@@ -8640,10 +8647,13 @@ static void loops(void) {
     for (int k = 0; k < 10; ++k) CHECK(press(&app, 9) == PURE_OK);
     CHECK(press(&app, 0) == PURE_OK && app.values[S_].num == 45);
     CHECK(press(&app, 10) == PURE_OK && app.values[S_].num == 2 + 39 * 10);
+    CHECK(press(&app, 11) == PURE_OK && app.values[S_].num == -20344);
     CHECK(press(&app, 2) == PURE_OK && app.values[S_].num == 100 + 3 * 2 * 100);
     pure_app_stop(&app);
     /* The plan and the pass made to disagree (test-only: "mid"'s set taken for a recurrence's, as it was before):
-     * the batch finds its stack short, fails, and the rounds answer. Before, it read and wrote outside its stack. */
+     * the batch finds its stack short, fails, and the rounds answer. Before, it read and wrote outside its stack.
+     * "short" finds it short at a SUB whose other operand is of four bytes a lane, where the batch tries the
+     * operation in four bytes first: that try's failure is taken back, and the stack's stands. */
     extern bool pure_batch_test_loose;
     pure_batch_test_loose = true;
     CHECK(load(spec, &module_a) == PURE_OK);
@@ -8651,6 +8661,7 @@ static void loops(void) {
     module_a.jit = NULL;
     CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK);
     CHECK(press(&app, 10) == PURE_OK && app.values[S_].num == 2 + 39 * 10);
+    CHECK(press(&app, 11) == PURE_OK && app.values[S_].num == -20344);
     for (int k = 0; k < 10; ++k) CHECK(press(&app, 9) == PURE_OK);
     CHECK(press(&app, 0) == PURE_OK && app.values[S_].num == 45);
     pure_app_stop(&app);

@@ -573,13 +573,13 @@ static bool word_op(Batch *b, uint8_t op, Val *x, const Val *y) {
         (x->kind == LANES && !x->u32) || (y->kind == LANES && !y->u32))
         return false;
     unsigned spares = b->spare_count, buffers = b->buffers;
-    bool ux = x->kind == UNIFORM, uy = y->kind == UNIFORM;
+    bool ux = x->kind == UNIFORM, uy = y->kind == UNIFORM, failed = b->failed; /* failed: as it was before this try */
     const uint32_t *xs = ux ? NULL : words(b, x), *ys = uy ? NULL : words(b, y);
     uint32_t *out = (ux || xs) && (uy || ys) ? fresh(b) : NULL;
     unsigned ones;
     if (!out || !words_op(op, out, xs, ux ? (uint32_t)x->value : 0, ux, ys, uy ? (uint32_t)y->value : 0, uy, b->n, &ones)) {
         b->spare_count = spares, b->buffers = buffers; /* lanes it took back: past 2^32 or below 0 in some lane, as numbers */
-        b->failed = false;
+        b->failed = failed; /* and its own want of lanes with them (as numbers it may need fewer); a failure from before it stays */
         return false;
     }
     if (xs && xs != x->lane) b->spare[b->spare_count++] = (void *)xs; /* an affine value's lanes, made for this */
