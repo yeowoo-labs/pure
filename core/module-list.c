@@ -1970,7 +1970,7 @@ size_t pure_list_add_many(PureList *list, size_t n, const double *const *fields)
         list->count += n;
     } else if (list->form == DENSE) { /* at their keys, each set in its bits in turn: one there already ends them */
         const double *keys = fields[l->key];
-        size_t room = list->room, top = 0, row = row_width(l);
+        size_t room = list->room, top = 0, row = row_width(l), had = list->member_capacity;
         for (size_t i = 0; i < n; ++i) { /* the room dense_add would leave, key after key */
             size_t key = (size_t)keys[i], limit = 4 * (list->count + i + 1) + DENSE_SLACK / row;
             if (limit > ARRAYS_LARGE / row) limit = ARRAYS_LARGE / row;
@@ -1996,6 +1996,16 @@ size_t pure_list_add_many(PureList *list, size_t n, const double *const *fields)
             if (list->members[key / 64] & bit) break;
             list->members[key / 64] |= bit;
         }
+        if (done < n) { /* one there already: the bits' words as the step leaves them, grown for the keys before it alone (the
+                         * event is undone, and its list's table, kept, is counted by the events after it) */
+            size_t capacity = had, before = 0;
+            for (size_t i = 0; i < done; ++i)
+                if ((size_t)keys[i] > before) before = (size_t)keys[i];
+            if (done && before / 64 >= capacity)
+                for (capacity = capacity ? capacity : 1; capacity <= before / 64;) capacity *= 2;
+            uint64_t *fewer = capacity < list->member_capacity ? realloc(list->members, capacity * sizeof(*fewer)) : NULL;
+            if (fewer) list->members = fewer, list->member_capacity = capacity;
+        }
         for (unsigned f = 0; f < l->fields; ++f) {
             void *column = list->columns[f];
             const double *values = fields[f];
@@ -2007,17 +2017,21 @@ size_t pure_list_add_many(PureList *list, size_t n, const double *const *fields)
         }
         list->member_count += done;
         list->count += done;
-    } else { /* HASHED, at their keys' slots: one there already ends them */
+    } else { /* HASHED, at their keys' slots: one there already ends them, found before the table grows (as the step finds it) */
         for (; done < n; ++done) {
-            if (hashed_full(list->count + 1, list->member_capacity) && !hashed_table(list, 2 * list->member_capacity)) {
-                list->version += done;
-                list->bytes += done * l->number_bytes;
-                return SIZE_MAX;
-            }
             uint64_t bits = key_bits(fields[l->key][done]);
             size_t mask = list->member_capacity - 1, at = pure_key_slot(bits, mask);
             while (list->members[at] != VACANT && list->members[at] != bits) at = (at + 1) & mask;
             if (list->members[at] == bits) break;
+            if (hashed_full(list->count + 1, list->member_capacity)) {
+                if (!hashed_table(list, 2 * list->member_capacity)) {
+                    list->version += done;
+                    list->bytes += done * l->number_bytes;
+                    return SIZE_MAX;
+                }
+                mask = list->member_capacity - 1, at = pure_key_slot(bits, mask);
+                while (list->members[at] != VACANT) at = (at + 1) & mask;
+            }
             list->members[at] = bits;
             for (unsigned f = 0; f < l->fields; ++f) cell_out(list->columns[f], list->width[f], at, (PureCell){.num = fields[f][done]});
             ++list->member_count;

@@ -8534,6 +8534,67 @@ static void failed_growths(void) {
 #endif
 }
 
+/* An event undone after its batch found a key there already leaves its keyed list's table as the executor's rounds
+ * leave it (core/module-list.c: pure_list_add_many), so that what later events spend is the same both ways: the
+ * table of an event's list is kept for the events after it. "dense" adds key 0, then in a batch keys 0, 100, ...,
+ * 3100 (key 0 there already: the event faults); "hash" adds 102 keys out of order (a table of 128 slots, full for
+ * one more), then in a batch the first of them again; "grow" adds key 6000. Each press is run by batches and by
+ * rounds alone (the batch plans taken off), with no code, to the same result, fault, place, work and counts. */
+static void undone_tables(void) {
+    enum { N, KS, LOOP_ = PURE_OP_LOOP, LL_ = PURE_OP_LOCAL_LOAD };
+#define BODY(slot, length) ((uint32_t)(slot) | (uint32_t)(length) << 16)
+    static const S nums[] = {{"n", 0}};
+    static const T states[] = {{"let.ks", 3 | (uint32_t)(PURE_LIST_ROWS | 1) << 8, 0}};
+    static const RF key_fields[] = {{"k", 0, 0}, {"v", 0, 0}};
+    static const R records[] = {{"Keyed", key_fields, 2}};
+    static const I inputs[] = {{"dense", "KeyA", 0, NULL, 0}, {"grow", "KeyB", 0, NULL, 0}, {"hash", "KeyC", 0, NULL, 0}};
+    static const O code[] = {
+        /* dense: ks.add(Keyed { 0, 0 }); for i in 0 .. 32 { ks.add(Keyed { 100 * i, i }) } (11) */
+        {C, 0, 0}, {C, 0, 0}, {LA, KS, 0}, {C, 0, 0}, {C, 0, 32}, {LOOP_, BODY(0, 5), 0},
+        {LL_, 0, 0}, {C, 0, 100}, {MUL, 0, 0}, {LL_, 0, 0}, {LA, KS, 0},
+        /* grow at 11: ks.add(Keyed { 6000, 1 }); n = n + 1 (7) */
+        {C, 0, 6000}, {C, 0, 1}, {LA, KS, 0}, {L, N, 0}, {C, 0, 1}, {ADD, 0, 0}, {ST, N, 0},
+        /* hash at 18: for i in 0 .. 102 { ks.add(Keyed { -(i + 0.5), i }) }; for i in 0 .. 32 { the same } (18) */
+        {C, 0, 0}, {C, 0, 102}, {LOOP_, BODY(0, 6), 0}, {LL_, 0, 0}, {C, 0, 0.5}, {ADD, 0, 0}, {NEG, 0, 0}, {LL_, 0, 0}, {LA, KS, 0},
+        {C, 0, 0}, {C, 0, 32}, {LOOP_, BODY(0, 6), 0}, {LL_, 0, 0}, {C, 0, 0.5}, {ADD, 0, 0}, {NEG, 0, 0}, {LL_, 0, 0}, {LA, KS, 0},
+    };
+#undef BODY
+    static const H handlers[] = {{1, 0, 11}, {3, 11, 7}, {5, 18, 18}};
+    const Spec spec = {nums, 1, inputs, LEN(inputs), NULL, 0, handlers, LEN(handlers), code, LEN(code), NULL, 0, states, 1, NULL, 0,
+                       NULL, 0, records, 1, NULL, 0};
+    CHECK(load(spec, &module_a) == PURE_OK && load(spec, &module_b) == PURE_OK);
+    pure_jit_free(module_a.jit), pure_jit_free(module_b.jit);
+    module_a.jit = module_b.jit = NULL;
+    static const uint32_t loops[] = {5, 20, 29};
+    bool batched = !getenv("PURE_BATCH") || strcmp(getenv("PURE_BATCH"), "0");
+    for (unsigned i = 0; i < LEN(loops); ++i) {
+        CHECK(module_a.code[loops[i]].op == LOOP_ && !(module_a.code[loops[i]].plan & PLAN_BATCH) == !batched);
+        module_b.code[loops[i]].plan &= (uint8_t)~PLAN_BATCH;
+    }
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    static const uint8_t order[] = {0, 1, 0, 1, 2, 1, 2, 0, 1, 1};
+    unsigned faults = 0;
+    for (unsigned at = 0; at < LEN(order); ++at) {
+        const unsigned k = order[at];
+        PureResult ra = press(&a, k), rb = press(&b, k);
+        if (ra != rb || a.fault != b.fault || a.fault_pc != b.fault_pc || a.work != b.work || a.grown != b.grown || a.spent != b.spent ||
+            a.values[N].num != b.values[N].num) {
+            fprintf(stderr, "undone_tables: press %u (%u): result %d and %d, fault %d at %u and %d at %u, work %llu and %llu, grown %lld and %lld, "
+                    "spent %lld and %lld, n %g and %g\n", at, k, (int)ra, (int)rb, (int)a.fault, (unsigned)a.fault_pc, (int)b.fault,
+                    (unsigned)b.fault_pc, (unsigned long long)a.work, (unsigned long long)b.work, (long long)a.grown, (long long)b.grown,
+                    (long long)a.spent, (long long)b.spent, a.values[N].num, b.values[N].num);
+            abort();
+        }
+        CHECK((k == 1) == (rb == PURE_OK));
+        faults += rb != PURE_OK;
+    }
+    CHECK(faults == 5 && a.values[N].num == 5);
+    pure_app_stop(&a), pure_app_stop(&b);
+    pure_module_release(&module_b);
+    printf("{\"undone_tables\":{\"presses\":%u}}\n", (unsigned)LEN(order));
+}
+
 /* Loops (docs/design/018): LOOP counts from low up to before high with a
  * local holding the value, BREAK ends the innermost loop, walks nest, and
  * an event's list (let.name) is the event's alone. Work counts as a loop
@@ -15815,6 +15876,7 @@ int main(void) {
     grown_values();
     far_moves();
     failed_growths();
+    undone_tables();
     typed_buffers();
     buffer_budgets();
     blocks_apart();
