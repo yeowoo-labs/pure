@@ -7843,6 +7843,234 @@ static void settled_facts(void) {
     printf("{\"settled_facts\":%d}\n", (int)CASES);
 }
 
+/* A variable a nest assigns is to the tier what the module says it is, wherever the tier meets it first (core/module-jit.c,
+ * tin): an index is of its own list and a bool a bool where they enter a nest's loop, and a bool field's cell is a bool
+ * (by its position and by its key). Each handler runs as the module loads and on the executor alone, to the same
+ * result, fault, place, work and states (each state's 8 bytes), and to what is written here. In a checking build each
+ * but one begins its nest's tier code (pure_tier_begun): the one copies an index made at -0, which the tier refuses where
+ * it begins, as it refuses any local it takes as whole whose bits are no whole number's, so the generic code runs it.
+ * The lists have two fields: a list of one field and no key is a typed buffer, whose cells the tier never reads.
+ *   bools  or, not, local   a bool state or local the loop sets and reads (a state was left at 8.0 and 9.0)
+ *          oneway           set on two ways, so that where they meet the first way is the loop's own value
+ *          both             two bool states, the first true where the nest begins
+ *          break            a bool state as a BREAK leaves it
+ *          cell, localcell  `if (n < 2 ? row.f : n < 4)`: the cell of a bool field where two ways meet
+ *          found            the same by a key
+ *          seven, half      a number state beside a bool: a whole one that enters the nest at 7, and one at 2.5 that
+ *                           the loop adds halves to (a whole one at 2.5 is refused where the tier begins)
+ *   sums   cell             the same of a number's cell (no bool: a half stays a half)
+ *          two              two indexes of two lists moved on in one loop
+ *          enter            an index that enters the loop at 2
+ *          inner            an index moved on in an inner loop alone
+ *          sum              n = n + p.v; p = p + 1, state 0 a number and no list (the process stopped)
+ *          giveup           a move by 2^64, which the tier gives to the executor with the index on the stack
+ *          zero             an index at -0 copied in the loop: refused where the tier begins */
+static void carried_kinds(void) {
+    enum { N, FLAG, MARK, FS, KS, XS = 1, YS = 2, LOOP_ = PURE_OP_LOOP, BREAK_ = PURE_OP_BREAK, LL_ = PURE_OP_LOCAL_LOAD,
+           LS_ = PURE_OP_LOCAL_STORE, EQ_ = PURE_OP_EQ, LT_ = PURE_OP_LT, NOT_ = PURE_OP_NOT, AND_ = PURE_OP_AND, OR_ = PURE_OP_OR,
+           EACH_ = PURE_OP_EACH, ROW_ = PURE_OP_ROW, FIND_ = PURE_OP_LIST_FIND, AT_ = PURE_OP_INDEX_AT, BOOLS = 11, SUMS = 7,
+           B = 2 | 2u << 8, A = 1, PX = 0 | 1u << 8 | XS << 16, PY = 0 | 1u << 8 | YS << 16, QX = 1 | 1u << 8 | XS << 16 };
+    static const S nums[] = {{"n", 0}};
+    static const T bool_states[] = {{"flag", 5, 0}, {"mark", 5, 0}, {"let.fs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0},
+                                    {"let.ks", 3 | (uint32_t)(PURE_LIST_ROWS | 1) << 8, 1}};
+    static const T sum_states[] = {{"let.xs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}, {"let.ys", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0}};
+    static const RF flag_fields[] = {{"f", 2, 0}, {"g", 0, 0}}, keyed_fields[] = {{"k", 0, 0}, {"f", 2, 0}},
+                    row_fields[] = {{"v", 0, 0}, {"w", 0, 0}};
+    static const R bool_records[] = {{"Flag", flag_fields, 2}, {"Keyed", keyed_fields, 2}}, sum_records[] = {{"Row", row_fields, 2}};
+    static const char *const bool_names[BOOLS] = {"or", "not", "local", "oneway", "both", "break", "cell", "localcell", "found",
+                                                  "seven", "half"};
+    static const char *const sum_names[SUMS] = {"cell", "two", "enter", "inner", "sum", "giveup", "zero"};
+    static const double bool_wanted[BOOLS][3] = {{5, 1, 0}, {5, 0, 0}, {1, 0, 0}, {4, 0, 0}, {1, 1, 0}, {6, 0, 1}, {4, 0, 0}, {4, 0, 0},
+                                                 {4, 0, 0}, {10, 1, 0}, {4, 0, 1}};
+    static const double sum_wanted[SUMS][3] = {{7}, {31}, {4}, {141}, {410}, {1}, {-0.0}};
+    static I inputs[BOOLS];
+    static char input_names[BOOLS][8], keys[BOOLS][8];
+    for (uint32_t k = 0; k < BOOLS; ++k) {
+        snprintf(input_names[k], sizeof(input_names[k]), "k%u", k), snprintf(keys[k], sizeof(keys[k]), "Key%c", 'A' + (int)k);
+        inputs[k] = (I){input_names[k], keys[k], 0, NULL, 0};
+    }
+    static O code[2][400];
+    H handlers[2][BOOLS];
+    uint32_t count = 0, at, ways[3];
+    O *c = code[0];
+#define OP(o, a, v) (c[count++] = (O){(uint8_t)(o), (uint32_t)(a), (double)(v)})
+#define BEGIN(k, n0, f0, m0) (handlers[0][k] = (H){2 * (k) + 1, count, 0}, OP(C, 0, n0), OP(ST, N, 0), OP(C, 1, f0), OP(ST, FLAG, 0), \
+                              OP(C, 1, m0), OP(ST, MARK, 0))
+#define ROUNDS(n, slot) (OP(C, 0, 0), OP(C, 0, n), at = count, OP(LOOP_, slot, 0))
+#define CLOSE(slot) (c[at].arg = (uint32_t)(slot) | (count - at - 1) << 16)
+#define WAY(w, o) (ways[w] = count, OP(o, 0, 0))
+#define LAND(w) (c[ways[w]].arg = count)
+#define ADD1 (OP(L, N, 0), OP(C, 0, 1), OP(ADD, 0, 0), OP(ST, N, 0))
+#define FILLF for (int r = 0; r < 5; ++r) OP(C, 1, r == 0 || r == 2 || r == 3), OP(C, 0, 0), OP(LA, FS, 0)
+#define FILLK for (int r = 0; r < 6; ++r) OP(C, 0, r), OP(C, 1, r < 2), OP(LA, KS, 0)
+    BEGIN(0, 0, 0, 0), ROUNDS(10, 0); /* or: flag = flag or i == 5; if flag { n = n + 1 } */
+    OP(L, FLAG, 0), OP(LL_, 0, 0), OP(C, 0, 5), OP(EQ_, 0, 0), OP(OR_, 0, 0), OP(ST, FLAG, 0), OP(L, FLAG, 0), WAY(0, JZ), ADD1, LAND(0), CLOSE(0);
+    BEGIN(1, 0, 0, 0), ROUNDS(10, 0); /* not: mark = not mark; if mark { n = n + 1 } */
+    OP(L, MARK, 0), OP(NOT_, 0, 0), OP(ST, MARK, 0), OP(L, MARK, 0), WAY(0, JZ), ADD1, LAND(0), CLOSE(0);
+    BEGIN(2, 0, 0, 0), OP(C, 1, 0), OP(LS_, B, 0), ROUNDS(10, 0); /* local: if b { n = n + 1 }; b = i == 5 */
+    OP(LL_, B, 0), WAY(0, JZ), ADD1, LAND(0), OP(LL_, 0, 0), OP(C, 0, 5), OP(EQ_, 0, 0), OP(LS_, B, 0), CLOSE(0);
+    BEGIN(3, 0, 0, 0), OP(C, 1, 0), OP(LS_, B, 0), ROUNDS(10, 0); /* oneway: if i == 3 { b = i < 9 }; if i == 7 { b = i < 2 }; if b { n = n + 1 } */
+    OP(LL_, 0, 0), OP(C, 0, 3), OP(EQ_, 0, 0), WAY(0, JZ), OP(LL_, 0, 0), OP(C, 0, 9), OP(LT_, 0, 0), OP(LS_, B, 0), LAND(0);
+    OP(LL_, 0, 0), OP(C, 0, 7), OP(EQ_, 0, 0), WAY(0, JZ), OP(LL_, 0, 0), OP(C, 0, 2), OP(LT_, 0, 0), OP(LS_, B, 0), LAND(0);
+    OP(LL_, B, 0), WAY(0, JZ), ADD1, LAND(0), CLOSE(0);
+    BEGIN(4, 0, 1, 0), ROUNDS(5, 0); /* both: if flag and not mark { n = n + 1 }; mark = flag and i < 3; flag = mark or i == 4 */
+    OP(L, FLAG, 0), OP(L, MARK, 0), OP(NOT_, 0, 0), OP(AND_, 0, 0), WAY(0, JZ), ADD1, LAND(0);
+    OP(L, FLAG, 0), OP(LL_, 0, 0), OP(C, 0, 3), OP(LT_, 0, 0), OP(AND_, 0, 0), OP(ST, MARK, 0);
+    OP(L, MARK, 0), OP(LL_, 0, 0), OP(C, 0, 4), OP(EQ_, 0, 0), OP(OR_, 0, 0), OP(ST, FLAG, 0), CLOSE(0);
+    BEGIN(5, 0, 0, 0), ROUNDS(10, 0); /* break: mark = not mark; if i == 6 { break }; n = n + 1 */
+    OP(L, MARK, 0), OP(NOT_, 0, 0), OP(ST, MARK, 0), OP(LL_, 0, 0), OP(C, 0, 6), OP(EQ_, 0, 0), WAY(0, JZ), OP(BREAK_, 0, 0), LAND(0), ADD1, CLOSE(0);
+    for (int local = 0; local < 2; ++local) { /* cell, localcell: for row in fs { if (n < 2 ? row.f : n < 4) { n = n + 1 } } */
+        BEGIN(6 + local, 0, 0, 0);
+        FILLF;
+        at = count, OP(EACH_, 0, 0);
+        OP(L, N, 0), OP(C, 0, 2), OP(LT_, 0, 0), WAY(0, JZ), OP(ROW_, FS, 0), OP(IG, ITEM(FS, 0), 0);
+        if (local) OP(LS_, B, 0);
+        WAY(1, JMP), LAND(0), OP(L, N, 0), OP(C, 0, 4), OP(LT_, 0, 0);
+        if (local) OP(LS_, B, 0);
+        LAND(1);
+        if (local) OP(LL_, B, 0);
+        WAY(0, JZ), ADD1, LAND(0);
+        c[at].arg = WALKING(FS, count - at - 1);
+    }
+    BEGIN(8, 0, 0, 0); /* found: for i in 0 .. 6 { if (n < 2 ? ks.find(i).f : n < 4) { n = n + 1 } } */
+    FILLK;
+    ROUNDS(6, 0), OP(L, N, 0), OP(C, 0, 2), OP(LT_, 0, 0), WAY(0, JZ), OP(LL_, 0, 0), OP(FIND_, KS, 0), OP(IG, ITEM(KS, 1), 0);
+    WAY(1, JMP), LAND(0), OP(L, N, 0), OP(C, 0, 4), OP(LT_, 0, 0), LAND(1), WAY(0, JZ), ADD1, LAND(0), CLOSE(0);
+    BEGIN(9, 7, 0, 0), ROUNDS(3, 0), OP(L, FLAG, 0), OP(NOT_, 0, 0), OP(ST, FLAG, 0), ADD1, CLOSE(0); /* seven: flag = not flag; n = n + 1 */
+    BEGIN(10, 2.5, 0, 0), ROUNDS(3, 0), OP(L, MARK, 0), OP(NOT_, 0, 0), OP(ST, MARK, 0); /* half: mark = not mark; n = n + 0.5 */
+    OP(L, N, 0), OP(C, 0, 0.5), OP(ADD, 0, 0), OP(ST, N, 0), CLOSE(0);
+    for (uint32_t k = 0; k < BOOLS; ++k) handlers[0][k].length = (k + 1 < BOOLS ? handlers[0][k + 1].start : count) - handlers[0][k].start;
+    const uint32_t bool_count = count;
+#undef BEGIN
+    count = 0, c = code[1];
+#define BEGIN(k) (handlers[1][k] = (H){2 * (k) + 1, count, 0}, OP(C, 0, 0), OP(ST, N, 0))
+#define FILL for (int r = 0; r < 7; ++r) OP(C, 0, r + 1), OP(C, 0, 0), OP(LA, r < 5 ? XS : YS, 0)
+    BEGIN(0);
+    FILL; /* cell: for row in xs { a = n < 4 ? row.v : 0.5; n = n + a } */
+    at = count, OP(EACH_, 0, 0), OP(L, N, 0), OP(C, 0, 4), OP(LT_, 0, 0), WAY(0, JZ), OP(ROW_, XS, 0), OP(IG, ITEM(XS, 0), 0), OP(LS_, A, 0);
+    WAY(1, JMP), LAND(0), OP(C, 0, 0.5), OP(LS_, A, 0), LAND(1), OP(L, N, 0), OP(LL_, A, 0), OP(ADD, 0, 0), OP(ST, N, 0);
+    c[at].arg = WALKING(XS, count - at - 1);
+    BEGIN(1);
+    FILL;
+    OP(XF, YS, 0), OP(LS_, PY, 0), OP(XF, XS, 0), OP(LS_, QX, 0); /* two: three times p = p + 1 (of ys), q = q + 1 (of xs); n = p + 10 q */
+    ROUNDS(3, 2), OP(LL_, PY, 0), OP(C, 0, 1), OP(XM, YS, 0), OP(LS_, PY, 0), OP(LL_, QX, 0), OP(C, 0, 1), OP(XM, XS, 0), OP(LS_, QX, 0), CLOSE(2);
+    OP(LL_, PY, 0), OP(XN, YS, 0), OP(LL_, QX, 0), OP(XN, XS, 0), OP(C, 0, 10), OP(MUL, 0, 0), OP(ADD, 0, 0), OP(ST, N, 0);
+    BEGIN(2);
+    FILL;
+    OP(XF, XS, 0), OP(C, 0, 2), OP(XM, XS, 0), OP(LS_, QX, 0); /* enter: q = xs's item 2; twice q = q + 1; n = q */
+    ROUNDS(2, 2), OP(LL_, QX, 0), OP(C, 0, 1), OP(XM, XS, 0), OP(LS_, QX, 0), CLOSE(2), OP(LL_, QX, 0), OP(XN, XS, 0), OP(ST, N, 0);
+    BEGIN(3);
+    FILL;
+    OP(XF, YS, 0), OP(LS_, PY, 0), ROUNDS(2, 2); /* inner: twice, three times n = n + p.v; p = p + 1 (of ys); n = n + 100 p */
+    {
+        uint32_t outer = at;
+        ROUNDS(3, 3), OP(L, N, 0), OP(LL_, PY, 0), OP(IG, ITEM(YS, 0), 0), OP(ADD, 0, 0), OP(ST, N, 0);
+        OP(LL_, PY, 0), OP(C, 0, 1), OP(XM, YS, 0), OP(LS_, PY, 0), CLOSE(3);
+        at = outer, CLOSE(2);
+    }
+    OP(LL_, PY, 0), OP(XN, YS, 0), OP(C, 0, 100), OP(MUL, 0, 0), OP(L, N, 0), OP(ADD, 0, 0), OP(ST, N, 0);
+    BEGIN(4);
+    FILL;
+    OP(XF, XS, 0), OP(LS_, PX, 0), ROUNDS(4, 2); /* sum: four times n = n + p.v; p = p + 1 (of xs); n = n + 100 p */
+    OP(L, N, 0), OP(LL_, PX, 0), OP(IG, ITEM(XS, 0), 0), OP(ADD, 0, 0), OP(ST, N, 0), OP(LL_, PX, 0), OP(C, 0, 1), OP(XM, XS, 0), OP(LS_, PX, 0), CLOSE(2);
+    OP(LL_, PX, 0), OP(XN, XS, 0), OP(C, 0, 100), OP(MUL, 0, 0), OP(L, N, 0), OP(ADD, 0, 0), OP(ST, N, 0);
+    BEGIN(5);
+    FILL;
+    OP(XF, YS, 0), OP(LS_, PY, 0), ROUNDS(3, 2); /* giveup: three times p = p moved on by 2^64 (of ys); n = p */
+    OP(LL_, PY, 0), OP(C, 0, 0x1p64), OP(XM, YS, 0), OP(LS_, PY, 0), CLOSE(2), OP(LL_, PY, 0), OP(XN, YS, 0), OP(ST, N, 0);
+    BEGIN(6);
+    FILL;
+    OP(C, 0, -0.0), OP(AT_, XS, 0), OP(LS_, QX, 0), ROUNDS(3, 2); /* zero: q = xs's item at -0; three times p = q; n = p */
+    OP(LL_, QX, 0), OP(LS_, PX, 0), CLOSE(2), OP(LL_, PX, 0), OP(XN, XS, 0), OP(ST, N, 0);
+    for (uint32_t k = 0; k < SUMS; ++k) handlers[1][k].length = (k + 1 < SUMS ? handlers[1][k + 1].start : count) - handlers[1][k].start;
+    const uint32_t sum_count = count;
+#undef OP
+#undef BEGIN
+#undef ROUNDS
+#undef CLOSE
+#undef WAY
+#undef LAND
+#undef ADD1
+#undef FILLF
+#undef FILLK
+#undef FILL
+    CHECK(bool_count <= LEN(code[0]) && sum_count <= LEN(code[1]));
+    const Spec specs[2] = {
+        {nums, 1, inputs, BOOLS, NULL, 0, handlers[0], BOOLS, code[0], bool_count, NULL, 0, bool_states, 4, NULL, 0, NULL, 0, bool_records, 2, NULL, 0},
+        {nums, 1, inputs, SUMS, NULL, 0, handlers[1], SUMS, code[1], sum_count, NULL, 0, sum_states, 2, NULL, 0, NULL, 0, sum_records, 1, NULL, 0}};
+    const uint32_t cases[2] = {BOOLS, SUMS}, states[2] = {3, 1};
+    const char *const *names[2] = {bool_names, sum_names};
+    const double (*wanted[2])[3] = {bool_wanted, sum_wanted};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    unsetenv("PURE_EMIT"); /* (the emitted code is not the tier: the tier is what this holds) */
+    unsigned begun_count = 0;
+    for (int s = 0; s < 2; ++s) { /* the sums last: its first handler that fails stops the process */
+        struct { PureResult result; PureFault fault; uint32_t pc; uint64_t work, begun; PureValue v[3]; } got[2][BOOLS];
+        bool tiered = false;
+        for (int alone = 0; alone < 2; ++alone) {
+            if (alone) setenv("PURE_JIT", "0", 1);
+            else unsetenv("PURE_JIT");
+            if (load(specs[s], &module_a) != PURE_OK) { fprintf(stderr, "carried_kinds: %s\n", error); abort(); }
+            CHECK(!alone || !module_a.jit);
+            if (!alone) tiered = module_a.jit != NULL;
+            CHECK(!module_a.list_buffer[s ? XS : FS] && !module_a.list_buffer[s ? YS : KS]); /* (no typed buffers) */
+            PureApp app;
+            CHECK(pure_app_start(&app, &module_a, (PureData){0}) == PURE_OK);
+            for (uint32_t k = 0; k < cases[s]; ++k) {
+                uint64_t begun = 0;
+#if defined(__aarch64__) && defined(__linux__) && defined(PURE_STACK_TEST)
+                begun = pure_tier_begun;
+#endif
+                got[alone][k].result = press(&app, k);
+#if defined(__aarch64__) && defined(__linux__) && defined(PURE_STACK_TEST)
+                begun = pure_tier_begun - begun;
+#endif
+                got[alone][k].fault = app.fault, got[alone][k].pc = app.fault_pc, got[alone][k].work = app.work, got[alone][k].begun = begun;
+                for (uint32_t v = 0; v < states[s]; ++v) got[alone][k].v[v] = app.values[v];
+            }
+            pure_app_stop(&app);
+            pure_module_release(&module_a);
+        }
+        bool wrong = false;
+        for (uint32_t k = 0; k < cases[s]; ++k) {
+            bool same = got[0][k].result == PURE_OK && got[1][k].result == PURE_OK && got[0][k].fault == got[1][k].fault &&
+                        got[0][k].pc == got[1][k].pc && got[0][k].work == got[1][k].work;
+            for (uint32_t v = 0; v < states[s]; ++v)
+                same = same && !memcmp(&got[0][k].v[v], &got[1][k].v[v], sizeof(double)) && !memcmp(&got[1][k].v[v], &wanted[s][k][v], sizeof(double));
+            if (same) continue;
+            wrong = true;
+            fprintf(stderr, "carried_kinds %s/%s: result %d and %d, work %llu and %llu", s ? "sums" : "bools", names[s][k], (int)got[0][k].result,
+                    (int)got[1][k].result, (unsigned long long)got[0][k].work, (unsigned long long)got[1][k].work);
+            for (uint32_t v = 0; v < states[s]; ++v) {
+                uint64_t a, b, w;
+                memcpy(&a, &got[0][k].v[v], 8), memcpy(&b, &got[1][k].v[v], 8), memcpy(&w, &wanted[s][k][v], 8);
+                fprintf(stderr, "; state %u %016llx as loaded, %016llx alone, %016llx wanted", v, (unsigned long long)a, (unsigned long long)b,
+                        (unsigned long long)w);
+            }
+            fputc('\n', stderr);
+        }
+        if (wrong) abort();
+#if defined(__aarch64__) && defined(__linux__) && defined(PURE_STACK_TEST)
+        if (tiered)
+            for (uint32_t k = 0; k < cases[s]; ++k) { /* each nest's tier code began, but the one refused where it begins */
+                bool refused = s == 1 && k == SUMS - 1;
+                if ((got[0][k].begun > 0) == refused) {
+                    fprintf(stderr, "carried_kinds %s/%s: the tier's code began %llu times\n", s ? "sums" : "bools", names[s][k],
+                            (unsigned long long)got[0][k].begun);
+                    abort();
+                }
+                begun_count += !refused;
+            }
+#endif
+        (void)tiered;
+    }
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"carried_kinds\":{\"cases\":%u,\"begun\":%u}}\n", BOOLS + SUMS, begun_count);
+}
+
 /* Loops (docs/design/018): LOOP counts from low up to before high with a
  * local holding the value, BREAK ends the innermost loop, walks nest, and
  * an event's list (let.name) is the event's alone. Work counts as a loop
@@ -15108,6 +15336,7 @@ int main(void) {
     locals();
     loops();
     settled_facts();
+    carried_kinds();
     typed_buffers();
     buffer_budgets();
     blocks_apart();

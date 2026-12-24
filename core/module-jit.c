@@ -3121,6 +3121,8 @@ typedef struct {
     bool live;             /* the code here is reached */
     int cur_loop;
     uint64_t assigned[3];  /* the variables the nest assigns (locals, states) */
+    uint8_t local_kind[V_STATE];  /* what each local the nest's instructions name holds (K_NUM, K_BOOL, K_INDEX) and */
+    uint16_t local_list[V_STATE]; /* an index's list: one each in a handler (module.c's locals_agree) */
     uint32_t written;      /* the lists it changes (ITEM_SET) */
     uint32_t used;         /* the lists it reads */
     bool failed;           /* it cannot be the tier's */
@@ -3251,6 +3253,8 @@ static bool tier_supports(const PureModule *m, int input, uint32_t at, uint32_t 
             break;
         case PURE_OP_LOCAL_LOAD: case PURE_OP_LOCAL_STORE:
             if ((arg & 0xFF) >= 64 || (arg >> 8 & 0xFF) > 2) return false; /* a number, an index or a bool */
+            t->local_kind[arg & 0x3F] = (arg >> 8 & 0xFF) == 1 ? K_INDEX : (arg >> 8 & 0xFF) == 2 ? K_BOOL : K_NUM;
+            t->local_list[arg & 0x3F] = (uint16_t)(arg >> 16);
             t->assigned[0] |= op->op == PURE_OP_LOCAL_STORE ? UINT64_C(1) << (arg & 0x3F) : 0;
             break;
         case PURE_OP_FIELD: {
@@ -3355,19 +3359,23 @@ static int tconst(Tier *t, double n) {
     return v;
 }
 
-/* Something read where the tier begins: a variable (a local or a state, as it is in memory), or the outermost loop's round, rounds or low value. */
-static int tin(Tier *t, int var, unsigned kind, uint16_t owner) {
+/* Something read where the tier begins: a variable (a local or a state, as it is in memory), or the outermost loop's
+ * round, rounds or low value. What a variable holds is what the module says, wherever the tier first meets it: a
+ * local's by the nest's instructions that name it, a state's by its type (a number where neither says more). */
+static int tin(Tier *t, int var) {
     int saved = t->cur_loop;
     t->cur_loop = -1;
     int v = tval(t, T_IN, R_NUM, -1, -1, -1);
     t->cur_loop = saved;
-    t->vals[v].var = var, t->vals[v].kind = (uint8_t)kind, t->vals[v].list = owner;
+    t->vals[v].var = var;
+    if (var >= 0 && var < V_STATE) t->vals[v].kind = t->local_kind[var], t->vals[v].list = t->local_list[var];
+    else if (var >= V_STATE && var < V_STACK && t->k->m->state_type[var - V_STATE] == PURE_STATE_BOOL) t->vals[v].kind = K_BOOL;
     return v;
 }
 
 /* Variable var as the code has it here (read where the tier begins when it has none yet). */
-static int tvar(Tier *t, int var, unsigned kind, uint16_t owner) {
-    if (t->state[var] < 0) t->state[var] = tin(t, var, kind, owner);
+static int tvar(Tier *t, int var) {
+    if (t->state[var] < 0) t->state[var] = tin(t, var);
     return t->state[var];
 }
 
@@ -3459,7 +3467,7 @@ static void tier_arrive(Tier *t, int g) {
             for (unsigned w = 0; w < m->way_count && known < 0; ++w) known = m->ways[w][var];
             bool in = known >= 0 && t->vals[known].op == T_IN && t->vals[known].var == var;
             for (unsigned w = 0; w < m->way_count; ++w)
-                if (m->ways[w][var] < 0) m->ways[w][var] = in ? known : tvar(t, var, K_NUM, 0);
+                if (m->ways[w][var] < 0) m->ways[w][var] = in ? known : tvar(t, var);
             first = m->ways[0][var];
             differ = m->back && tassigned(t, var);
             for (unsigned w = 1; w < m->way_count; ++w) differ = differ || m->ways[w][var] != first;
@@ -3486,7 +3494,7 @@ static void tier_back(Tier *t, int g) {
     TMerge *m = &t->merges[g];
     (void)tway(t, g);
     for (int var = 0; var < VARS; ++var)
-        if (m->phis[var] >= 0) tphi_in(t, m->phis[var], t->state[var] >= 0 ? t->state[var] : tvar(t, var, K_NUM, 0));
+        if (m->phis[var] >= 0) tphi_in(t, m->phis[var], t->state[var] >= 0 ? t->state[var] : tvar(t, var));
 }
 
 /* A value of two operands at pc; where it gives up, its operands still on the stack. */
@@ -3548,7 +3556,7 @@ static void tier_round(Tier *t, int n, uint32_t at) {
             t->state[var] = in;
             continue;
         }
-        if (in < 0) in = head->ways[0][var] = tin(t, var, K_NUM, 0);
+        if (in < 0) in = head->ways[0][var] = tin(t, var);
         int phi = tval(t, T_PHI, R_NUM, -1, -1, -1);
         t->vals[phi].var = var, t->vals[phi].label = l->head, t->vals[phi].loop = n;
         t->vals[phi].kind = t->vals[in].kind, t->vals[phi].list = t->vals[in].list;
@@ -3647,13 +3655,9 @@ static void tier_code(Tier *t, uint32_t pc, uint32_t end) {
             tpush(t, v);
             break;
         }
-        case PURE_OP_LOAD: tpush(t, tvar(t, V_STATE + (int)arg, m->state_type[arg] == PURE_STATE_BOOL ? K_BOOL : K_NUM, 0)); break;
+        case PURE_OP_LOAD: tpush(t, tvar(t, V_STATE + (int)arg)); break;
         case PURE_OP_STORE: t->state[V_STATE + arg] = tpop(t); break;
-        case PURE_OP_LOCAL_LOAD: {
-            unsigned kind = (arg >> 8 & 0xFF) == 1 ? K_INDEX : (arg >> 8 & 0xFF) == 2 ? K_BOOL : K_NUM;
-            tpush(t, tvar(t, (int)(arg & 0x3F), kind, (uint16_t)(arg >> 16)));
-            break;
-        }
+        case PURE_OP_LOCAL_LOAD: tpush(t, tvar(t, (int)(arg & 0x3F))); break;
         case PURE_OP_LOCAL_STORE: t->state[arg & 0x3F] = tpop(t); break;
         case PURE_OP_FIELD: {
             if (arg < 64 && t->fields[arg]) { /* read once */
@@ -3760,6 +3764,7 @@ static void tier_code(Tier *t, uint32_t pc, uint32_t end) {
         case PURE_OP_ITEM_GET: {
             int v = tunary(t, T_GET, R_NUM, pc, true);
             t->vals[v].list = (uint16_t)list_of(arg), t->vals[v].field = (uint16_t)item_field(arg);
+            if (m->pushed[pc] == STACK_BOOL) t->vals[v].kind = K_BOOL; /* a bool's cell (the verifier's type of what it leaves) */
             tpush(t, v);
             break;
         }
@@ -3773,6 +3778,7 @@ static void tier_code(Tier *t, uint32_t pc, uint32_t end) {
             int v = tunary(t, to, to == T_HAS ? R_BOOL : R_NUM, pc, true);
             t->vals[v].list = (uint16_t)arg;
             if (to == T_FIND_GET) t->vals[v].field = (uint16_t)item_field(m->code[pc + 1].arg);
+            if (to == T_FIND_GET && m->pushed[pc + 1] == STACK_BOOL) t->vals[v].kind = K_BOOL; /* a bool's cell: its ITEM_GET's type */
             if (to == T_HAS) t->vals[v].kind = K_BOOL;
             if (to == T_FIND) t->vals[v].kind = K_INDEX;
             tpush(t, v);
@@ -3801,10 +3807,10 @@ static void tier_build(Tier *t) {
     l->list = op->arg >> 8 & 0xFF, l->slot = op->arg & 0xFF;
     l->exit = tmerge(t, 0);
     l->open_snap = -1;
-    l->count = tin(t, V_COUNT0, K_NUM, 0);
+    l->count = tin(t, V_COUNT0);
     tfacts(t, l->count, true, 0, 0x1p54, false);
-    l->low = l->walk ? -1 : tin(t, V_LOW0, K_NUM, 0);
-    t->state[V_STACK + PURE_MODULE_STACK] = tin(t, V_ROUND0, K_NUM, 0);
+    l->low = l->walk ? -1 : tin(t, V_LOW0);
+    t->state[V_STACK + PURE_MODULE_STACK] = tin(t, V_ROUND0);
     tfacts(t, t->state[V_STACK + PURE_MODULE_STACK], true, 0, 0x1p54, false);
     t->live = true;
     tier_round(t, 0, l0->at);
@@ -3983,7 +3989,7 @@ static void tier_facts(Tier *t) {
                 if (v->var == T_LIST) continue;
                 if (v->var == V_ROUND0 || v->var == V_COUNT0) whole = true, lo = 0, hi = 0x1p32 - 1, zero = false; /* checked where the tier begins */
                 else if (v->var == V_LOW0) whole = true, lo = 0, hi = 0x1p53, zero = false; /* from 0 (checked where the tier begins) */
-                else if (v->kind == K_INDEX) whole = true, lo = 0, hi = 0x1p32, zero = false;
+                else if (v->kind == K_INDEX) whole = true, lo = 0, hi = 0x1p32, zero = false; /* (checked where the tier begins) */
                 else if (v->var >= 0 && v->var < V_STACK) { /* whole where every value the nest gives it is (checked where the tier begins) */
                     whole = true, lo = -0x1p53, hi = 0x1p53, zero = false;
                     for (size_t j = 0; j < t->val_count && whole; ++j) {
@@ -5401,6 +5407,10 @@ static void tier_value(Tier *t, int vi) {
 /* The tier's code for the nest: its entry (each list as it assumes, each
  * variable it takes as whole a whole number; else the generic code runs the
  * round), its values and items, where it gives up. */
+#ifdef PURE_STACK_TEST
+uint64_t pure_tier_begun; /* (the times a nest's tier code began, past every check where it begins: the tests read that it ran) */
+#endif
+
 static void tier_emit(Tier *t, int entry, int fallback) {
     Block *k = t->k;
     Emit *e = k->e;
@@ -5435,7 +5445,7 @@ static void tier_emit(Tier *t, int entry, int fallback) {
             cbnz_x(e, X16, fallback);
             continue;
         }
-        if (x->op == T_IN && x->var >= 0 && x->var < V_STACK && x->rep == R_INT && x->kind != K_INDEX) { /* taken as whole: checked */
+        if (x->op == T_IN && x->var >= 0 && x->var < V_STACK && x->rep == R_INT) { /* taken as whole (an index too: INDEX_AT keeps -0): checked */
             size_t at = (size_t)(x->var < V_STATE ? x->var : x->var - V_STATE) * sizeof(PureValue);
             load_d(e, D0, tbase(t, x->var < V_STATE ? B_LOCALS : B_VALUES, X17), at);
             fp2(e, FCVTZS_X, (unsigned)x->reg, D0);
@@ -5459,6 +5469,12 @@ static void tier_emit(Tier *t, int entry, int fallback) {
     bind(e, budgeted);
     load64(e, X9, X17, offsetof(PureApp, work));
     sub_reg(e, TIER_WORK, TIER_WORK, X9);
+#ifdef PURE_STACK_TEST
+    mov_imm(e, X16, (uintptr_t)&pure_tier_begun); /* (the tests' count of the times it began) */
+    load64(e, X17, X16, 0);
+    add_imm(e, X17, X17, 1);
+    store64(e, X17, X16, 0);
+#endif
     unsigned flags = EQ; /* a fused comparison's condition */
     for (size_t i = 0; i < t->item_count && !e->failed; ++i) {
         const TItem *it = &t->items[i];
