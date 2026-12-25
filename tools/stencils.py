@@ -625,15 +625,17 @@ WHOLE_PAIR = (f'if (__builtin_expect(p1 == 0, 0)) {{ lose2_{FAULT["DIVIDE"]}(); 
 
 # BYTE_AT of held bytes as BYTES_LOAD gives them (p0: the app; p1: where it has the held value; p2: the position): the
 # position held to the value's length, as the executor's step holds it ({outside}: a number's, an i64's), then where the
-# bytes lie: where a value of the payload, the arguments or the constants is held as it is (by_ref: the executor's
-# hold), there, the payload's first; else the held value's own
+# bytes lie (HELD_WHERE: the held value, then its bytes): where a value of the payload, the arguments or the constants
+# is held as it is (by_ref: the executor's hold), there, the payload's first; else the held value's own
+HELD_WHERE = ('const PureApp *app = (const PureApp *)p0; const __typeof__(app->held[0]) *held = (const void *)p1; ',
+              'const unsigned char *bytes = held->data; '
+              'if (held->by_ref) { bytes = app->payload.data; '
+              'if (held->ref.source != FROM_PAYLOAD) bytes = held->ref.source == FROM_ARGUMENTS ? app->arguments.data : app->module->constant_data; '
+              'bytes += held->ref.offset; }')
+
+
 def held_bytes(outside):
-    return ('const PureApp *app = (const PureApp *)p0; const __typeof__(app->held[0]) *held = (const void *)p1; '
-            f'if (__builtin_expect({outside}, 0)) {{ lose2_{FAULT["LIMIT"]}(); return; }} '
-            'const unsigned char *bytes = held->data; '
-            'if (held->by_ref) { bytes = app->payload.data; '
-            'if (held->ref.source != FROM_PAYLOAD) bytes = held->ref.source == FROM_ARGUMENTS ? app->arguments.data : app->module->constant_data; '
-            'bytes += held->ref.offset; }')
+    return HELD_WHERE[0] + f'if (__builtin_expect({outside}, 0)) {{ lose2_{FAULT["LIMIT"]}(); return; }} ' + HELD_WHERE[1]
 
 
 def leaves_of(op):
@@ -827,6 +829,17 @@ def shapes():
                                     # (the value's address in a register before its 40 bytes are written: one addition, whatever the place)
                                     'PureBytes *to = (PureBytes *)((uint64_t)p1 + (uint64_t)kI0); __asm__("" : "+r"(to));')),
         'SIZE_NUM': spec('set', ('raw', '(double)(uint64_t)p0', ('x',)), out='d'),
+        # held bytes kept through a loop's block: where they lie (p0: the app; p1: where it has the held value), read
+        # with the block's locals; the byte at a position of them (p0: where they lie; p1: how many they are; p2: the
+        # position, an i64's or a number's), the position held to that count as the executor's step holds it; and the
+        # checking builds' own: what is kept is where the name's bytes lie and how many they are still
+        'BYTES_KEEP': spec('set', ('raw', '(i64)bytes', ('x', 'x'), (), HELD_WHERE[0] + HELD_WHERE[1])),
+        'BYTE_KEPT_I64': spec('set', ('raw', '(i64)((const unsigned char *)p0)[(uint64_t)p2]', ('x', 'x', 'x'), (),
+                                      f'if (__builtin_expect((uint64_t)p2 >= (uint64_t)p1, 0)) {{ lose2_{FAULT["LIMIT"]}(); return; }}')),
+        'BYTE_KEPT': spec('set', ('raw', '(i64)((const unsigned char *)p0)[(uint64_t)p2]', ('x', 'x', 'd'), (),
+                                  f'if (__builtin_expect(!(p2 >= 0 && p2 < (double)(uint64_t)p1) || p2 != floor(p2), 0)) {{ lose2_{FAULT["LIMIT"]}(); return; }}')),
+        'BYTES_SAME': spec('check', ('raw', 'bytes != (const unsigned char *)p2 || held->size != (uint64_t)p3', ('x', 'x', 'x', 'x'), (),
+                                     HELD_WHERE[0] + HELD_WHERE[1]), fault=STOP),
     }
     for name, sym in (('ADD', '+'), ('SUB', '-'), ('MUL', '*'), ('DIV', '/'), ('MIN', 'min'), ('MAX', 'max'), ('LT', '<'), ('LE', '<='),
                       ('GT', '>'), ('GE', '>='), ('EQ', '=='), ('NE', '!='), ('AND', 'and'), ('OR', 'or')):

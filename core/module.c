@@ -7896,6 +7896,7 @@ uint64_t pure_emit_steps; /* (the steps the emitted code has called: the tests r
 uint64_t pure_emit_quiet; /* (and the times a loop's round or BREAK left the arena as it was, and it was as the loop began) */
 uint64_t pure_whole_held;
 uint64_t pure_emit_held; /* (the uses the emitted code made of a list's cells held through a block, each held to the list first) */
+uint64_t pure_emit_bytes; /* (and the bytes it read of held bytes kept through a block, what is kept held to the app's first) */
 void pure_emit_noted(Frame *frame, uint32_t pc, uint32_t below) {
     ++pure_emit_steps;
     stack_as_noted(frame, pc, below);

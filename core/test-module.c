@@ -11032,18 +11032,20 @@ static void emitted_bytes(void) {
      * `i = h[m.q]`: the field's address and its load 2, the held value's address 1, the read 22 (the position held to
      * the length, the bytes found by how they are held, the byte), its fault's exit 3, the store 1; by a number 32 for
      * 22. A length: its load, its number, the store. `n = len(m.data)`: the field's step, then those 3. In a loop that
-     * keeps y, `y = h[y]`: the address, the read with its result in the position's register and the exit, no more; by
-     * the loop's number, 27: the verifier noted that number whole, the loop keeps it as its integer, and the read is as
-     * by an i64 (as a number's it was 37). `i = h[m.p mod 3]` is `n = m.p mod 3` and 36, the address, the read
+     * keeps y, `y = h[y]`: the block keeps where h's bytes lie and how many they are, so the read is 3 (the position
+     * held to the count, the byte, its result in the position's register) and its fault's exit 3, no more (26 where
+     * the bytes were found at each read); by the loop's number, 7: the verifier noted that number whole, the loop keeps
+     * it as its integer, and the read is as by an i64 with one move (as a number's it was 37). The checking builds hold
+     * what the block keeps to the app's at each read, and count it: 34 more. `i = h[m.p mod 3]` is `n = m.p mod 3` and 36, the address, the read
      * and its exit: the remainder's other way writes nothing for the value that waits under it. `n = len(m.data)` with
      * h under it is 18 more: h made in its slot for the step (its name 1, the value 17). And the length of a copy of
      * h with h let go after is a length's 3: the copy and the move are no code. */
 #ifdef PURE_STACK_TEST
-    enum { STEP_NOTED = 24 }; /* (the checking builds note the stack around a step) */
+    enum { STEP_NOTED = 24, KEPT_HELD = 34 }; /* (the checking builds note the stack around a step, and hold the bytes a block keeps to the app's) */
 #else
-    enum { STEP_NOTED = 0 };
+    enum { STEP_NOTED = 0, KEPT_HELD = 0 };
 #endif
-    static const unsigned statements[BYTES_STATEMENTS] = {29, 39, 3, 3, 10 + STEP_NOTED, 26, 27, 91 + STEP_NOTED, 55 + STEP_NOTED, 28 + STEP_NOTED, 3};
+    static const unsigned statements[BYTES_STATEMENTS] = {29, 39, 3, 3, 10 + STEP_NOTED, 6 + KEPT_HELD, 7 + KEPT_HELD, 91 + STEP_NOTED, 55 + STEP_NOTED, 28 + STEP_NOTED, 3};
     setenv("PURE_EMIT", "1", 1);
     unsetenv("PURE_JIT");
     unsigned words[BYTES_STATEMENTS] = {0};
@@ -15457,16 +15459,17 @@ static void emitted_whole_numbers(void) {
      * moved on, 4. `s = s + k` is 10: the number made of the integer (a word),
      * the sum with its test 6, its exit 3; so a local read as a number more often than as a whole number is kept as a
      * number. `y = min(k, m)` is 23: the two numbers made, a number's least, and the integer made of that for y (the
-     * least of two integers is not built). `s = s + num(h[k + 1])` is 46. `y = len(h) - k` is 2, the length as it lies
+     * least of two integers is not built). `s = s + num(h[k + 1])` is 26 (46 where h's bytes were found at each read:
+     * the block keeps where they lie and how many they are). `y = len(h) - k` is 2, the length as it lies
      * and the difference; `y = count(xs) - k` 3, the list, its count and the difference; `y = (k + m) + (k + m)` by a
      * copy 3 and `y = k + m` moved down over m 2 (a copy and a value moved are integers as what they are of). And
      * before the loop, where no local is a register's, `u = m + 1` is 5: m's 8 bytes read and the integer made of
      * them, 1 added, the number made and stored. The checking builds hold each integer made of a number to that
      * number, and note the stack around a step. */
 #ifdef PURE_STACK_TEST
-    static const unsigned statements[WN_STATEMENTS] = {122, 123, 1, 2, 1, 115, 10, 31, 46, 2, 3, 3, 2, 13};
+    static const unsigned statements[WN_STATEMENTS] = {122, 123, 1, 2, 1, 115, 10, 31, 60, 2, 3, 3, 2, 13};
 #else
-    static const unsigned statements[WN_STATEMENTS] = {41, 42, 1, 2, 1, 34, 10, 23, 46, 2, 3, 3, 2, 5};
+    static const unsigned statements[WN_STATEMENTS] = {41, 42, 1, 2, 1, 34, 10, 23, 26, 2, 3, 3, 2, 5};
 #endif
     setenv("PURE_EMIT", "1", 1);
     unsetenv("PURE_JIT");
@@ -15936,11 +15939,14 @@ static void emitted_held(void) {
     pure_module_release(&module_b);
     /* What each handler's code is, in words: the handler alone in a module, with the function. A block that holds a
      * list has the list's reading where it is come to and after each step, a branch for each item, and one reading
-     * for the steps left to be written; the checking builds' are longer by their holds. */
+     * for the steps left to be written; the checking builds' are longer by their holds. (The plain builds' are each
+     * 43 words shorter than they were: the loop that fills the lists from the message's bytes keeps where those lie,
+     * and reads its three bytes a round by that. The checking builds' are each 66 longer: their hold and count of each
+     * of those reads.) */
 #ifdef PURE_STACK_TEST
-    static const unsigned lengths_wanted[HD_CASES] = {1244, 1484, 1459, 1473, 1340, 1269, 1109, 1042, 1342, 1156, 1099, 1014, 984, 1296, 1186, 949, 1013, 1071, 990, 1039, 1251, 1371, 1714, 1379};
+    static const unsigned lengths_wanted[HD_CASES] = {1310, 1550, 1525, 1539, 1406, 1335, 1175, 1108, 1408, 1222, 1165, 1080, 1050, 1362, 1252, 1015, 1079, 1137, 1056, 1105, 1317, 1437, 1780, 1445};
 #else
-    static const unsigned lengths_wanted[HD_CASES] = {790, 876, 894, 857, 880, 783, 738, 724, 817, 754, 713, 673, 668, 793, 759, 677, 687, 717, 666, 699, 803, 1030, 1002, 873};
+    static const unsigned lengths_wanted[HD_CASES] = {747, 833, 851, 814, 837, 740, 695, 681, 774, 711, 670, 630, 625, 750, 716, 634, 644, 674, 623, 656, 760, 987, 959, 830};
 #endif
     setenv("PURE_EMIT", "1", 1);
     unsetenv("PURE_JIT");
@@ -15975,6 +15981,681 @@ static void emitted_held(void) {
     free(emit), free(jit);
     printf("{\"emitted_held\":{\"cases\":%u,\"events\":%u,\"faults\":%u,\"passed\":%u}}\n", (unsigned)CASES, plain, faults, passed);
 }
+
+/* The bytes a loop's block keeps (core/module-emit.c: Kept's bytes), and a local a block stores before it reads it,
+ * kept as its integer (Kept's fresh). Each handler runs on the emitted code and on the executor alone to the same
+ * result, fault and its place, work, growth, what is spent and the states' bytes, under no budget and under every work
+ * budget, and to what C says of the message. h0 is the message's bytes held by reference, h1 them twice (the app's
+ * own), h2 a constant's (by reference); s a number, f an i64, t a number that is 0.5 where each handler begins (no
+ * whole number: a block that reads t before it stores it has that, and so has what is left in memory where no round
+ * stores it).
+ *   0-2 a byte a round of each of the three, by the loop's number and by an i64's
+ *   3 positions the verifier knows nothing of (a number's field, an i64's): past the bytes, negative, no whole number
+ *   4 the name's value longer by a step each round, and the app's own from the first (read at its last byte: where
+ *     only what the step left has one); 5 the name another value's by a step in one round
+ *   6 a stencil's other way in the block (a remainder of a pair that is not whole), with no list held: the bytes
+ *     are read again by the reading written once; 7 an item put where its column has no room
+ *   8 two names read in a block: the first is kept (two reads, and one of the other after them), the other read where
+ *     the app has it
+ *   9 a function written in between the bytes and their read; 10 one whose two ways meet there: the bytes are made
+ *     in their slot, and the read is the step's
+ *   11 a function's own loop, of its own name's bytes, left by a RETURN; 12 a read in the body set aside there
+ *   13 as many reads as steps, and a third read whose position two steps make (its bytes do not wait): nothing is kept
+ *   14 a local stored first in an inner loop's block, from the outer loop's number and its own (a block of bytes read
+ *      as words); x = t after: 0.5 where there was no round
+ *   15 t read before it is stored; 16 stored by some rounds; 17 a way out of the block before the store; 18 a fold
+ *      before the store, whose block reads t in memory (t is read five times after its store, in the positions
+ *      of five bytes: taken for stored first it would be kept as its integer, not read where the block is come to,
+ *      and the first round's fold would read what the register held); 19 a store that leaves no whole number;
+ *      20 steps before the store;
+ *      21 t read as a number more often than as a whole number: in none of the seven is t kept as an integer
+ *   22 steps after the store (t written and read around them); 23 a way out after it; 24 a stencil's other way after
+ *      it; 25 in a function's own loop, returned from a body set aside: t is kept as an integer
+ *   26 two lists held, the bytes kept, and nine locals that are integers (eight i64s and the loop's number): more
+ *      than the registers a block has left to lend
+ *   27 a block that may have no round, t stored first in it: x = t is 0.5 where it had none
+ *   28 fourteen bytes read with the ones before them on the stack: more values than the registers left to them
+ *   29 a byte read at a byte of another name (the read whose bytes lie under the other's is not counted), and as many
+ *      counted as steps: nothing is kept; 30 a byte read in a fold's block, which is its step's, and one outside
+ *      it with the one step: nothing is kept
+ *   31 two locals stored first in a block, each 0.5 before it: both kept as integers, x = t + u after
+ *   32 g = h1[g] each round, g an i64 the block keeps, in a block that keeps h2's bytes: the byte of h1 is read where
+ *      the app has it, into its position's register (which another body of that read's code is for)
+ *   33 a list's index under twelve bytes read: in the checking builds the index is the value given up for the register
+ *      their count of a read takes, and an index is written to its slot by way of the register that says where the app
+ *      has a name's value (the plain build gives it up for a position's register)
+ *   34 t stored by some rounds, and 35 a way out of the block before the store: as 16 and 17, with nothing before
+ *      the branch that ends the block's first instructions by itself (a loop's number, a local and a comparison;
+ *      in 16 and 17 a field's read does), so that the branch is what ends them. In 34 t is a whole number where
+ *      the block is come to (1, then 2: it is come to twice) and is stored again after its first read, so that
+ *      two of its three reads are taken as whole numbers and it is kept as its integer, read where the block is
+ *      come to: a round that does not run the first store reads what t was. 35's t is 0.5 after a loop left in
+ *      its first round
+ *   36 a byte read before the store: code of the emitter's own that is none of the first instructions. Its answers
+ *      do not tell whether t is kept as an integer; its code's length does
+ *   37 a call of a function written in before the store: a call is none of the first instructions either, and
+ *      here too the code's length alone tells
+ *   38 a call that goes to its function's own code from a block that keeps bytes: the block keeps eight integers
+ *      beside them (ten registers lent, the four left being the values'), so the function, whose local wants a
+ *      register more, is not written in after all; the locals and the bytes are read again where the call comes
+ *      back, and a byte is read by them after it
+ * The checking builds hold what a block keeps of the bytes to the app's at each read and count the reads
+ * (pure_emit_bytes): each event's count is held to what C says. And each handler's code is counted in words, alone in a
+ * module with the functions: what a block keeps, and whether t is an integer there, is another count. */
+enum { KB_N, KB_X, KB_I, KB_J, KB_XS, KB_YS, KB_STATES = 4, KB_CASES = 39, KB_P = 0, KB_Q, KB_FLAG, KB_D, KB_FNS = 5 };
+static unsigned kept_build(O *code, H *handlers, V *views, FN *fns, unsigned *functions) {
+    enum { N = KB_N, X = KB_X, IV = KB_I, JV = KB_J, XS_ = KB_XS, YS_ = KB_YS, INC = 0, LEAST, FIND, FIRST, WHERE, BF = PURE_OP_BYTES_FROM };
+    unsigned count = 0, depth = 0, opened[4], nifs = 0, ifs[4], k = 0;
+#define P(...) (code[count++] = (O){__VA_ARGS__})
+#define K(v) P(C, 0, (v))
+#define PI(v) (code[count++] = IC(v))
+#define NL(slot) P(PURE_OP_LOCAL_LOAD, (slot), 0)
+#define NS(slot) P(PURE_OP_LOCAL_STORE, (slot), 0)
+#define IL(slot) P(PURE_OP_LOCAL_LOAD, I64_LOCAL(slot), 0)
+#define IS_(slot) P(PURE_OP_LOCAL_STORE, I64_LOCAL(slot), 0)
+#define OP(name) P(PURE_OP_##name, 0, 0)
+#define LOOP(slot) (opened[depth++] = count, P(PURE_OP_LOOP, (slot), 0))
+#define CLOSE() (--depth, code[opened[depth]].arg |= (count - opened[depth] - 1) << 16)
+#define IF() (ifs[nifs++] = count, P(JZ, 0, 0))
+#define ELSE() (P(JMP, 0, 0), code[ifs[nifs - 1]].arg = count, ifs[nifs - 1] = count - 1)
+#define ENDIF() (--nifs, code[ifs[nifs]].arg = count)
+#define B_(name) P(HLD, (name), 0)
+#define BN(name, ...) (B_(name), __VA_ARGS__, P(BAT, 0, 0), P(NFROM, 0, 0)) /* num(h[a number]) */
+#define BI(name, ...) (B_(name), __VA_ARGS__, P(BAT, 1, 0))                 /* h[an i64] */
+#define SUM(...) (NL(1), __VA_ARGS__, OP(ADD), NS(1))                       /* s = s + ... */
+#define OVER(n) (K(0), K(n), LOOP(2))                                       /* for k in 0 .. n */
+#define DONE() (CLOSE(), NL(1), P(ST, N, 0))                                /* n = s */
+#define T_OUT() (NL(4), P(ST, X, 0))                                        /* x = t */
+#define TEXTED() (NL(2), P(NTX, 0, 0), OP(NUM_PARSE))                       /* number(text(k)) */
+#define FIVE() (BN(1, NL(4)), BN(1, NL(4), K(1), OP(ADD)), OP(ADD), BN(1, NL(4)), OP(ADD), BN(1, NL(4), K(1), OP(ADD)), OP(ADD), BN(1, NL(4)), OP(ADD))
+    /* inc(v): v + 1 (of scalars: its body is written in where its call stands) */
+    fns[INC] = (FN){count, 0, 1, 1, {0}, {0}};
+    NS(0), NL(0), K(1), OP(ADD), P(RET, INC, 0);
+    fns[INC].length = count - fns[INC].start;
+    /* least0(q): q < 0 ? 0 : q (written in: its two ways meet at its end) */
+    fns[LEAST] = (FN){count, 0, 1, 1, {3, 3}, {0}};
+    IS_(0), IL(0), PI(0), P(ICMP, PURE_LESS, 0), IF(), PI(0), P(RET, LEAST, 0), ENDIF(), IL(0), P(RET, LEAST, 0);
+    fns[LEAST].length = count - fns[LEAST].start;
+    /* find(b, v): h = b; for k in 0 .. len(h) { if h[k] == v { return k } }; return -1 (h the function's own name 0) */
+    fns[FIND] = (FN){count, 0, 2, 1, {5, 3, 0}, {0}};
+    IS_(0), P(HST, 0, 0), K(0), B_(0), P(LEN_, 0, 0), LOOP(1), B_(0), NL(1), P(BAT, 0, 0), IL(0), P(ICMP, PURE_EQUAL, 0), IF(), NL(1), P(RET, FIND, 0), ENDIF(), CLOSE();
+    K(-1), P(RET, FIND, 0);
+    fns[FIND].length = count - fns[FIND].start;
+    /* first(b, v): h = b; for k in 0 .. len(h) { if h[k] >= v { return num(h[len(h) - 1 - k]) } }; return -1 */
+    fns[FIRST] = (FN){count, 0, 2, 1, {5, 3, 0}, {0}};
+    IS_(0), P(HST, 0, 0), K(0), B_(0), P(LEN_, 0, 0), LOOP(1), B_(0), NL(1), P(BAT, 0, 0), IL(0), P(ICMP, PURE_GREATER_EQUAL, 0), IF();
+    BN(0, B_(0), P(LEN_, 0, 0), K(1), OP(SUB), NL(1), OP(SUB)), P(RET, FIRST, 0), ENDIF(), CLOSE(), K(-1), P(RET, FIRST, 0);
+    fns[FIRST].length = count - fns[FIRST].start;
+    /* where(b, v): h = b; for k in 0 .. len(h) // 2 { t = k * 2; if h[t] == v { return t } }; return -1 */
+    fns[WHERE] = (FN){count, 0, 2, 1, {5, 3, 0}, {0}};
+    IS_(0), P(HST, 0, 0), K(0), B_(0), P(LEN_, 0, 0), K(2), OP(FLOORDIV), LOOP(1), NL(1), K(2), OP(MUL), NS(2);
+    B_(0), NL(2), P(BAT, 0, 0), IL(0), P(ICMP, PURE_EQUAL, 0), IF(), NL(2), P(RET, WHERE, 0), ENDIF(), CLOSE(), K(-1), P(RET, WHERE, 0);
+    fns[WHERE].length = count - fns[WHERE].start;
+    *functions = count;
+    /* the view: h = its arguments' bytes; s = 0; for k in 0 .. len(h) { s = s + num(h[k]) }; s + num(q) */
+    views[0].name = "v", views[0].start = count;
+    P(FIELD, 1, 0), P(HST, 0, 0), K(0), NS(1), K(0), B_(0), P(LEN_, 0, 0), LOOP(2), SUM(BN(0, NL(2))), CLOSE(), NL(1), P(FIELD, 0, 0), P(NFROM, 0, 0), OP(ADD);
+    views[0].length = count - views[0].start;
+#define CASE() (k ? (void)(handlers[k - 1].length = count - handlers[k - 1].start) : (void)0, handlers[k].event = 2 * k + 1, handlers[k++].start = count, \
+                P(FIELD, KB_D, 0), P(HST, 0, 0), P(FIELD, KB_D, 0), P(HST, 1, 0), P(FIELD, KB_D, 0), P(HST, 1 | PURE_HELD_APPEND, 0), \
+                P(TK, 0, 0), P(BF, 0, 0), P(HST, 2, 0), K(0), NS(1), K(0.5), NS(4), PI(0), IS_(5))
+    /* 0 for k in 0 .. len(h0) { s = s + num(h0[k]) }; n = s */
+    CASE(), K(0), B_(0), P(LEN_, 0, 0), LOOP(2), SUM(BN(0, NL(2))), DONE();
+    /* 1 for k in 0 .. i64(len(h1)) { f = (f * 3 + h1[k]) & 0xFFFFFF }; i = f */
+    CASE(), PI(0), B_(1), P(LEN_, 0, 0), P(IFROM, 0, 0), LOOP(6 | PURE_LOOP_INTEGER), IL(5), PI(3), P(IMUL, 0, 0), BI(1, IL(6)), P(IADD, 0, 0);
+    PI(0xFFFFFF), P(BITS, PURE_BITS_AND, 0), IS_(5), CLOSE(), IL(5), P(ST, IV, 0);
+    /* 2 for k in 0 .. 19 { s = s + num(h2[k]) }; n = s */
+    CASE(), OVER(19), SUM(BN(2, NL(2))), DONE();
+    /* 3 for k in 0 .. 3 { s = s + num(h1[m.p]); f = f + h1[m.q] }; n = s; i = f */
+    CASE(), OVER(3), SUM(BN(1, P(FIELD, KB_P, 0))), IL(5), BI(1, P(FIELD, KB_Q, 0)), P(IADD, 0, 0), IS_(5), DONE(), IL(5), P(ST, IV, 0);
+    /* 4 for k in 0 .. 3 { u = len(h0) - 1; s = s + num(h0[u]) + num(h0[0]) + num(h0[k]); h0 = h0 ++ m.data }; n = s; x = len(h0) */
+    CASE(), OVER(3), B_(0), P(LEN_, 0, 0), K(1), OP(SUB), NS(0), SUM(BN(0, NL(0)), BN(0, K(0)), OP(ADD), BN(0, NL(2)), OP(ADD));
+    P(FIELD, KB_D, 0), P(HST, 0 | PURE_HELD_APPEND, 0), DONE(), B_(0), P(LEN_, 0, 0), P(ST, X, 0);
+    /* 5 for k in 0 .. 4 { s = s + num(h0[0]) + num(h0[1]) + num(h0[2]) + num(h0[0]); if k == 1 { h0 = the constant's bytes } }; n = s; x = len(h0) */
+    CASE(), OVER(4), SUM(BN(0, K(0)), BN(0, K(1)), OP(ADD), BN(0, K(2)), OP(ADD), BN(0, K(0)), OP(ADD));
+    NL(2), K(1), OP(EQ), IF(), P(TK, 0, 0), P(BF, 0, 0), P(HST, 0, 0), ENDIF(), DONE(), B_(0), P(LEN_, 0, 0), P(ST, X, 0);
+    /* 6 for k in 0 .. 3 { s = s + m.p mod 3; s = s + num(h1[k]) + num(h1[k + 1]) }; n = s */
+    CASE(), OVER(3), SUM(P(FIELD, KB_P, 0), K(3), OP(MOD)), SUM(BN(1, NL(2)), BN(1, NL(2), K(1), OP(ADD)), OP(ADD)), DONE();
+    /* 7 for k in 0 .. 12 { s = s + num(h1[0]) + num(h1[k]); xs.append(num(h1[k])) }; n = s; x = count(xs) */
+    CASE(), OVER(12), SUM(BN(1, K(0)), BN(1, NL(2)), OP(ADD)), BN(1, NL(2)), P(LA, XS_, 0), DONE(), P(LC, XS_, 0), P(ST, X, 0);
+    /* 8 for k in 0 .. 2 { s = s + num(h2[k]) + num(h2[k + 1]) + num(h1[k]) * 2 }; n = s */
+    CASE(), OVER(2), SUM(BN(2, NL(2)), BN(2, NL(2), K(1), OP(ADD)), OP(ADD), BN(1, NL(2)), K(2), OP(MUL), OP(ADD)), DONE();
+    /* 9 for k in 0 .. 3 { s = s + num(h1[inc(k)]) }; n = s */
+    CASE(), OVER(3), SUM(BN(1, NL(2), P(CALL, INC, 0))), DONE();
+    /* 10 for k in 0 .. 2 { f = f + h1[least0(m.q)] }; i = f */
+    CASE(), PI(0), PI(2), LOOP(6 | PURE_LOOP_INTEGER), IL(5), BI(1, P(FIELD, KB_Q, 0), P(CALL, LEAST, 0)), P(IADD, 0, 0), IS_(5), CLOSE(), IL(5), P(ST, IV, 0);
+    /* 11 x = find(m.data, m.q) */
+    CASE(), P(FIELD, KB_D, 0), P(FIELD, KB_Q, 0), P(CALL, FIND, 0), P(ST, X, 0);
+    /* 12 x = first(m.data, m.q) */
+    CASE(), P(FIELD, KB_D, 0), P(FIELD, KB_Q, 0), P(CALL, FIRST, 0), P(ST, X, 0);
+    /* 13 for k in 0 .. 3 { s = s + num(h1[number(text(k))]) + num(h1[k]) + num(h1[k + 1]) }; n = s */
+    CASE(), OVER(3), SUM(BN(1, TEXTED()), BN(1, NL(2)), OP(ADD), BN(1, NL(2), K(1), OP(ADD)), OP(ADD)), DONE();
+    /* 14 for b in 0 .. len(h1) // 8 { for k in 0 .. 4 { t = b * 8 + k * 2; f = (f * 31 + (h1[t] << 8 | h1[t + 1])) & 0xFFFFFFFF } }; i = f; x = t */
+    CASE(), K(0), B_(1), P(LEN_, 0, 0), K(8), OP(FLOORDIV), LOOP(3), OVER(4), NL(3), K(8), OP(MUL), NL(2), K(2), OP(MUL), OP(ADD), NS(4);
+    IL(5), PI(31), P(IMUL, 0, 0), B_(1), NL(4), P(BAT, 0, 0), PI(8), P(BITS, PURE_BITS_LEFT, 0), B_(1), NL(4), K(1), OP(ADD), P(BAT, 0, 0), P(BITS, PURE_BITS_OR, 0);
+    P(IADD, 0, 0), PI(0xFFFFFFFF), P(BITS, PURE_BITS_AND, 0), IS_(5), CLOSE(), CLOSE(), IL(5), P(ST, IV, 0), T_OUT();
+    /* 15 for k in 0 .. 3 { s = s + t; t = k + 1; s = s + num(h1[t]) }; n = s; x = t */
+    CASE(), OVER(3), SUM(NL(4)), NL(2), K(1), OP(ADD), NS(4), SUM(BN(1, NL(4))), DONE(), T_OUT();
+    /* 16 for k in 0 .. 3 { if flag { t = k * 2 }; s = s + t }; n = s; x = t */
+    CASE(), OVER(3), P(FIELD, KB_FLAG, 0), IF(), NL(2), K(2), OP(MUL), NS(4), ENDIF(), SUM(NL(4)), DONE(), T_OUT();
+    /* 17 for k in 0 .. 3 { if k >= num(m.q) { break }; t = k * 2; s = s + num(h1[t]) }; n = s; x = t */
+    CASE(), OVER(3), NL(2), P(FIELD, KB_Q, 0), P(NFROM, 0, 0), OP(GE), IF(), P(PURE_OP_BREAK, 0, 0), ENDIF(), NL(2), K(2), OP(MUL), NS(4), SUM(BN(1, NL(4))), DONE(), T_OUT();
+    /* 18 xs = [1, 2]; for k in 0 .. 3 { s = s + (the sum of row.v + t over xs); t = k * 2; s = s + FIVE(t) }; n = s; x = t */
+    CASE(), K(1), P(LA, XS_, 0), K(2), P(LA, XS_, 0), OVER(3), NL(1), P(FOLD, FOLDING(PURE_FOLD_SUM, XS_, 5), 0), P(ROW, XS_, 0), P(IG, ITEM(XS_, 0), 0), NL(4), OP(ADD), P(C, 1, 1);
+    OP(ADD), NS(1), NL(2), K(2), OP(MUL), NS(4), SUM(FIVE()), DONE(), T_OUT();
+    /* 19 for k in 0 .. 3 { t = k * 2; s = s + num(h1[t]); t = t + 0.5; s = s + t }; n = s; x = t */
+    CASE(), OVER(3), NL(2), K(2), OP(MUL), NS(4), SUM(BN(1, NL(4))), NL(4), K(0.5), OP(ADD), NS(4), SUM(NL(4)), DONE(), T_OUT();
+    /* 20 for k in 0 .. 3 { s = s + number(text(k)); t = k * 2; s = s + FIVE(t) }; n = s; x = t
+     *    (FIVE(t): num(h1[t]) + num(h1[t + 1]) + num(h1[t]) + num(h1[t + 1]) + num(h1[t]): with two steps a round a local read less is not kept) */
+    CASE(), OVER(3), SUM(TEXTED()), NL(2), K(2), OP(MUL), NS(4), SUM(FIVE()), DONE(), T_OUT();
+    /* 21 for k in 0 .. 3 { t = k * 2; s = s + t; s = s + t; s = s + num(h1[t]) }; n = s; x = t */
+    CASE(), OVER(3), NL(2), K(2), OP(MUL), NS(4), SUM(NL(4)), SUM(NL(4)), SUM(BN(1, NL(4))), DONE(), T_OUT();
+    /* 22 for k in 0 .. 3 { t = k * 2; s = s + number(text(k)); s = s + FIVE(t) }; n = s; x = t */
+    CASE(), OVER(3), NL(2), K(2), OP(MUL), NS(4), SUM(TEXTED()), SUM(FIVE()), DONE(), T_OUT();
+    /* 23 for k in 0 .. 3 { t = k * 3; if t >= num(m.q) { break }; s = s + num(h1[t]) }; n = s; x = t */
+    CASE(), OVER(3), NL(2), K(3), OP(MUL), NS(4), NL(4), P(FIELD, KB_Q, 0), P(NFROM, 0, 0), OP(GE), IF(), P(PURE_OP_BREAK, 0, 0), ENDIF(), SUM(BN(1, NL(4))), DONE(), T_OUT();
+    /* 24 for k in 0 .. 3 { t = k * 2; s = s + m.p mod 3; s = s + num(h1[t]) }; n = s; x = t */
+    CASE(), OVER(3), NL(2), K(2), OP(MUL), NS(4), SUM(P(FIELD, KB_P, 0), K(3), OP(MOD)), SUM(BN(1, NL(4))), DONE(), T_OUT();
+    /* 25 x = where(m.data, m.q) */
+    CASE(), P(FIELD, KB_D, 0), P(FIELD, KB_Q, 0), P(CALL, WHERE, 0), P(ST, X, 0);
+    /* 26 for k in 0 .. 4 { xs.append(num(h1[k])); ys.append(h1[k]) }; a0 .. a7 = 0;
+     *    for k in 0 .. 4 { a0 = a0 + h1[k]; a1 = a1 + a0; ...; a7 = a7 + a6; s = s + xs[k] + num(ys[k]), twice }; n = s; i = a7 */
+    CASE(), OVER(4), BN(1, NL(2)), P(LA, XS_, 0), B_(1), NL(2), P(BAT, 0, 0), P(LA, YS_, 0), CLOSE();
+    for (unsigned a = 8; a < 16; ++a) PI(0), IS_(a);
+    OVER(4), IL(8), B_(1), NL(2), P(BAT, 0, 0), P(IADD, 0, 0), IS_(8);
+    for (unsigned a = 9; a < 16; ++a) IL(a), IL(a - 1), P(IADD, 0, 0), IS_(a);
+    for (int twice = 0; twice < 2; ++twice) SUM(NL(2), P(XAT, XS_, 0), P(IG, ITEM(XS_, 0), 0), NL(2), P(XAT, YS_, 0), P(IG, ITEM(YS_, 0), 0), P(NFROM, 0, 0), OP(ADD));
+    DONE(), IL(15), P(ST, IV, 0);
+    /* 27 for k in 0 .. len(h1) // 4 { t = k * 2; s = s + num(h1[t]) }; n = s; x = t */
+    CASE(), K(0), B_(1), P(LEN_, 0, 0), K(4), OP(FLOORDIV), LOOP(2), NL(2), K(2), OP(MUL), NS(4), SUM(BN(1, NL(4))), DONE(), T_OUT();
+    /* 28 for k in 0 .. i64(2) { f = f + (h1[k] + (h1[k + 1] + (h1[k + 2] + (h1[k] + ... fourteen of them)))) }; i = f */
+    CASE(), PI(0), PI(2), LOOP(6 | PURE_LOOP_INTEGER), IL(5);
+    for (int64_t j = 0; j < 14; ++j) BI(1, IL(6), PI(j % 3), P(IADD, 0, 0));
+    for (int j = 0; j < 14; ++j) P(IADD, 0, 0);
+    IS_(5), CLOSE(), IL(5), P(ST, IV, 0);
+    /* 29 for k in 0 .. 3 { s = s + num(h1[h2[k] & 3]) + num(h2[k + 1]) + number(text(k)) }; n = s */
+    CASE(), OVER(3), SUM(B_(1), B_(2), NL(2), P(BAT, 0, 0), PI(3), P(BITS, PURE_BITS_AND, 0), P(BAT, 1, 0), P(NFROM, 0, 0), BN(2, NL(2), K(1), OP(ADD)), OP(ADD), TEXTED(), OP(ADD)), DONE();
+    /* 30 xs = [0, 1]; for k in 0 .. 3 { s = s + (the sum of num(h1[row.v]) over xs) + num(h1[k]) }; n = s */
+    CASE(), K(0), P(LA, XS_, 0), K(1), P(LA, XS_, 0), OVER(3);
+    SUM(P(FOLD, FOLDING(PURE_FOLD_SUM, XS_, 6), 0), B_(1), P(ROW, XS_, 0), P(IG, ITEM(XS_, 0), 0), P(BAT, 0, 0), P(NFROM, 0, 0), P(C, 1, 1), BN(1, NL(2)), OP(ADD)), DONE();
+    /* 31 u = 0.5; for k in 0 .. 3 { u = k + 1; t = k * 2; s = s + num(h1[t]) + num(h1[u]) }; n = s; x = t + u */
+    CASE(), K(0.5), NS(0), OVER(3), NL(2), K(1), OP(ADD), NS(0), NL(2), K(2), OP(MUL), NS(4), SUM(BN(1, NL(4)), BN(1, NL(0)), OP(ADD)), DONE(), NL(4), NL(0), OP(ADD), P(ST, X, 0);
+    /* 32 g = m.q & 3; for k in 0 .. i64(3) { f = f + h2[k] + h2[k + 1]; g = h1[g] }; i = f; j = g */
+    CASE(), P(FIELD, KB_Q, 0), PI(3), P(BITS, PURE_BITS_AND, 0), IS_(7), PI(0), PI(3), LOOP(6 | PURE_LOOP_INTEGER), IL(5), BI(2, IL(6)), P(IADD, 0, 0), BI(2, IL(6), PI(1), P(IADD, 0, 0)), P(IADD, 0, 0), IS_(5);
+    BI(1, IL(7)), IS_(7), CLOSE(), IL(5), P(ST, IV, 0), IL(7), P(ST, JV, 0);
+    /* 33 for k in 0 .. 3 { ys.append(i64(0)) }; for k in 0 .. 2 { ys[k + 1] = h1[k] + (h1[k + 1] + (h1[k + 2] + (h1[k] + ... twelve of them))) }; i = ys[1] + ys[2] */
+    CASE(), OVER(3), PI(0), P(LA, YS_, 0), CLOSE(), OVER(2), NL(2), K(1), OP(ADD), P(XAT, YS_, 0);
+    for (int j = 0; j < 12; ++j) B_(1), NL(2), K(j % 3), OP(ADD), P(BAT, 0, 0);
+    for (int j = 0; j < 11; ++j) P(IADD, 0, 0);
+    P(IS, ITEM(YS_, 0), 0), CLOSE(), K(1), P(XAT, YS_, 0), P(IG, ITEM(YS_, 0), 0), K(2), P(XAT, YS_, 0), P(IG, ITEM(YS_, 0), 0), P(IADD, 0, 0), P(ST, IV, 0);
+    /* 34 u = num(m.q); for b in 0 .. 2 { t = b + 1; for k in 0 .. 3 { if k >= u { t = k * 2 }; s = s + num(h1[t]); t = k + 1;
+     *    s = s + num(h1[t]) + num(h1[t]) } }; n = s; x = t */
+    CASE(), P(FIELD, KB_Q, 0), P(NFROM, 0, 0), NS(0), K(0), K(2), LOOP(3), NL(3), K(1), OP(ADD), NS(4);
+    OVER(3), NL(2), NL(0), OP(GE), IF(), NL(2), K(2), OP(MUL), NS(4), ENDIF(), SUM(BN(1, NL(4))), NL(2), K(1), OP(ADD), NS(4);
+    SUM(BN(1, NL(4)), BN(1, NL(4)), OP(ADD)), CLOSE(), DONE(), T_OUT();
+    /* 35 u = num(m.q); for k in 0 .. 3 { if k >= u { break }; t = k * 2; s = s + num(h1[t]) }; n = s; x = t */
+    CASE(), P(FIELD, KB_Q, 0), P(NFROM, 0, 0), NS(0), OVER(3), NL(2), NL(0), OP(GE), IF(), P(PURE_OP_BREAK, 0, 0), ENDIF(), NL(2), K(2), OP(MUL), NS(4), SUM(BN(1, NL(4))), DONE(), T_OUT();
+    /* 36 for k in 0 .. 3 { s = s + num(h1[k]); t = k * 2; s = s + num(h1[t]) }; n = s; x = t */
+    CASE(), OVER(3), SUM(BN(1, NL(2))), NL(2), K(2), OP(MUL), NS(4), SUM(BN(1, NL(4))), DONE(), T_OUT();
+    /* 37 for k in 0 .. 3 { s = s + inc(k); t = k * 2; s = s + num(h1[t]) }; n = s; x = t */
+    CASE(), OVER(3), SUM(NL(2), P(CALL, INC, 0)), NL(2), K(2), OP(MUL), NS(4), SUM(BN(1, NL(4))), DONE(), T_OUT();
+    /* 38 a0 .. a5 = 0; for k in 0 .. i64(3) { f = f + h1[k]; a0 = a0 + f; a1 = a1 + a0; ...; a5 = a5 + a4;
+     *    f = f + least0(a5 - 40) + h1[k + 1] }; i = f; j = a5 */
+    CASE();
+    for (unsigned a = 8; a < 14; ++a) PI(0), IS_(a);
+    PI(0), PI(3), LOOP(6 | PURE_LOOP_INTEGER), IL(5), BI(1, IL(6)), P(IADD, 0, 0), IS_(5), IL(8), IL(5), P(IADD, 0, 0), IS_(8);
+    for (unsigned a = 9; a < 14; ++a) IL(a), IL(a - 1), P(IADD, 0, 0), IS_(a);
+    IL(5), IL(13), PI(40), P(ISUB, 0, 0), P(CALL, LEAST, 0), P(IADD, 0, 0), BI(1, IL(6), PI(1), P(IADD, 0, 0)), P(IADD, 0, 0), IS_(5), CLOSE();
+    IL(5), P(ST, IV, 0), IL(13), P(ST, JV, 0);
+    handlers[k - 1].length = count - handlers[k - 1].start;
+    if (k != KB_CASES || depth || nifs) abort();
+#undef CASE
+#undef FIVE
+#undef TEXTED
+#undef T_OUT
+#undef DONE
+#undef OVER
+#undef SUM
+#undef BI
+#undef BN
+#undef B_
+#undef ENDIF
+#undef ELSE
+#undef IF
+#undef CLOSE
+#undef LOOP
+#undef OP
+#undef IS_
+#undef IL
+#undef NS
+#undef NL
+#undef PI
+#undef K
+#undef P
+    return count;
+}
+
+/* What C makes of a handler of kept_build and a message: the fault, or none and the states (an event that faults
+ * leaves them as they were); *uses: the reads of bytes a block keeps that the checking builds count. */
+typedef struct { double n, x; int64_t i, j; } KeptStates;
+static PureFault kept_wanted(unsigned k, double p, int64_t q, bool flag, const unsigned char *d, size_t length, KeptStates *w, uint64_t *uses) {
+    static const unsigned char fox[] = "The quick brown fox";
+    enum { FOX = 19 };
+    unsigned char dd[40], grown[80];
+    const size_t twice = 2 * length;
+    const unsigned char *held = d;
+    size_t count = length;
+    double s = 0, t = 0.5, xs[12];
+    int64_t f = 0, got = 0, ys[4], as[8] = {0};
+    if (length > 20) abort();
+    if (length) memcpy(dd, d, length), memcpy(dd + length, d, length), memcpy(grown, d, length);
+    *uses = 0;
+/* a byte at a whole position, or the fault (kept: a read the checking builds count, made or not) */
+#define GET(bytes, size, at, kept) do { const int64_t at_ = (int64_t)(at); *uses += (kept); if (at_ < 0 || (uint64_t)at_ >= (uint64_t)(size)) return PURE_FAULT_LIMIT; got = (bytes)[at_]; } while (0)
+/* and at a number's, which is a position where it is a whole number from 0 (-0.0 is one) under the size */
+#define NUMBER_OF(v) ((v) <= INT64_C(9007199254740992) && (v) >= -INT64_C(9007199254740992)) /* (an i64 that num() makes a number of) */
+#define GET_NUM(bytes, size, at, kept) do { const double at_ = (at); *uses += (kept); if (!(at_ >= 0 && at_ < (double)(size)) || at_ != floor(at_)) return PURE_FAULT_LIMIT; got = (bytes)[(size_t)at_]; } while (0)
+    switch (k) {
+    case 0:
+        for (size_t at = 0; at < length; ++at) { GET(d, length, at, 1); s = s + (double)got; }
+        break;
+    case 1:
+        for (size_t at = 0; at < twice; ++at) { GET(dd, twice, at, 1); f = (f * 3 + got) & 0xFFFFFF; }
+        w->i = f;
+        return PURE_FAULT_NONE;
+    case 2:
+        for (size_t at = 0; at < FOX; ++at) { GET(fox, FOX, at, 1); s = s + (double)got; }
+        break;
+    case 3:
+        for (unsigned round = 0; round < 3; ++round) { GET_NUM(dd, twice, p, 1); s = s + (double)got; GET(dd, twice, q, 1); f = f + got; }
+        w->i = f;
+        break;
+    case 4:
+        for (size_t at = 0; at < 3; ++at) {
+            double sum;
+            GET(grown, count, (int64_t)count - 1, 1); sum = (double)got;
+            GET(grown, count, 0, 1); sum = sum + (double)got;
+            GET(grown, count, at, 1); s = s + (sum + (double)got);
+            memcpy(grown + count, d, length), count += length;
+        }
+        w->x = (double)count;
+        break;
+    case 5:
+        for (size_t at = 0; at < 4; ++at) {
+            double sum;
+            GET(held, count, 0, 1); sum = (double)got;
+            GET(held, count, 1, 1); sum = sum + (double)got;
+            GET(held, count, 2, 1); sum = sum + (double)got;
+            GET(held, count, 0, 1); s = s + (sum + (double)got);
+            if (at == 1) held = fox, count = FOX;
+        }
+        w->x = (double)count;
+        break;
+    case 6:
+        for (size_t at = 0; at < 3; ++at) {
+            double sum;
+            s = s + pure_number_modulo(p, 3);
+            GET(dd, twice, at, 1); sum = (double)got;
+            GET(dd, twice, at + 1, 1); s = s + (sum + (double)got);
+        }
+        break;
+    case 7:
+        for (size_t at = 0; at < 12; ++at) {
+            double sum;
+            GET(dd, twice, 0, 1); sum = (double)got;
+            GET(dd, twice, at, 1); s = s + (sum + (double)got);
+            GET(dd, twice, at, 1); xs[at] = (double)got;
+        }
+        w->x = 12;
+        break;
+    case 8:
+        for (size_t at = 0; at < 2; ++at) {
+            double sum;
+            GET(fox, FOX, at, 1); sum = (double)got;
+            GET(fox, FOX, at + 1, 1); sum = sum + (double)got;
+            GET(dd, twice, at, 0); s = s + (sum + (double)got * 2);
+        }
+        break;
+    case 9:
+        for (size_t at = 0; at < 3; ++at) { GET(dd, twice, at + 1, 1); s = s + (double)got; }
+        break;
+    case 10:
+        for (unsigned round = 0; round < 2; ++round) { GET(dd, twice, q < 0 ? 0 : q, 0); f = f + got; }
+        w->i = f;
+        return PURE_FAULT_NONE;
+    case 11:
+        w->x = -1;
+        for (size_t at = 0; at < length; ++at) { GET(d, length, at, 1); if (got == q) { w->x = (double)at; break; } }
+        return PURE_FAULT_NONE;
+    case 12:
+        w->x = -1;
+        for (size_t at = 0; at < length; ++at) {
+            GET(d, length, at, 1);
+            if (got >= q) { GET(d, length, length - 1 - at, 1); w->x = (double)got; break; }
+        }
+        return PURE_FAULT_NONE;
+    case 13:
+        for (size_t at = 0; at < 3; ++at) {
+            double sum;
+            GET(dd, twice, at, 0); sum = (double)got;
+            GET(dd, twice, at, 0); sum = sum + (double)got;
+            GET(dd, twice, at + 1, 0); s = s + (sum + (double)got);
+        }
+        break;
+    case 14:
+        for (size_t block = 0; block < twice / 8; ++block)
+            for (size_t at = 0; at < 4; ++at) {
+                int64_t high;
+                t = (double)(block * 8 + at * 2);
+                GET(dd, twice, block * 8 + at * 2, 1); high = got;
+                GET(dd, twice, block * 8 + at * 2 + 1, 1); f = (f * 31 + (high << 8 | got)) & 0xFFFFFFFF;
+            }
+        w->i = f, w->x = t;
+        return PURE_FAULT_NONE;
+    case 15:
+        for (size_t at = 0; at < 3; ++at) { s = s + t; t = (double)at + 1; GET(dd, twice, at + 1, 1); s = s + (double)got; }
+        break;
+    case 16:
+        for (size_t at = 0; at < 3; ++at) { if (flag) t = (double)at * 2; s = s + t; }
+        break;
+    case 17: case 35:
+        if (!NUMBER_OF(q)) return PURE_FAULT_LIMIT;
+        for (size_t at = 0; at < 3; ++at) { if ((double)at >= (double)q) break; t = (double)at * 2; GET(dd, twice, at * 2, 1); s = s + (double)got; }
+        break;
+    case 18:
+        for (size_t at = 0; at < 3; ++at) {
+            double sum = 0;
+            s = s + ((1 + t) + (2 + t));
+            t = (double)at * 2;
+            for (unsigned read = 0; read < 5; ++read) { GET(dd, twice, at * 2 + read % 2, 1); sum = read ? sum + (double)got : (double)got; }
+            s = s + sum;
+        }
+        break;
+    case 19:
+        for (size_t at = 0; at < 3; ++at) { t = (double)at * 2; GET(dd, twice, at * 2, 1); s = s + (double)got; t = t + 0.5; s = s + t; }
+        break;
+    case 20: case 22:
+        for (size_t at = 0; at < 3; ++at) {
+            double sum = 0;
+            t = (double)at * 2;
+            s = s + (double)at;
+            for (unsigned read = 0; read < 5; ++read) { GET(dd, twice, at * 2 + read % 2, 1); sum = read ? sum + (double)got : (double)got; }
+            s = s + sum;
+        }
+        break;
+    case 21:
+        for (size_t at = 0; at < 3; ++at) { t = (double)at * 2; s = s + t; s = s + t; GET(dd, twice, at * 2, 1); s = s + (double)got; }
+        break;
+    case 23:
+        if (!NUMBER_OF(q)) return PURE_FAULT_LIMIT;
+        for (size_t at = 0; at < 3; ++at) { t = (double)at * 3; if (t >= (double)q) break; GET(dd, twice, at * 3, 1); s = s + (double)got; }
+        break;
+    case 24:
+        for (size_t at = 0; at < 3; ++at) { t = (double)at * 2; s = s + pure_number_modulo(p, 3); GET(dd, twice, at * 2, 1); s = s + (double)got; }
+        break;
+    case 25:
+        w->x = -1;
+        for (size_t at = 0; at < length / 2; ++at) { GET(d, length, at * 2, 1); if (got == q) { w->x = (double)at * 2; break; } }
+        return PURE_FAULT_NONE;
+    case 28:
+        for (size_t at = 0; at < 2; ++at)
+            for (size_t read = 0; read < 14; ++read) { GET(dd, twice, at + read % 3, 1); f = f + got; }
+        w->i = f;
+        return PURE_FAULT_NONE;
+    case 29:
+        for (size_t at = 0; at < 3; ++at) {
+            double sum;
+            GET(fox, FOX, at, 0);
+            GET(dd, twice, got & 3, 0); sum = (double)got;
+            GET(fox, FOX, at + 1, 0); s = s + ((sum + (double)got) + (double)at);
+        }
+        break;
+    case 30:
+        for (size_t at = 0; at < 3; ++at) {
+            double sum;
+            GET(dd, twice, 0, 0); sum = 0 + (double)got;
+            GET(dd, twice, 1, 0); sum = sum + (double)got;
+            GET(dd, twice, at, 0); s = s + (sum + (double)got);
+        }
+        break;
+    case 31:
+        for (size_t at = 0; at < 3; ++at) {
+            double sum;
+            GET(dd, twice, at * 2, 1); sum = (double)got;
+            GET(dd, twice, at + 1, 1); s = s + (sum + (double)got);
+        }
+        w->x = 4 + 3;
+        break;
+    case 32: {
+        int64_t g = q & 3;
+        for (size_t at = 0; at < 3; ++at) {
+            GET(fox, FOX, at, 1); f = f + got;
+            GET(fox, FOX, at + 1, 1); f = f + got;
+            GET(dd, twice, g, 0); g = got;
+        }
+        w->i = f, w->j = g;
+        return PURE_FAULT_NONE;
+    }
+    case 33: {
+        int64_t put[3] = {0};
+        for (size_t at = 0; at < 2; ++at) {
+            int64_t sum = 0;
+            for (size_t read = 0; read < 12; ++read) { GET(dd, twice, at + read % 3, 1); sum = sum + got; }
+            put[at + 1] = sum;
+        }
+        w->i = put[1] + put[2];
+        return PURE_FAULT_NONE;
+    }
+    case 34:
+        if (!NUMBER_OF(q)) return PURE_FAULT_LIMIT;
+        for (size_t come = 0; come < 2; ++come) {
+            t = (double)come + 1;
+            for (size_t at = 0; at < 3; ++at) {
+                double sum;
+                if ((double)at >= (double)q) t = (double)at * 2;
+                GET(dd, twice, (int64_t)t, 1); s = s + (double)got;
+                t = (double)at + 1;
+                GET(dd, twice, at + 1, 1); sum = (double)got;
+                GET(dd, twice, at + 1, 1); s = s + (sum + (double)got);
+            }
+        }
+        break;
+    case 36:
+        for (size_t at = 0; at < 3; ++at) { GET(dd, twice, at, 1); s = s + (double)got; t = (double)at * 2; GET(dd, twice, at * 2, 1); s = s + (double)got; }
+        break;
+    case 37:
+        for (size_t at = 0; at < 3; ++at) { s = s + ((double)at + 1); t = (double)at * 2; GET(dd, twice, at * 2, 1); s = s + (double)got; }
+        break;
+    case 38: {
+        int64_t a[6] = {0};
+        for (size_t at = 0; at < 3; ++at) {
+            GET(dd, twice, at, 1); f = f + got;
+            a[0] += f;
+            for (unsigned next = 1; next < 6; ++next) a[next] += a[next - 1];
+            GET(dd, twice, at + 1, 1); f = (f + (a[5] - 40 < 0 ? 0 : a[5] - 40)) + got;
+        }
+        w->i = f, w->j = a[5];
+        return PURE_FAULT_NONE;
+    }
+    case 27:
+        for (size_t at = 0; at < twice / 4; ++at) { t = (double)at * 2; GET(dd, twice, at * 2, 1); s = s + (double)got; }
+        break;
+    case 26:
+        for (size_t at = 0; at < 4; ++at) { GET(dd, twice, at, 1); xs[at] = (double)got; GET(dd, twice, at, 1); ys[at] = got; }
+        for (size_t at = 0; at < 4; ++at) {
+            GET(dd, twice, at, 1); as[0] += got;
+            for (unsigned a = 1; a < 8; ++a) as[a] += as[a - 1];
+            s = s + (xs[at] + (double)ys[at]), s = s + (xs[at] + (double)ys[at]);
+        }
+        w->i = as[7];
+        break;
+    }
+#undef GET_NUM
+#undef GET
+    w->n = s;
+    if ((k >= 15 && k <= 24) || k == 27 || k >= 34) w->x = t;
+    return PURE_FAULT_NONE;
+}
+
+static void emitted_kept(void) {
+    enum { N = KB_N, X = KB_X, IV = KB_I, JV = KB_J, CASES = KB_CASES };
+    static const S nums[] = {{"n", 0}, {"x", 0}};
+    static const T others[] = {{"i", PURE_STATE_I64, 0}, {"j", PURE_STATE_I64, 0}, {"let.xs", 3 | (uint32_t)PURE_LIST_ROWS << 8, 0},
+                               {"let.ys", 3 | (uint32_t)PURE_LIST_ROWS << 8, 1}};
+    static const RF of_number[] = {{"v", 0, 0}}, of_i64[] = {{"v", 3, 0}};
+    static const R records[] = {{"One", of_number, 1}, {"Big", of_i64, 1}};
+    static const char *const constants[] = {"The quick brown fox"};
+    static const F put_fields[] = {{"p", PURE_FIELD_NUMBER}, {"q", PURE_FIELD_I64}, {"flag", PURE_FIELD_BOOL}, {"data", PURE_FIELD_BYTES}};
+    static const F arg_fields[] = {{"q", PURE_FIELD_I64}, {"data", PURE_FIELD_BYTES}};
+    static const double ps[] = {0, 1, 5.5, -7, 1e300, 2, -0.0, 3};
+    static const int64_t qs[] = {0, 1, 2, -1, 5, 40, INT64_MAX, 3};
+    static const unsigned char some[20] = {3, 7, 1, 19, 0, 12, 5, 2, 9, 4, 18, 255, 128, 6, 11, 8, 10, 13, 14, 15};
+    static const size_t lengths[] = {0, 1, 2, 3, 4, 5, 6, 8, 11, 12, 20};
+    static char names[KB_CASES][8];
+    I inputs[KB_CASES + 1];
+    for (unsigned k = 0; k < CASES; ++k) snprintf(names[k], sizeof(names[k]), "k%u", k), inputs[k] = (I){names[k], NULL, PURE_KIND_MESSAGE, put_fields, 4};
+    inputs[CASES] = (I){"v.args", "0", PURE_KIND_ARGUMENTS, arg_fields, 2};
+    static O code[1900];
+    H handlers[KB_CASES];
+    V views[1];
+    FN fns[KB_FNS];
+    unsigned functions = 0, count = kept_build(code, handlers, views, fns, &functions);
+    CHECK(count <= LEN(code));
+    Spec spec = {nums, LEN(nums), inputs, CASES + 1, views, 1, handlers, CASES, code, count, NULL, 0, others, LEN(others),
+                 constants, LEN(constants), NULL, 0, records, LEN(records), NULL, 0};
+    char *emit = getenv("PURE_EMIT") ? strdup(getenv("PURE_EMIT")) : NULL, *jit = getenv("PURE_JIT") ? strdup(getenv("PURE_JIT")) : NULL;
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    if (load_functions(spec, fns, LEN(fns), &module_a) != PURE_OK) { fprintf(stderr, "emitted kept: %s\n", error); abort(); }
+    setenv("PURE_JIT", "0", 1);
+    CHECK(load_functions(spec, fns, LEN(fns), &module_b) == PURE_OK && !module_b.jit);
+    bool made = module_a.jit != NULL; /* (none where the emitter makes no code for the machine) */
+#if defined(__aarch64__) && defined(__linux__)
+    CHECK(made);
+#endif
+    CHECK(module_a.list_buffer[KB_XS] && module_a.list_buffer[KB_YS]);
+    PureApp a, b;
+    CHECK(pure_app_start(&a, &module_a, (PureData){0}) == PURE_OK && pure_app_start(&b, &module_b, (PureData){0}) == PURE_OK);
+    unsigned passed = 0, faults = 0, plain = 0, read[KB_CASES] = {0}, failed[KB_CASES] = {0};
+    uint64_t counted = 0;
+    enum { BUDGETS = 400 };
+    for (uint64_t budget = 0; budget <= BUDGETS; ++budget) {
+        pure_app_work(&a, budget), pure_app_work(&b, budget);
+        for (unsigned v = 0; v < LEN(lengths) * 8; v += budget ? 5 : 1) {
+            const size_t length = lengths[v % LEN(lengths)];
+            const double p = ps[v / LEN(lengths)];
+            const int64_t q = qs[(v / LEN(lengths) + v % LEN(lengths)) % 8];
+            const bool flag = (v / LEN(lengths) + v) & 1;
+            unsigned char payload[17 + 20 + 64], given[8 + 20];
+            memset(payload, 0xA5, sizeof(payload)); /* (what lies after the message's bytes is no byte of theirs) */
+            put_double(payload, p), put32(payload + 8, (uint32_t)(uint64_t)q), put32(payload + 12, (uint32_t)((uint64_t)q >> 32)), payload[16] = flag;
+            memcpy(payload + 17, some, length);
+            for (unsigned k = 0; k < CASES; ++k) {
+                for (PureApp *app = &a; app; app = app == &a ? &b : NULL)
+                    app->values[N].num = app->values[X].num = 3, app->values[IV].i64 = app->values[JV].i64 = 4;
+#ifdef PURE_STACK_TEST
+                const uint64_t used = pure_emit_bytes;
+#else
+                const uint64_t used = 0, pure_emit_bytes = 0;
+#endif
+                PureResult ra = pure_app_message(&a, k, (PureSpan){payload, 17 + length});
+                const uint64_t uses = pure_emit_bytes - used;
+                PureResult rb = pure_app_message(&b, k, (PureSpan){payload, 17 + length});
+                bool same = ra == rb && a.fault == b.fault && a.fault_pc == b.fault_pc && a.work == b.work && a.grown == b.grown && a.spent == b.spent &&
+                            !memcmp(a.values, b.values, KB_STATES * sizeof(*a.values));
+                KeptStates w = {3, 3, 4, 4};
+                uint64_t each = 0;
+                const PureFault fault = budget ? PURE_FAULT_NONE : kept_wanted(k, p, q, flag, some, length, &w, &each);
+                bool right = budget || ((fault ? rb != PURE_OK && b.fault == fault : rb == PURE_OK) && !memcmp(&b.values[N].num, fault ? &(double){3} : &w.n, 8) &&
+                                        !memcmp(&b.values[X].num, fault ? &(double){3} : &w.x, 8) && b.values[IV].i64 == (fault ? 4 : w.i) &&
+                                        b.values[JV].i64 == (fault ? 4 : w.j));
+#ifdef PURE_STACK_TEST
+                right = right && (!made || budget || uses == each); /* (the checking builds: the reads of kept bytes are as many as C says) */
+#endif
+                if (!same || !right) {
+                    fprintf(stderr, "emitted kept: case %u, message %u with %llu of work: result %d and %d, fault %d at %u and %d at %u (wanted %d), "
+                                    "work %llu and %llu, n %.17g and %.17g (wanted %.17g), x %.17g and %.17g (%.17g), i %lld and %lld (%lld), "
+                                    "j %lld and %lld (%lld), %llu reads of kept bytes (%llu)\n",
+                            k, v, (unsigned long long)budget, ra, rb, a.fault, (unsigned)a.fault_pc, b.fault, (unsigned)b.fault_pc, (int)fault,
+                            (unsigned long long)a.work, (unsigned long long)b.work, a.values[N].num, b.values[N].num, w.n, a.values[X].num, b.values[X].num, w.x,
+                            (long long)a.values[IV].i64, (long long)b.values[IV].i64, (long long)w.i, (long long)a.values[JV].i64, (long long)b.values[JV].i64,
+                            (long long)w.j, (unsigned long long)uses, (unsigned long long)each);
+                    abort();
+                }
+                passed += budget && ra == PURE_OK, faults += !budget && fault, plain += !budget, read[k] += !budget && !fault, failed[k] += !budget && fault;
+                counted += uses;
+            }
+            /* the view: its arguments' bytes (others than the message's), held by reference */
+            double va = -1, vb = -1, value = (double)q;
+            put32(given, (uint32_t)(uint64_t)q), put32(given + 4, (uint32_t)((uint64_t)q >> 32));
+            for (size_t r = 0; r < length; ++r) given[8 + r] = (unsigned char)(some[length - 1 - r] ^ 0x55);
+            bool ga = pure_app_arguments(&a, 0, (PureSpan){given, 8 + length}, NULL) == PURE_OK && pure_app_view(&a, 0, &va);
+            bool gb = pure_app_arguments(&b, 0, (PureSpan){given, 8 + length}, NULL) == PURE_OK && pure_app_view(&b, 0, &vb);
+            double sum = 0;
+            for (size_t r = 0; r < length; ++r) sum = sum + (double)given[8 + r];
+            value = sum + value;
+            const bool number = NUMBER_OF(q); /* (the view's num(q) is a fault for another) */
+            if (ga != gb || memcmp(&va, &vb, 8) || (!budget && (gb != number || (number && vb != value)))) {
+                fprintf(stderr, "emitted kept: the view, message %u with %llu of work: %d and %d, %.17g and %.17g (wanted %.17g)\n", v,
+                        (unsigned long long)budget, ga, gb, va, vb, value);
+                abort();
+            }
+        }
+    }
+    CHECK(passed > 1000 && faults > 300);
+    for (unsigned k = 0; k < CASES; ++k) { /* each handler ran to its end, and to its fault where it has one (0-2, 11, 12, 14, 16, 25 and 27 have none) */
+        const bool faultless = k <= 2 || k == 11 || k == 12 || k == 14 || k == 16 || k == 25 || k == 27;
+        CHECK(read[k] >= 30 && (faultless ? !failed[k] : failed[k] >= 8));
+    }
+#ifdef PURE_STACK_TEST
+    if (made) CHECK(counted > 5000); /* (the checking builds: the reads were made) */
+#else
+    (void)counted;
+#endif
+    pure_app_stop(&a);
+    pure_app_stop(&b);
+    pure_module_release(&module_a);
+    pure_module_release(&module_b);
+    /* What each handler's code is, in words: the handler alone in a module, with the functions. */
+#ifdef PURE_STACK_TEST
+    static const unsigned lengths_wanted[KB_CASES] = {533, 516, 506, 559, 752, 882, 700, 755, 623, 535, 563, 645, 697, 711, 657, 532, 450, 563, 1050, 545, 930, 542, 902, 552, 659, 659, 1563, 549, 1153, 661, 753, 586, 566, 1382, 722, 565, 583, 564, 695};
+#else
+    static const unsigned lengths_wanted[KB_CASES] = {259, 251, 232, 260, 373, 439, 353, 374, 315, 270, 316, 304, 322, 368, 327, 258, 210, 275, 509, 271, 459, 268, 429, 264, 337, 318, 796, 275, 444, 357, 374, 278, 267, 590, 350, 277, 275, 290, 390};
+#endif
+    setenv("PURE_EMIT", "1", 1);
+    unsetenv("PURE_JIT");
+    unsigned words[KB_CASES] = {0};
+    bool as_said = true;
+    for (unsigned k = 0; made && k < CASES; ++k) {
+        static O one[1500];
+        unsigned n = functions;
+        memcpy(one, code, n * sizeof(*one));
+        for (uint32_t pc = handlers[k].start; pc < handlers[k].start + handlers[k].length; ++pc, ++n) {
+            one[n] = code[pc];
+            if (one[n].op == JZ || one[n].op == JMP) one[n].arg = one[n].arg - handlers[k].start + functions;
+        }
+        const H alone = {1, functions, handlers[k].length};
+        Spec single = spec;
+        single.ni = 1, single.v = NULL, single.nv = 0, single.h = &alone, single.nh = 1, single.o = one, single.no = n;
+        if (load_functions(single, fns, LEN(fns), &module_a) != PURE_OK || !module_a.jit) { fprintf(stderr, "emitted kept: handler %u alone: %s\n", k, error); abort(); }
+        words[k] = (unsigned)(((const unsigned char *)module_a.jit->sites - module_a.jit->memory) / 4);
+        as_said = as_said && words[k] == lengths_wanted[k];
+        pure_module_release(&module_a);
+    }
+    if (made && !as_said) {
+        fprintf(stderr, "emitted kept: the handlers are");
+        for (unsigned k = 0; k < CASES; ++k) fprintf(stderr, " %u,", words[k]);
+        fprintf(stderr, " words of code\n");
+        abort();
+    }
+    if (emit) setenv("PURE_EMIT", emit, 1);
+    else unsetenv("PURE_EMIT");
+    if (jit) setenv("PURE_JIT", jit, 1);
+    else unsetenv("PURE_JIT");
+    free(emit), free(jit);
+    printf("{\"emitted_kept\":{\"cases\":%u,\"events\":%u,\"faults\":%u,\"passed\":%u}}\n", (unsigned)CASES, plain, faults, passed);
+}
+#undef NUMBER_OF
 
 int main(void) {
 
@@ -16037,6 +16718,7 @@ int main(void) {
     emitted_calls();
     emitted_whole_numbers();
     emitted_held();
+    emitted_kept();
     view_bodies();
     ranges();
     keyed();
